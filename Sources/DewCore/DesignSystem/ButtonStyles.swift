@@ -1,0 +1,464 @@
+import SwiftUI
+
+// Reusable button styles. Colours come from parameters or from
+// the injected `Palette` (`@Environment(Palette.self)`, optional; brand colours without one).
+// Hover uses `.onHover`.
+
+// MARK: - Top bar
+
+/// 16pt secondary symbol in a ≤35×28 frame,
+/// 50% when disabled, hover scale 1.2 (`interactiveSpring`), clipped r5. Tooltips are the
+/// caller's business (`.help` or the app's tooltip view).
+public struct TopBarButtonStyle: ButtonStyle {
+  public struct DisplayOptions: OptionSet, Sendable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+    public static let useSystemIcon = DisplayOptions(rawValue: 1 << 0)
+    public static let disabled = DisplayOptions(rawValue: 1 << 2)
+  }
+
+  public var cornerRadius: CGFloat
+  public var scale: CGFloat
+  public var minWidth: CGFloat?
+  public var maxWidth: CGFloat?
+  public var minHeight: CGFloat?
+  public var maxHeight: CGFloat?
+  public var options: DisplayOptions
+
+  public init(
+    cornerRadius: CGFloat = Metrics.topBarButtonCornerRadius,
+    scale: CGFloat = 1,
+    minWidth: CGFloat? = nil,
+    maxWidth: CGFloat? = Metrics.topBarButtonMaxWidth,
+    minHeight: CGFloat? = Metrics.topBarButtonHeight,
+    maxHeight: CGFloat? = Metrics.topBarButtonHeight,
+    options: DisplayOptions = [.useSystemIcon]
+  ) {
+    self.cornerRadius = cornerRadius
+    self.scale = scale
+    self.minWidth = minWidth
+    self.maxWidth = maxWidth
+    self.minHeight = minHeight
+    self.maxHeight = maxHeight
+    self.options = options
+  }
+
+  private var disabled: Bool { options.contains(.disabled) }
+
+  public func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .opacity(disabled ? 0.5 : 1)
+      .frame(height: 50)
+      .scaleEffect(scale)
+      .padding(5)
+      .font(options.contains(.useSystemIcon) ? .system(size: Metrics.topBarSymbolSize) : .body)
+      .frame(minWidth: minWidth, maxWidth: maxWidth, minHeight: minHeight, maxHeight: maxHeight)
+      .contentShape(Rectangle())
+      .foregroundStyle(Color.secondary)
+      .modifier(HoverScale(disabled: disabled))
+      .smoothCornerRadius(cornerRadius)
+      .frame(alignment: .trailing)
+  }
+
+  private struct HoverScale: ViewModifier {
+    let disabled: Bool
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+      content
+        .scaleEffect(hovering ? 1.2 : 1)
+        .animationWrapper(.interactiveSpring(), value: hovering)
+        .onHover { hovering in
+          guard !disabled else { return }
+          self.hovering = hovering
+        }
+    }
+  }
+}
+
+// MARK: - Bouncy / Basic (`View/Components/Buttons/ButtonStyles.swift`)
+
+/// Press-to-shrink (`ButtonStyles.Bouncy`). `.tab` 0.98, `.workspace` 0.9, `.modifier` 0.98 (keeps inner animations).
+public struct BouncyButtonStyle: ButtonStyle {
+  public var scale: CGFloat
+  public var allowInternalAnimations: Bool
+
+  public init(scale: CGFloat, allowInternalAnimations: Bool = false) {
+    self.scale = scale
+    self.allowInternalAnimations = allowInternalAnimations
+  }
+
+  public func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .applyIf(!allowInternalAnimations) { $0.transaction { $0.animation = nil } }
+      .scaleEffect(configuration.isPressed ? scale : 0.9999)
+      .animationWrapper(configuration.isPressed ? .interactiveSpring() : .spring(response: 0.2, dampingFraction: 0.3), value: configuration.isPressed)
+  }
+}
+
+public extension ButtonStyle where Self == BouncyButtonStyle {
+  static var tab: BouncyButtonStyle { BouncyButtonStyle(scale: 0.98) }
+  static var workspace: BouncyButtonStyle { BouncyButtonStyle(scale: 0.9) }
+  static var modifier: BouncyButtonStyle { BouncyButtonStyle(scale: 0.98, allowInternalAnimations: true) }
+}
+
+/// Opacity-only feedback (`ButtonStyles.Basic`): 0.7 → 0.9 hovered → 1 pressed (or 0.2 → 0.5 → 0.6 when not inverted).
+public struct BasicButtonStyle: ButtonStyle {
+  public var invertHoverOpacity: Bool
+
+  public init(invertHoverOpacity: Bool = true) {
+    self.invertHoverOpacity = invertHoverOpacity
+  }
+
+  public func makeBody(configuration: Configuration) -> some View {
+    BasicButtonBody(configuration: configuration, invertHoverOpacity: invertHoverOpacity)
+  }
+
+  public static func opacity(hovered: Bool, pressed: Bool, invertHoverOpacity: Bool = true) -> Double {
+    if invertHoverOpacity {
+      return hovered ? (pressed ? 1 : 0.9) : 0.7
+    }
+    return hovered ? (pressed ? 0.6 : 0.5) : 0.2
+  }
+
+  private struct BasicButtonBody: View {
+    let configuration: Configuration
+    let invertHoverOpacity: Bool
+    @State private var hovered = false
+
+    var body: some View {
+      let opacity = BasicButtonStyle.opacity(hovered: hovered, pressed: configuration.isPressed, invertHoverOpacity: invertHoverOpacity)
+      configuration.label
+        .opacity(opacity)
+        .animationWrapper(.interactiveSpring(), value: opacity)
+        .onHover { hovered = $0 }
+    }
+  }
+}
+
+public extension ButtonStyle where Self == BasicButtonStyle {
+  static var basic: BasicButtonStyle { BasicButtonStyle() }
+  static func basic(invertHoverOpacity: Bool) -> BasicButtonStyle { BasicButtonStyle(invertHoverOpacity: invertHoverOpacity) }
+}
+
+// MARK: - Standard (`View/Components/Buttons/StandardButtons.swift`)
+
+/// Filled button (`ButtonStyles.Standard`): hover `color.highlighted(.low)`, press `.highlighted(.mild)`, press scale
+/// (default 0.97) with `interactiveSpring` in / `spring(0.2, 0.3)` out, radius 5, padding 10×8.
+/// The old animated shine and unused `shadow` flag are not ported.
+public struct StandardButtonStyle: ButtonStyle {
+  public enum ScaleStyle: Sendable { case content, button }
+
+  public var color: Color
+  public var hoveredColor: Color?
+  public var pressedColor: Color?
+  public var radius: CGFloat
+  public var scaleAmount: CGFloat?
+  public var scaleStyle: ScaleStyle
+  public var foregroundColor: Color
+  public var hoveredForegroundColor: Color?
+  public var font: Font
+  public var hollow: Bool
+  public var animateHover: Bool
+  public var gradient: [Color]
+  public var defaultOpacity: CGFloat
+  public var hoveredOpacity: CGFloat
+  public var horizontalPadding: CGFloat
+  public var verticalPadding: CGFloat
+  public var borderLineWidth: CGFloat
+  public var borderColor: Color?
+  public var fillContainer: Bool
+  public var disabled: Bool
+
+  public init(
+    color: Color,
+    hoveredColor: Color? = nil,
+    pressedColor: Color? = nil,
+    radius: CGFloat = 5,
+    scaleAmount: CGFloat? = 0.97,
+    scaleStyle: ScaleStyle = .button,
+    foregroundColor: Color = .primary,
+    hoveredForegroundColor: Color? = nil,
+    font: Font = .headline.weight(.medium),
+    hollow: Bool = false,
+    animateHover: Bool = true,
+    gradient: [Color] = [],
+    defaultOpacity: CGFloat = 1,
+    hoveredOpacity: CGFloat = 1,
+    horizontalPadding: CGFloat = 10,
+    verticalPadding: CGFloat = 8,
+    borderLineWidth: CGFloat = 0,
+    borderColor: Color? = nil,
+    fillContainer: Bool = false,
+    disabled: Bool = false
+  ) {
+    self.color = color
+    self.hoveredColor = hoveredColor
+    self.pressedColor = pressedColor
+    self.radius = radius
+    self.scaleAmount = scaleAmount
+    self.scaleStyle = scaleStyle
+    self.foregroundColor = foregroundColor
+    self.hoveredForegroundColor = hoveredForegroundColor
+    self.font = font
+    self.hollow = hollow
+    self.animateHover = animateHover
+    self.gradient = gradient
+    self.defaultOpacity = defaultOpacity
+    self.hoveredOpacity = hoveredOpacity
+    self.horizontalPadding = horizontalPadding
+    self.verticalPadding = verticalPadding
+    self.borderLineWidth = borderLineWidth
+    self.borderColor = borderColor
+    self.fillContainer = fillContainer
+    self.disabled = disabled
+  }
+
+  func currentColor(pressed: Bool, hovered: Bool) -> Color {
+    if pressed { return pressedColor ?? hoveredColor?.highlighted(.low) ?? color.highlighted(.mild) }
+    if hovered { return hoveredColor ?? color.highlighted(.low) }
+    return color
+  }
+
+  public func makeBody(configuration: Configuration) -> some View {
+    StandardButtonBody(configuration: configuration, style: self)
+  }
+}
+
+private struct StandardButtonBody: View {
+  let configuration: ButtonStyleConfiguration
+  let style: StandardButtonStyle
+
+  @State private var hovered = false
+  // Driven from `isPressed` via onChange so the press animation never blocks removal transitions.
+  @State private var animatableIsPressed = false
+
+  private var scale: CGFloat {
+    guard let amount = style.scaleAmount else { return 1 }
+    return animatableIsPressed ? amount : 1
+  }
+
+  private var textColor: Color {
+    if style.hollow { return style.currentColor(pressed: animatableIsPressed, hovered: hovered) }
+    return hovered ? style.hoveredForegroundColor ?? style.foregroundColor : style.foregroundColor
+  }
+
+  var body: some View {
+    let fill = style.currentColor(pressed: animatableIsPressed, hovered: hovered)
+    configuration.label
+      .font(style.font)
+      .foregroundStyle(textColor)
+      .padding(.horizontal, style.horizontalPadding)
+      .padding(.vertical, style.verticalPadding)
+      .onChange(of: configuration.isPressed) { _, isPressed in
+        animatableIsPressed = isPressed
+      }
+      .applyIf(style.fillContainer) { $0.frame(maxWidth: .infinity, maxHeight: .infinity) }
+      .applyIf(style.scaleStyle == .content) { $0.scaleEffect(scale) }
+      .applyIf(!style.hollow && style.gradient.isEmpty) { $0.background(fill) }
+      .applyIf(!style.hollow && !style.gradient.isEmpty) {
+        $0.background(LinearGradient(colors: style.gradient, startPoint: UnitPoint(x: 0.1, y: 0.5), endPoint: UnitPoint(x: 0.9, y: 0.5)))
+      }
+      .contentShape(Rectangle())
+      .smoothCornerRadius(style.radius)
+      .applyIf(style.borderLineWidth != 0) {
+        $0.overlay(
+          RoundedRectangle(cornerRadius: style.radius, style: .continuous)
+            .inset(by: hovered && !style.hollow ? -style.borderLineWidth / 4 : 0)
+            .stroke(style.borderColor ?? fill, lineWidth: style.hollow ? 2 : hovered ? style.borderLineWidth / 2 : style.borderLineWidth)
+        )
+      }
+      .opacity(hovered ? style.hoveredOpacity : style.defaultOpacity)
+      .applyIf(style.scaleStyle == .button) { $0.scaleEffect(scale) }
+      .onHover { hovering in
+        guard !style.disabled else { return }
+        hovered = hovering
+      }
+      .applyIf(style.animateHover && style.gradient.isEmpty) { $0.animationWrapper(.interactiveSpring(), value: hovered) }
+      .animationWrapper(animatableIsPressed ? .interactiveSpring() : .spring(response: 0.2, dampingFraction: 0.3), value: animatableIsPressed)
+  }
+}
+
+public extension ButtonStyle where Self == StandardButtonStyle {
+  static func standard(color: Color, hoveredColor: Color? = nil, pressedColor: Color? = nil, radius: CGFloat = 5, scaleAmount: CGFloat? = 0.97, scaleStyle: StandardButtonStyle.ScaleStyle = .button, animateHover: Bool = true, foregroundColor: Color = .primary, horizontalPadding: CGFloat = 10, verticalPadding: CGFloat = 8, fillContainer: Bool = false) -> StandardButtonStyle {
+    StandardButtonStyle(color: color, hoveredColor: hoveredColor, pressedColor: pressedColor, radius: radius, scaleAmount: scaleAmount, scaleStyle: scaleStyle, foregroundColor: foregroundColor, animateHover: animateHover, horizontalPadding: horizontalPadding, verticalPadding: verticalPadding, fillContainer: fillContainer)
+  }
+
+  /// Tinted chip: accent @30%, hover @20%.
+  static func simple(_ accent: Color, hoveredColor: Color? = nil, slim: Bool = false, disabled: Bool = false) -> StandardButtonStyle {
+    StandardButtonStyle(color: accent.opacity(0.3), hoveredColor: (hoveredColor ?? accent).opacity(0.2), radius: 5, scaleAmount: 0.97, verticalPadding: slim ? 2 : 8, disabled: disabled)
+  }
+
+  /// Outline only; text takes the colour.
+  static func hollow(_ accent: Color) -> StandardButtonStyle {
+    StandardButtonStyle(color: accent, hoveredColor: accent.opacity(0.7), radius: 5, scaleAmount: nil, hollow: true)
+  }
+}
+
+// MARK: - Modal action buttons (`Action.Style`)
+
+/// Modal action buttons (`ButtonStyles.Action` + `Action.Style` colours): 13pt semibold, radius 8, padding 15×12, press 0.98, colours per role
+/// from the environment `Palette`.
+public struct ActionButtonStyle: ButtonStyle {
+  public enum Role: Sendable, CaseIterable {
+    case mainAction, secondaryAction, cancelAction, touchIdAction, slackAction, mildDanger, surpriseDanger
+  }
+
+  public var role: Role
+
+  public init(_ role: Role) {
+    self.role = role
+  }
+
+  public func makeBody(configuration: Configuration) -> some View {
+    ActionButtonBody(configuration: configuration, role: role)
+  }
+
+  /// Colours for `role` given the palette's background and accent.
+  public static func colors(for role: Role, background: Color, accent: Color) -> (background: Color, hoveredBackground: Color, foreground: Color, hoveredForeground: Color) {
+    let fill: Color
+    switch role {
+    case .mainAction: fill = accent
+    case .secondaryAction: fill = accent.saturate(by: 5).lighten(by: 7)
+    case .cancelAction, .surpriseDanger: fill = background.highlighted(.low)
+    case .touchIdAction: fill = .primary
+    case .slackAction: fill = Swatch.slack
+    case .mildDanger: fill = .mildDanger
+    }
+    let hovered: Color
+    switch role {
+    case .mainAction, .secondaryAction: hovered = fill.highlighted(.low)
+    case .cancelAction: hovered = background.highlighted(.mild)
+    case .touchIdAction: hovered = Color.primary.opacity(0.8)
+    case .slackAction: hovered = Swatch.slack.opacity(0.8)
+    case .mildDanger, .surpriseDanger: hovered = Color.mildDanger.opacity(0.8)
+    }
+    let foreground: Color
+    switch role {
+    case .mainAction, .secondaryAction, .mildDanger: foreground = background
+    case .cancelAction, .surpriseDanger: foreground = Color.secondary.opacity(0.7)
+    case .touchIdAction: foreground = .staticBackground
+    case .slackAction: foreground = .white
+    }
+    let hoveredForeground = role == .surpriseDanger ? background : foreground
+    return (fill, hovered, foreground, hoveredForeground)
+  }
+}
+
+private struct ActionButtonBody: View {
+  @Environment(Palette.self) private var palette: Palette?
+  let configuration: ButtonStyleConfiguration
+  let role: ActionButtonStyle.Role
+
+  var body: some View {
+    let colors = ActionButtonStyle.colors(for: role, background: palette?.background ?? .staticBackground, accent: palette?.accent ?? .accentMain)
+    StandardButtonStyle(
+      color: colors.background,
+      hoveredColor: colors.hoveredBackground,
+      radius: 8,
+      scaleAmount: 0.98,
+      scaleStyle: .button,
+      foregroundColor: colors.foreground,
+      hoveredForegroundColor: colors.hoveredForeground,
+      font: .system(size: 13, weight: .semibold),
+      horizontalPadding: 15,
+      verticalPadding: 12
+    )
+    .makeBody(configuration: configuration)
+  }
+}
+
+public extension ButtonStyle where Self == ActionButtonStyle {
+  static var mainAction: ActionButtonStyle { ActionButtonStyle(.mainAction) }
+  static var secondaryAction: ActionButtonStyle { ActionButtonStyle(.secondaryAction) }
+  static var cancelAction: ActionButtonStyle { ActionButtonStyle(.cancelAction) }
+  static var touchIdAction: ActionButtonStyle { ActionButtonStyle(.touchIdAction) }
+  static var slackAction: ActionButtonStyle { ActionButtonStyle(.slackAction) }
+  static var mildDanger: ActionButtonStyle { ActionButtonStyle(.mildDanger) }
+  static var surpriseDanger: ActionButtonStyle { ActionButtonStyle(.surpriseDanger) }
+}
+
+// MARK: - Tab row actions (`View/LeftPanel/Tabs/TabStyles.swift`)
+
+/// Tab-row action look: `.icon` (25 wide, bold 13, primary@60%, 66% until hovered) or `.text`
+/// (regular 13, primary@40% → 60% hovered); hover fill primary@8%, radius 6, easeInOut 0.1.
+public enum TabActionStyle: Sendable {
+  case icon, text
+
+  public var width: CGFloat? {
+    switch self {
+    case .icon: return Metrics.leftIconWidth
+    case .text: return nil
+    }
+  }
+
+  public var weight: Font.Weight {
+    switch self {
+    case .icon: return .bold
+    case .text: return .regular
+    }
+  }
+}
+
+private struct TabActionModifier: ViewModifier {
+  let style: TabActionStyle
+  @Binding var hovering: Bool
+
+  func body(content: Content) -> some View {
+    content
+      .buttonStyle(.plain)
+      .font(.system(size: 13, weight: style.weight))
+      .foregroundStyle(Color.primary.opacity(style == .icon || hovering ? 0.6 : 0.4))
+      .opacity(style == .text || hovering ? 1 : 0.66)
+      .frame(maxWidth: style.width)
+      .frame(maxHeight: .infinity)
+      .background(Color.primary.opacity(hovering ? 0.08 : 0))
+      .animationWrapper(.easeInOut(duration: 0.1), value: hovering)
+      .smoothCornerRadius(Metrics.tabActionCornerRadius)
+      .onHover { hovering = $0 }
+      .pointerStyle(.link)
+  }
+}
+
+private struct StatefulTabActionModifier: ViewModifier {
+  let style: TabActionStyle
+  @State private var hovering = false
+
+  func body(content: Content) -> some View {
+    content.modifier(TabActionModifier(style: style, hovering: $hovering))
+  }
+}
+
+public extension View {
+  func tabActionStyle(_ style: TabActionStyle) -> some View {
+    modifier(StatefulTabActionModifier(style: style))
+  }
+
+  func tabActionStyle(_ style: TabActionStyle, hovering: Binding<Bool>) -> some View {
+    modifier(TabActionModifier(style: style, hovering: hovering))
+  }
+}
+
+/// Button style form of `tabActionStyle` (old `.tabIcon` / `.tabText` / `.tabAction`).
+public struct TabActionButtonStyle: ButtonStyle {
+  public var style: TabActionStyle
+  /// `.tabAction` adds 5pt vertical padding to the icon look.
+  public var verticalPadding: CGFloat
+
+  public init(_ style: TabActionStyle, verticalPadding: CGFloat = 0) {
+    self.style = style
+    self.verticalPadding = verticalPadding
+  }
+
+  public func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .padding(.vertical, verticalPadding)
+      .tabActionStyle(style)
+  }
+}
+
+public extension ButtonStyle where Self == TabActionButtonStyle {
+  static var tabIcon: TabActionButtonStyle { TabActionButtonStyle(.icon) }
+  static var tabText: TabActionButtonStyle { TabActionButtonStyle(.text) }
+  static var tabAction: TabActionButtonStyle { TabActionButtonStyle(.icon, verticalPadding: 5) }
+}
