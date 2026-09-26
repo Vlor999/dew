@@ -1,0 +1,65 @@
+import Foundation
+
+/// Client for scripts/fixture-server.mjs (URLs + out-of-band assertions via /__report and /__hits).
+@MainActor
+final class E2EFixtures {
+  let baseURL: URL
+  private(set) var altOrigin: URL?
+  private(set) var refusedOrigin: URL?
+  private(set) var invalidHostURL: URL?
+  private let session: URLSession
+
+  init(baseURL: URL) {
+    self.baseURL = baseURL
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 10
+    cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+    session = URLSession(configuration: cfg)
+  }
+
+  func url(_ path: String, _ query: [String: String] = [:], alt: Bool = false) -> URL {
+    let base = alt ? (altOrigin ?? baseURL) : baseURL
+    var comps = URLComponents(url: base, resolvingAgainstBaseURL: false)!
+    let parts = path.split(separator: "?", maxSplits: 1).map(String.init)
+    comps.path = parts[0].hasPrefix("/") ? parts[0] : "/" + parts[0]
+    var items = parts.count > 1 ? (URLComponents(string: "?" + parts[1])?.queryItems ?? []) : []
+    items += query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+    comps.queryItems = items.isEmpty ? nil : items
+    return comps.url!
+  }
+
+  /// Loads /__config.js (alt/refused origins). Returns false when the server is unreachable.
+  @discardableResult
+  func loadConfig() async -> Bool {
+    guard let (data, _) = try? await session.data(from: url("/__config.js")), let text = String(data: data, encoding: .utf8),
+          let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}") else { return false }
+    let cfg = JSONValue.parse(String(text[start...end]))
+    altOrigin = cfg["altOrigin"].string.flatMap(URL.init(string:))
+    refusedOrigin = cfg["refusedOrigin"].string.flatMap(URL.init(string:))
+    invalidHostURL = cfg["invalidHostURL"].string.flatMap(URL.init(string:))
+    return true
+  }
+
+  func get(_ path: String, _ query: [String: String] = [:]) async -> JSONValue {
+    guard let (data, _) = try? await session.data(from: url(path, query)) else { return .null }
+    return JSONValue.parse(data)
+  }
+
+  private func send(_ method: String, _ path: String, _ query: [String: String] = [:]) async {
+    var req = URLRequest(url: url(path, query))
+    req.httpMethod = method
+    _ = try? await session.data(for: req)
+  }
+
+  /// Value a page posted with F.post(key) (key is "<page>.<key>", e.g. "popup.provider.hasOpener"); .null if none.
+  func report(_ key: String) async -> JSONValue { await get("/__report", ["key": key])["value"] }
+  func clearReport(_ key: String) async { await send("DELETE", "/__report", ["key": key]) }
+  func clearReports() async { await send("DELETE", "/__reports") }
+  /// Number of HTTP requests the server saw for `path` (pathname only).
+  func hits(_ path: String) async -> Int { await get("/__hits", ["path": path])["count"].int ?? 0 }
+  func resetHits() async { await send("DELETE", "/__hits") }
+  func healthy() async -> Bool {
+    guard let (data, _) = try? await session.data(from: url("/__health")) else { return false }
+    return String(data: data, encoding: .utf8) == "ok"
+  }
+}

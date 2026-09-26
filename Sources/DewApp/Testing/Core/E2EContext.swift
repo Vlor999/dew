@@ -1,0 +1,225 @@
+import AppKit
+import os
+
+struct E2EFailure: Error, CustomStringConvertible { var description: String }
+struct E2ESkip: Error, CustomStringConvertible { var description: String }
+struct E2EEnvBlocked: Error, CustomStringConvertible { var description: String }
+
+/// Monotonic clock in nanoseconds (mach absolute time via DispatchTime).
+@inline(__always) func e2eNowNs() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+
+let e2eSignposter = OSSignposter(subsystem: "com.dewbrowser.macos.e2e", category: .pointsOfInterest)
+let e2eLog = Logger(subsystem: "com.dewbrowser.macos.e2e", category: "runner")
+
+/// Per-suite shared state (suite-level setUp/tearDown can stash windows, probes, …).
+@MainActor
+final class E2ESuiteContext {
+  let runner: E2ERunner
+  let suite: String
+  var storage: [String: Any] = [:]
+  init(runner: E2ERunner, suite: String) { self.runner = runner; self.suite = suite }
+}
+
+/// The DSL handed to each test body.
+@MainActor
+final class E2EContext {
+  let runner: E2ERunner
+  let suiteContext: E2ESuiteContext
+  let suite: String
+  let test: String
+  let startNs = e2eNowNs()
+  let startedAt = Date()
+
+  private(set) var assertions: [E2EAssertion] = []
+  private(set) var steps: [E2EStepRecord] = []
+  private(set) var metrics: [E2EMetric] = []
+  private(set) var artifacts: [String] = []
+  private(set) var logLines: [String] = []
+  /// When set, every step re-checks that the app is active and this window is key.
+  var guardWindow: NSWindow?
+  /// Things to clean up when the test ends (browsers, windows, observers).
+  private var cleanups: [@MainActor () async -> Void] = []
+
+  init(runner: E2ERunner, suiteContext: E2ESuiteContext, test: String) {
+    self.runner = runner
+    self.suiteContext = suiteContext
+    self.suite = suiteContext.suite
+    self.test = test
+  }
+
+  var elapsedMs: Double { Double(e2eNowNs() - startNs) / 1e6 }
+  var fixtures: E2EFixtures? { runner.fixtures }
+  var env: E2EEnvironment { runner.environment }
+
+  // MARK: Logging & artifacts
+
+  func log(_ message: String) {
+    let line = String(format: "%8.1fms ", elapsedMs) + message
+    logLines.append(line)
+    e2eLog.info("[\(self.suite, privacy: .public)/\(self.test, privacy: .public)] \(message, privacy: .public)")
+  }
+
+  /// Directory for this test's artifacts (created lazily).
+  var artifactDirectory: URL {
+    let dir = runner.outputDirectory.appendingPathComponent("artifacts", isDirectory: true)
+      .appendingPathComponent(E2EContext.slug("\(suite)-\(test)"), isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+  }
+
+  @discardableResult
+  func attach(_ data: Data, name: String) -> URL? {
+    let url = artifactDirectory.appendingPathComponent(name)
+    do {
+      try data.write(to: url)
+      artifacts.append(url.path.replacingOccurrences(of: runner.outputDirectory.path + "/", with: ""))
+      return url
+    } catch {
+      log("attach \(name) failed: \(error)")
+      return nil
+    }
+  }
+
+  /// Captures `window` (including web content when Chromium runs with --in-process-gpu) to a PNG artifact.
+  @discardableResult
+  func capture(_ window: NSWindow, _ name: String) -> CGImage? {
+    guard let image = E2ECapture.windowImage(window) else { log("capture \(name): no image"); return nil }
+    if let png = E2ECapture.pngData(image) { attach(png, name: E2EContext.slug(name) + ".png") }
+    return image
+  }
+
+  func onCleanup(_ body: @escaping @MainActor () async -> Void) { cleanups.append(body) }
+
+  func runCleanups() async {
+    for c in cleanups.reversed() { await c() }
+    cleanups.removeAll()
+  }
+
+  // MARK: Assertions
+
+  @discardableResult
+  func expect(_ condition: Bool, _ description: String, _ detail: @autoclosure () -> String? = nil) -> Bool {
+    let d = condition ? nil : detail()
+    assertions.append(E2EAssertion(description: description, passed: condition, detail: d, atMs: elapsedMs))
+    if !condition { log("✗ \(description)\(d.map { " — \($0)" } ?? "")") }
+    return condition
+  }
+
+  @discardableResult
+  func expectEqual<T: Equatable>(_ actual: T, _ expected: T, _ description: String) -> Bool {
+    expect(actual == expected, description, "expected \(expected), got \(actual)")
+  }
+
+  /// Fatal assertion: records and aborts the test when false.
+  func require(_ condition: Bool, _ description: String, _ detail: @autoclosure () -> String? = nil) throws {
+    let d = detail()
+    if !expect(condition, description, d) { throw E2EFailure(description: description + (d.map { " — \($0)" } ?? "")) }
+  }
+
+  func unwrap<T>(_ value: T?, _ description: String) throws -> T {
+    guard let value else { try require(false, description, "nil"); fatalError() }
+    expect(true, description)
+    return value
+  }
+
+  func fail(_ description: String) throws -> Never {
+    expect(false, description)
+    throw E2EFailure(description: description)
+  }
+
+  func skip(_ reason: String) throws -> Never { throw E2ESkip(description: reason) }
+  func envBlocked(_ reason: String) throws -> Never { throw E2EEnvBlocked(description: reason) }
+
+  // MARK: Steps & waits
+
+  @discardableResult
+  func step<T>(_ name: String, _ body: () async throws -> T) async throws -> T {
+    if let w = guardWindow { try env.checkForeground(w, context: "before step '\(name)'") }
+    let s0 = elapsedMs
+    let failuresBefore = assertions.filter { !$0.passed }.count
+    let state = e2eSignposter.beginInterval("step", id: e2eSignposter.makeSignpostID(), "\(self.test, privacy: .public): \(name, privacy: .public)")
+    log("▶ \(name)")
+    do {
+      let r = try await body()
+      e2eSignposter.endInterval("step", state)
+      let ok = assertions.filter { !$0.passed }.count == failuresBefore
+      steps.append(E2EStepRecord(name: name, startMs: s0, durationMs: elapsedMs - s0, passed: ok))
+      return r
+    } catch {
+      e2eSignposter.endInterval("step", state)
+      steps.append(E2EStepRecord(name: name, startMs: s0, durationMs: elapsedMs - s0, passed: false))
+      throw error
+    }
+  }
+
+  func sleep(_ seconds: TimeInterval) async {
+    try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1e9))
+  }
+
+  /// Polls `condition` until true; throws a failure (recorded as an assertion) on timeout.
+  func waitUntil(_ description: String, timeout: TimeInterval = 10, poll: TimeInterval = 0.02,
+                 _ condition: () async throws -> Bool) async throws {
+    let deadline = e2eNowNs() + UInt64(timeout * 1e9)
+    var lastError: Error?
+    while true {
+      do {
+        if try await condition() { expect(true, description); return }
+      } catch let e as E2EEnvBlocked { throw e } catch { lastError = error }
+      if e2eNowNs() >= deadline { break }
+      await sleep(poll)
+    }
+    try fail("timed out after \(timeout)s waiting for: \(description)\(lastError.map { " (last error: \($0))" } ?? "")")
+  }
+
+  /// Like `waitUntil` but returns false instead of failing.
+  func poll(timeout: TimeInterval, interval: TimeInterval = 0.02, _ condition: () async -> Bool) async -> Bool {
+    let deadline = e2eNowNs() + UInt64(timeout * 1e9)
+    repeat {
+      if await condition() { return true }
+      await sleep(interval)
+    } while e2eNowNs() < deadline
+    return await condition()
+  }
+
+  // MARK: Metrics
+
+  func metric(_ name: String, _ value: Double, unit: String = "ms") {
+    metrics.append(.single(name, value, unit: unit))
+    log("◆ \(name) = \(String(format: "%.2f", value)) \(unit)")
+  }
+
+  func metric(_ name: String, samples: [Double], unit: String = "ms", keepSamples: Bool = true) {
+    let m = E2EMetric.samples(name, samples, unit: unit, keepSamples: keepSamples)
+    metrics.append(m)
+    log("◆ \(name) n=\(samples.count) p50=\(String(format: "%.2f", m.p50 ?? .nan)) p95=\(String(format: "%.2f", m.p95 ?? .nan)) max=\(String(format: "%.2f", m.max ?? .nan)) \(unit)")
+  }
+
+  /// Times `body` (monotonic, ms) and emits an os_signpost interval with the same name.
+  @discardableResult
+  func measure<T>(_ name: String, record: Bool = true, _ body: () async throws -> T) async rethrows -> (T, Double) {
+    let state = e2eSignposter.beginInterval("measure", id: e2eSignposter.makeSignpostID(), "\(name, privacy: .public)")
+    let t0 = e2eNowNs()
+    let r = try await body()
+    let ms = Double(e2eNowNs() - t0) / 1e6
+    e2eSignposter.endInterval("measure", state)
+    if record { metric(name, ms) }
+    return (r, ms)
+  }
+
+  func mark(_ name: String) {
+    e2eSignposter.emitEvent("mark", "\(name, privacy: .public)")
+    log("⚑ \(name)")
+  }
+
+  // MARK: Fixtures
+
+  func fixture(_ path: String, _ query: [String: String] = [:]) throws -> URL {
+    guard let f = fixtures else { try skip("no fixture server (--fixtures-url)") }
+    return f.url(path, query)
+  }
+
+  static func slug(_ s: String) -> String {
+    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+    return String(s.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" })
+  }
+}

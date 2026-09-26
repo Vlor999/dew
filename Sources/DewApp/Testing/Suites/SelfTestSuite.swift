@@ -1,0 +1,274 @@
+import AppKit
+import DewCore
+
+/// Proves the harness itself on plain AppKit views (runs with the mock engine or the real one):
+/// posted events reach local monitors, tracking loops and responders; capture/pixels, timing, frame pacing,
+/// environment guards, process metrics, fixture server, invariant checker and the timeout helper all work.
+final class SelfTestSuites: E2ESuiteProvider {
+  override func suites() -> [E2ESuite] {
+    [E2ESuite("selftest") { s in
+      s.summary = "Harness self-test on native AppKit views (no web engine needed)."
+
+      s.test("input: local NSEvent monitors see posted events (postEvent) — sendEvent bypasses them", requires: [.foreground]) { ctx in
+        let w = try await ctx.testWindow("monitor")
+        var seen: [NSEvent.EventType] = []
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .leftMouseDragged]) { e in
+          if e.window === w { seen.append(e.type) }
+          return e
+        }
+        ctx.onCleanup { if let monitor { NSEvent.removeMonitor(monitor) } }
+        try await ctx.step("posted key + click + drag") {
+          await E2EInput.press("q", in: w, via: .post)
+          await E2EInput.click(at: NSPoint(x: 100, y: 100), in: w, via: .post)
+          await E2EInput.drag(from: NSPoint(x: 100, y: 100), to: NSPoint(x: 160, y: 120), in: w, duration: 0.1, via: .post)
+          await E2EInput.settle(0.1)
+        }
+        ctx.expect(seen.contains(.keyDown), "monitor saw posted keyDown", "\(seen)")
+        ctx.expect(seen.contains(.leftMouseDown), "monitor saw posted leftMouseDown", "\(seen)")
+        ctx.expect(seen.filter { $0 == .leftMouseDragged }.count >= 5, "monitor saw posted drag events", "\(seen.count)")
+        let before = seen.count
+        await E2EInput.press("w", in: w, via: .send)
+        await E2EInput.settle(0.1)
+        ctx.metric("monitor.events_seen_via_sendEvent", Double(seen.count - before), unit: "count")
+        ctx.log("sendEvent delivery was \(seen.count == before ? "NOT " : "")seen by the local monitor (expected: not seen)")
+      }
+
+      s.test("input: click an NSButton", requires: [.foreground]) { ctx in
+        let w = try await ctx.testWindow("button")
+        let target = E2ESelfTestTarget()
+        let b = NSButton(title: "Press me", target: target, action: #selector(E2ESelfTestTarget.fire(_:)))
+        b.frame = NSRect(x: 40, y: 40, width: 160, height: 40)
+        w.contentView?.addSubview(b)
+        await E2EInput.click(at: b.convert(NSPoint(x: b.bounds.midX, y: b.bounds.midY), to: nil), in: w)
+        try await ctx.waitUntil("button action fired", timeout: 2) { target.count == 1 }
+      }
+
+      s.test("input: typing into an NSTextField (incl. shifted characters)", requires: [.foreground]) { ctx in
+        let w = try await ctx.testWindow("typing")
+        let f = NSTextField(frame: NSRect(x: 40, y: 200, width: 400, height: 28))
+        w.contentView?.addSubview(f)
+        w.makeFirstResponder(f)
+        let text = "Hello, E2E 123! (dew_os) ?"
+        await E2EInput.type(text, in: w)
+        try await ctx.waitUntil("text field value", timeout: 3) { f.stringValue == text }
+        await E2EInput.press(.delete, in: w)
+        try await ctx.waitUntil("backspace removed one character", timeout: 2) { f.stringValue == String(text.dropLast()) }
+      }
+
+      s.test("input: modifier shortcuts carry flags + flagsChanged", requires: [.foreground]) { ctx in
+        let w = try await ctx.testWindow("modifiers")
+        var keys: [(String, NSEvent.ModifierFlags)] = []
+        var flagChanges = 0
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { e in
+          guard e.window === w else { return e }
+          if e.type == .flagsChanged { flagChanges += 1 } else { keys.append((e.charactersIgnoringModifiers ?? "", e.modifierFlags.intersection(.deviceIndependentFlagsMask))) }
+          return nil  // swallow (no beeps)
+        }
+        ctx.onCleanup { if let monitor { NSEvent.removeMonitor(monitor) } }
+        await E2EInput.press("k", modifiers: .command, in: w)
+        await E2EInput.press("j", modifiers: [.shift, .option], in: w)
+        await E2EInput.press(.escape, in: w)
+        await E2EInput.press(.downArrow, in: w)
+        await E2EInput.settle(0.1)
+        ctx.expectEqual(keys.count, 4, "4 keyDowns seen")
+        if keys.count == 4 {
+          ctx.expect(keys[0].0 == "k" && keys[0].1.contains(.command), "⌘K", "\(keys[0])")
+          ctx.expect(keys[1].0.lowercased() == "j" && keys[1].1.contains(.shift) && keys[1].1.contains(.option), "⇧⌥J", "\(keys[1])")
+          ctx.expect(keys[2].0 == "\u{1b}", "Esc")
+          ctx.expect(keys[3].1.contains(.function), "↓ has .function flag")
+        }
+        ctx.expect(flagChanges >= 6, "flagsChanged press/release for each modifier", "\(flagChanges)")
+      }
+
+      s.test("input: drag through an AppKit tracking loop at 120 Hz with real timing", requires: [.foreground]) { ctx in
+        let w = try await ctx.testWindow("drag")
+        let v = E2ETrackingView(frame: NSRect(x: 20, y: 20, width: 600, height: 400))
+        w.contentView?.addSubview(v)
+        let from = v.convert(NSPoint(x: 50, y: 50), to: nil), to = v.convert(NSPoint(x: 550, y: 350), to: nil)
+        let (posted, ms) = await ctx.measure("drag.duration") {
+          await E2EInput.drag(from: from, to: to, in: w, duration: 0.5, hz: 120)
+        }
+        try await ctx.waitUntil("tracking loop finished", timeout: 2) { v.finished }
+        ctx.expect(v.points.count >= Int(Double(posted) * 0.9), "tracking loop received ≥90% of \(posted) drag events", "\(v.points.count)")
+        if let last = v.points.last { ctx.expect(hypot(last.x - 550, last.y - 350) < 2, "last drag point at target", "\(last)") }
+        ctx.expect(ms > 500 && ms < 1500, "drag took real time (~0.5 s + holds)", "\(ms) ms")
+        let gaps = zip(v.times.dropFirst(), v.times).map { ($0 - $1) * 1000 }
+        if !gaps.isEmpty { ctx.metric("drag.event_interval", samples: gaps, keepSamples: false) }
+      }
+
+      s.test("input: middle click + scroll wheel via Quartz-backed events", requires: [.foreground]) { ctx in
+        let w = try await ctx.testWindow("scroll")
+        let v = E2ETrackingView(frame: NSRect(x: 20, y: 300, width: 200, height: 100))
+        w.contentView?.addSubview(v)
+        await E2EInput.click(at: v.convert(NSPoint(x: 100, y: 50), to: nil), in: w, button: .middle)
+        try await ctx.waitUntil("otherMouseDown with button 2", timeout: 2) { v.otherButtons.contains(2) }
+        let scroll = NSScrollView(frame: NSRect(x: 300, y: 20, width: 300, height: 260))
+        let doc = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 4000))
+        scroll.documentView = doc
+        scroll.hasVerticalScroller = true
+        w.contentView?.addSubview(scroll)
+        doc.scroll(NSPoint(x: 0, y: 2000))  // middle of the document
+        let before = scroll.contentView.bounds.origin.y
+        await E2EInput.smoothScroll(dy: -400, at: scroll.convert(NSPoint(x: 150, y: 130), to: nil), in: w, duration: 0.4)
+        await E2EInput.settle(0.3)
+        let after = scroll.contentView.bounds.origin.y
+        ctx.expect(abs(after - before) > 100, "scroll view moved", "before \(before) after \(after)")
+      }
+
+      s.test("capture: own window pixels without Screen Recording", requires: [.foreground]) { ctx in
+        let w = try await ctx.testWindow("capture")
+        let colors: [(NSColor, String)] = [(.systemRed, "red"), (NSColor(srgbRed: 0, green: 0.8, blue: 0, alpha: 1), "green"), (NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1), "blue")]
+        var views: [NSView] = []
+        for (i, (c, _)) in colors.enumerated() {
+          let v = NSView(frame: NSRect(x: 40 + i * 180, y: 40, width: 160, height: 160))
+          v.wantsLayer = true
+          v.layer?.backgroundColor = c.usingColorSpace(.sRGB)!.cgColor
+          w.contentView?.addSubview(v)
+          views.append(v)
+        }
+        await E2EInput.settle(0.3)
+        ctx.expect(E2ECapture.isAvailable, "CGWindowListCreateImage resolved via dlsym")
+        let img = try ctx.unwrap(ctx.capture(w, "capture-selftest"), "window image captured")
+        ctx.metric("capture.width_px", Double(img.width), unit: "px")
+        for (v, (c, name)) in zip(views, colors) {
+          let p = E2ECapture.pixel(in: v, at: NSPoint(x: 80, y: 80), image: img)
+          let sc = c.usingColorSpace(.sRGB)!
+          let expected = E2ECapture.Pixel(r: Int(sc.redComponent * 255), g: Int(sc.greenComponent * 255), b: Int(sc.blueComponent * 255))
+          ctx.expect(p.map { $0.close(to: expected, tolerance: 40) } ?? false, "\(name) square pixel", "got \(p?.description ?? "nil") want \(expected)")
+        }
+      }
+
+      s.test("timing: frame timer, signposts, monotonic measure", requires: [.foreground]) { ctx in
+        let w = try await ctx.testWindow("timing")
+        let timer = E2EFrameTimer()
+        timer.start(on: w.contentView!)
+        await ctx.sleep(1.0)
+        timer.stop()
+        let sum = timer.summary()
+        ctx.expect(sum.frames >= 30, "display link delivered frames for 1 s", "\(sum.frames)")
+        timer.record(into: ctx, prefix: "idle")
+        let (_, ms) = await ctx.measure("sleep50") { await ctx.sleep(0.05) }
+        ctx.expect(ms >= 45 && ms < 200, "measure(sleep 50 ms) plausible", "\(ms)")
+      }
+
+      s.test("env: foreground guard, window census, process metrics, crash scan") { ctx in
+        let w = try await ctx.testWindow("env")
+        do { try await ctx.env.ensureForeground(w); ctx.expect(true, "foreground acquired") }
+        catch let e as E2EEnvBlocked { ctx.log("ENV-BLOCKED (reported, not failed): \(e.description)") }
+        let census = ctx.env.windowCensus()
+        ctx.metric("windows.total", Double(census.total), unit: "count")
+        ctx.metric("windows.engine_owned", Double(census.engineOwned), unit: "count")
+        let snap = E2EProcess.snapshot()
+        ctx.expect(snap.processes.first?.residentBytes ?? 0 > 10_000_000, "own RSS > 10 MB", "\(snap.processes.first?.residentBytes ?? 0)")
+        ctx.metric("process.rss_mb", Double(snap.residentBytes) / 1_048_576, unit: "MB")
+        ctx.metric("process.footprint_mb", Double(snap.footprintBytes) / 1_048_576, unit: "MB")
+        ctx.metric("process.helpers", Double(snap.helperCount), unit: "count")
+        ctx.expect(snap.cpuNs > 0, "CPU time readable")
+        ctx.expect(E2EProcess.startTime() != nil, "process start time via sysctl")
+        let launch = ctx.runner.timeline.relative()
+        ctx.expect(launch["hooksInstalled"] != nil && launch["didFinishLaunching"] != nil, "launch timeline recorded", "\(launch)")
+        for (k, v) in launch { ctx.metric("launch.\(k)", v) }
+        let reports = E2EEnvironment.crashReports(since: Date().addingTimeInterval(-86400 * 7))
+        ctx.metric("crash_reports.last_7_days", Double(reports.count), unit: "count")
+      }
+
+      s.test("fixtures: server health, hit counters, reports", requires: [.fixtures]) { ctx in
+        let f = try ctx.unwrap(ctx.fixtures, "fixtures client")
+        ctx.expect(await f.healthy(), "server /__health")
+        ctx.expect(f.altOrigin != nil && f.refusedOrigin != nil, "config loaded (alt + refused origins)")
+        await f.resetHits()
+        _ = try? await URLSession.shared.data(from: f.url("/tab", ["n": "1"]))
+        _ = try? await URLSession.shared.data(from: f.url("/tab", ["n": "2"]))
+        ctx.expectEqual(await f.hits("/tab"), 2, "hit counter")
+        var req = URLRequest(url: f.url("/__report", ["key": "selftest.k"]))
+        req.httpMethod = "POST"; req.httpBody = Data("{\"v\":42}".utf8)
+        _ = try? await URLSession.shared.data(for: req)
+        ctx.expectEqual(await f.report("selftest.k")["v"].int, 42, "report roundtrip")
+      }
+
+      s.test("invariants: tab-tree checker detects each rule") { ctx in
+        func t(_ id: String, _ parent: String? = nil, _ area: E2ETabSnapshot.Area = .main) -> E2ETabSnapshot {
+          E2ETabSnapshot(id: id, title: id, url: nil, parentID: parent, area: area)
+        }
+        let good = E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("b", "a"), t("c", "a"), t("d"), t("s", nil, .side)], primaryTabID: "a", secondaryTabID: "s")
+        ctx.expect(E2ETabInvariants.check([good]).isEmpty, "valid tree passes", "\(E2ETabInvariants.check([good]))")
+        let cases: [(String, E2EWorkspaceSnapshot)] = [
+          ("depth", E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("b", "a"), t("c", "b")])),
+          ("contiguity", E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("x"), t("b", "a")])),
+          ("same-area", E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("b", "a", .side)])),
+          ("first-not-subpage", E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("b", "z"), t("z")])),
+          ("primary", E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("s", nil, .side)], primaryTabID: "s")),
+        ]
+        for (rule, ws) in cases {
+          let v = E2ETabInvariants.check([ws])
+          ctx.expect(v.contains { $0.rule == rule }, "detects \(rule)", "\(v)")
+        }
+        let dup = E2ETabInvariants.check([good, E2EWorkspaceSnapshot(id: "w2", title: "W2", tabs: [t("a")])])
+        ctx.expect(dup.contains { $0.rule == "unique" }, "detects a tab in two workspaces")
+        let cons = E2ETabInvariants.conservation(before: [good], after: [E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("b", "a")])])
+        ctx.expect(cons.contains { $0.hasPrefix("lost") }, "conservation detects lost tabs", "\(cons)")
+      }
+
+      s.test("runner: timeout helper abandons a hung body") { ctx in
+        let t0 = e2eNowNs()
+        let outcome = await withTimeout(0.2) { try await Task.sleep(nanoseconds: 5_000_000_000) }
+        let ms = Double(e2eNowNs() - t0) / 1e6
+        if case .timedOut = outcome { ctx.expect(true, "timed out") } else { ctx.expect(false, "timed out", "\(outcome)") }
+        ctx.expect(ms < 1000, "returned promptly", "\(ms) ms")
+      }
+
+      s.test("engine kit: browser + probe round-trip (mock or real engine)", requires: [.foreground]) { ctx in
+        let url = ctx.fixtures?.url("/nav/a.html") ?? URL(string: "https://example.invalid/a")!
+        let b = try await ctx.openBrowser(url, waitForLoad: !ctx.runner.engineIsMock)
+        try await ctx.waitUntil("state callback delivered with committed URL", timeout: 20) { b.probe.changes(.url) > 0 && b.state.url?.path == url.path }
+        ctx.metric("engine.is_mock", ctx.runner.engineIsMock ? 1 : 0, unit: "bool")
+        ctx.log("engine: \(ctx.engine.versionDescription)")
+      }
+    }]
+  }
+}
+
+// MARK: - Helpers for self tests
+
+@MainActor
+final class E2ESelfTestTarget: NSObject {
+  var count = 0
+  @objc func fire(_ sender: Any?) { count += 1 }
+}
+
+/// Collects drag points through a classic AppKit tracking loop (`nextEvent(matching:)`), like custom drag engines.
+final class E2ETrackingView: NSView {
+  var points: [NSPoint] = []
+  var times: [TimeInterval] = []
+  var finished = false
+  var otherButtons: [Int] = []
+  override func mouseDown(with event: NSEvent) {
+    points.removeAll(); times.removeAll(); finished = false
+    while let e = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantFuture, inMode: .eventTracking, dequeue: true) {
+      if e.type == .leftMouseUp { break }
+      points.append(convert(e.locationInWindow, from: nil))
+      times.append(ProcessInfo.processInfo.systemUptime)
+    }
+    finished = true
+  }
+  override func otherMouseDown(with event: NSEvent) { otherButtons.append(event.buttonNumber) }
+}
+
+extension E2EContext {
+  /// Plain AppKit test window (registered as "ours" for ghost-key accounting), closed after the test.
+  func testWindow(_ name: String, size: NSSize = NSSize(width: 900, height: 600), foreground: Bool = true) async throws -> NSWindow {
+    let w = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+    w.title = "E2E self-test — \(name)"
+    w.isReleasedWhenClosed = false
+    w.contentView = NSView(frame: NSRect(origin: .zero, size: size))
+    w.center()
+    env.registerOwnWindow(w)
+    w.makeKeyAndOrderFront(nil)
+    onCleanup { w.orderOut(nil); w.close() }
+    if foreground {
+      try await env.ensureForeground(w)
+      guardWindow = w
+    }
+    return w
+  }
+}
