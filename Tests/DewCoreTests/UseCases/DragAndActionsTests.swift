@@ -161,6 +161,8 @@ final class TabDragRulesTests: XCTestCase {
   func testDropOnPlusCreatesANamedWorkspaceWithWholeSelection() {
     tab("x"); let a = tab("a"); let b = tab("b")
     actions.toggleSelection(a); actions.toggleSelection(b)
+    var made: [Workspace] = []
+    actions.onWorkspaceMadeForPages = { made.append($0) }
     let s = TabDragSession(draggingTab: a)
     TabDropResolver.dropOnNewWorkspaceButton(session: s, actions: actions)
     let created = library.currentWorkspace!
@@ -171,6 +173,7 @@ final class TabDragRulesTests: XCTestCase {
     XCTAssertEqual(created.tabs.map(\.title), ["a", "b"], "multi-select branch runs (fixed bug)")
     XCTAssertTrue(created.primaryTab === a)
     XCTAssertTrue(ws.liveState.selection.isEmpty)
+    XCTAssertEqual(made.map(\.id), [created.id], "Dew Agent may name it from its pages")
     actions.removeTab(a)
     actions.removeTab(b)
     XCTAssertTrue(library.workspaces.contains(created), "emptied, it stays")
@@ -342,6 +345,20 @@ final class BrowserActionsTests: XCTestCase {
     XCTAssertEqual(ws.liveState.selection.map(\.title), ["a", "b", "b1"])
     actions.toggleSelection(ws.tabs[2])
     XCTAssertEqual(ws.liveState.selection.count, 3, "a child can't be deselected while its parent is selected")
+  }
+
+  func testSharedWithMeInboxIsSpecialAndHiddenWhileEmpty() {
+    let inbox = actions.ensureSharedWithMe()
+    XCTAssertTrue(inbox.isSpecial)
+    XCTAssertEqual(inbox.icon, "📬")
+    XCTAssertTrue(actions.ensureSharedWithMe() === inbox, "idempotent")
+    XCTAssertFalse(library.visibleWorkspaces.contains(inbox), "hidden while empty and not current")
+    XCTAssertEqual(library.workspaces.last, inbox, "specials after regulars")
+    let created = actions.createWorkspace(title: "New", icon: "⭐️", goTo: false)
+    XCTAssertEqual(library.workspaces.last, inbox)
+    XCTAssertEqual(library.workspaces.firstIndex(of: created), library.workspaces.count - 2)
+    let plan = OpenInWorkspaceUseCase.plan(for: URL(string: "https://example.com"), in: library)
+    XCTAssertTrue(plan.targetWorkspace === inbox)
   }
 
   func testNextPreviousWrapAndSkipCollapsed() {

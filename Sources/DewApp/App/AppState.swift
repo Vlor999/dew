@@ -84,6 +84,7 @@ final class AppState {
   /// First launch: seed a workspace; then restore the active pages and start autosave.
   func start() {
     let ws = actions.ensureWorkspaceExists()
+    actions.ensureSharedWithMe()
     if ws.tabs.isEmpty && library.workspaces.count == 1 && session.readAppState(AppStateKey.didSeedDefaultWorkspace) == nil {
       session.writeAppState(AppStateKey.didSeedDefaultWorkspace, "1")
     }

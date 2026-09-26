@@ -90,14 +90,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     open(url)
   }
 
-  /// External link: honour the site's "open in workspace" preference; otherwise a new tab in the current
-  /// workspace (the external mini-window variant is a documented gap).
+  /// External link (Dew as default browser): the site's page preference picks the workspace
+  /// ("Shared with me" by default); with pop-outs on (default) the page opens in a mini-window, otherwise it is shown
+  /// in the main window.
   func open(_ url: URL) {
     guard let app = appState else { pendingURLs.append(url); return }
     let plan = OpenInWorkspaceUseCase.plan(for: url, in: app.library)
-    let target = plan.targetWorkspace?.isSharedWithMe == false ? plan.targetWorkspace : app.currentWorkspace
-    app.actions.createTab(in: target ?? app.currentWorkspace, url: url, switchToTab: true, createLastTab: true)
-    mainWindowController?.window?.makeKeyAndOrderFront(nil)
+    let target = plan.targetWorkspace ?? app.actions.ensureSharedWithMe()
+    guard let tab = app.actions.createTab(in: target, url: url, switchToTab: false, createLastTab: true) else { return }
+    if plan.closePopOut {
+      app.actions.goToTab(tab)
+      mainWindowController?.window?.makeKeyAndOrderFront(nil)
+    } else {
+      app.effects.openMiniWindows(for: [tab])
+    }
     NSApp.activate()
   }
 

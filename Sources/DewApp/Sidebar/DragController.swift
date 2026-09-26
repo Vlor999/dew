@@ -73,13 +73,15 @@ final class DragController {
     guard isDragging else { return false }
     switch event.type {
     case .leftMouseDragged:
+      // Not consumed: the view that started the drag keeps receiving its events and ends normally (so the row's button
+      // never stays pressed); it can't fire its action, as starting the drag let go of its press.
       handleDragged(event)
-      return true
+      return false
     case .leftMouseUp:
       guard lastMouseUpNumber != event.eventNumber else { return true }
       lastMouseUpNumber = event.eventNumber
       handleMouseUp(event)
-      return true
+      return false
     case .keyDown where event.keyCode == 53: // Esc cancels (safe improvement)
       finish()
       return true
