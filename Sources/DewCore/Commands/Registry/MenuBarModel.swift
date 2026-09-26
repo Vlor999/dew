@@ -18,9 +18,9 @@ public struct MenuBarModel: Sendable, Equatable {
     public var kind: Kind
     /// Key equivalent (lowercase character or special key) + modifiers; `nil` = none.
     public var shortcut: Shortcut?
-    /// The key event is already handled by the keyboard pipeline: render the equivalent for display but don't let
-    /// the menu fire it a second time (`NSMenuItem.keyEquivalent` left empty + the glyph shown via the title/attributed
-    /// key-equivalent, or `allowsKeyEquivalentWhenHidden = false`).
+    /// The keyboard pipeline always consumes this key (⌘Q hold-to-quit): don't install it as a real key equivalent.
+    /// Other items keep real key equivalents: they fire only when the pipeline passed the key (e.g. ⌘K while a native
+    /// text field has focus).
     public var handledByPipeline: Bool
 
     public init(id: String, title: String, kind: Kind, shortcut: Shortcut? = nil, handledByPipeline: Bool = false) {
@@ -44,7 +44,7 @@ public extension CommandEnvironment {
   /// app expands with the standard AppKit items; File › New/Save/Close are intentionally absent (⌘W never closes the
   /// main window).
   func menuBarModel() -> MenuBarModel {
-    func commandItem(_ id: CommandID, _ title: String, handledByPipeline: Bool = true) -> MenuBarModel.Item {
+    func commandItem(_ id: CommandID, _ title: String, handledByPipeline: Bool = false) -> MenuBarModel.Item {
       MenuBarModel.Item(id: id.rawValue, title: title, kind: .command(id), shortcut: shortcuts.displayShortcut(for: id), handledByPipeline: handledByPipeline)
     }
     return MenuBarModel(menus: [
@@ -84,8 +84,7 @@ public extension CommandEnvironment {
         .init(id: "emoji", title: "Emoji & Symbols", kind: .command(.showEmojiPicker), shortcut: Shortcut(" ", [.command, .control])),
       ]),
       .init(title: "View", items: [
-        .init(id: "fullScreen", title: "Enter Full Screen", kind: .command(.windowFullscreen), shortcut: shortcuts.displayShortcut(for: .windowFullscreen),
-              handledByPipeline: true),
+        .init(id: "fullScreen", title: "Enter Full Screen", kind: .command(.windowFullscreen), shortcut: shortcuts.displayShortcut(for: .windowFullscreen)),
       ]),
       .init(title: "Commands", items: [
         // Ignored in Insert mode so web apps keep their own ⌘K (the pipeline's second pass still runs it if unused).
@@ -95,8 +94,17 @@ public extension CommandEnvironment {
         .init(id: "window", title: "Window", kind: .system("window")),
       ]),
       .init(title: "Help", items: [
-        commandItem(.showHelp, "Dew Help", handledByPipeline: false),
+        commandItem(.showHelp, "Dew Help"),
       ]),
     ])
+  }
+}
+
+public extension CommandEnvironment {
+  /// Run a menu item's command. `keyEvent` is the key-down that triggered it (nil for mouse clicks).
+  /// In Insert mode ⌘K (key code 40) is ignored so web apps keep their own ⌘K.
+  func performMenuCommand(_ id: CommandID, keyEvent: KeyEvent?) {
+    if id == .lazySearchCommands, keyboard.inInsertMode, keyEvent?.keyCode == 40 { return }
+    run(id, keyboardShortcut: keyEvent != nil)
   }
 }

@@ -1,0 +1,502 @@
+import AppKit
+import XCTest
+@testable import DewCore
+
+/// Translator fake: US table with per-key overrides (e.g. French AZERTY digits).
+@MainActor
+final class FakeKeyTranslator: KeyTranslating {
+  var overrides: [UInt16: Character] = [:]
+  var layoutID: String? = "com.apple.keylayout.US"
+  func baseCharacter(forKeyCode keyCode: UInt16, useABCLayout: Bool) -> Character? {
+    if !useABCLayout, let character = overrides[keyCode] { return character }
+    return USKeyLayout.characters[keyCode]
+  }
+  var currentLayoutID: String? { layoutID }
+}
+
+@MainActor
+final class KeyEventPipelineTests: XCTestCase {
+  private var context: PreviewCommandContext!
+  private var env: CommandEnvironment!
+  private var pipeline: KeyEventPipeline!
+  private var translator: FakeKeyTranslator!
+  private var time: TimeInterval = 1000
+  private var terminated = 0
+
+  override func setUp() async throws {
+    context = PreviewCommandContext.sample()
+    context.focusedArea = .primary
+    env = CommandEnvironment(context: context, settingsPersistence: InMemorySettingsPersistence())
+    env.timing.quitHold = 0.05
+    env.timing.modifierLongPress = 0.05
+    env.timing.escapeUnfocusDelay = 0.01
+    env.terminate = { [unowned self] in self.terminated += 1 }
+    translator = FakeKeyTranslator()
+    pipeline = KeyEventPipeline(env: env, translator: translator)
+    terminated = 0
+  }
+
+  // MARK: Synthetic events
+
+  /// Real `NSEvent`s (as the local monitor receives them), converted with `KeyEvent(_:)`.
+  private func event(_ type: NSEvent.EventType, keyCode: UInt16, characters: String, flags: NSEvent.ModifierFlags = [], repeat isARepeat: Bool = false,
+                     timestamp: TimeInterval? = nil) -> KeyEvent {
+    if timestamp == nil { time += 0.05 }
+    let ns = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: timestamp ?? time, windowNumber: 0, context: nil,
+                              characters: characters, charactersIgnoringModifiers: characters, isARepeat: isARepeat, keyCode: keyCode)!
+    return KeyEvent(ns)
+  }
+
+  private func down(_ character: Character, _ flags: NSEvent.ModifierFlags = [], repeat isARepeat: Bool = false) -> KeyEvent {
+    event(.keyDown, keyCode: USKeyLayout.keyCode(for: character)!, characters: String(character), flags: flags, repeat: isARepeat)
+  }
+
+  private func up(_ character: Character, _ flags: NSEvent.ModifierFlags = []) -> KeyEvent {
+    event(.keyUp, keyCode: USKeyLayout.keyCode(for: character)!, characters: String(character), flags: flags)
+  }
+
+  private func arrowDown(_ keyCode: UInt16, _ flags: NSEvent.ModifierFlags = []) -> KeyEvent {
+    event(.keyDown, keyCode: keyCode, characters: USKeyLayout.eventCharacters(forKeyCode: keyCode)!, flags: flags.union([.function, .numericPad]))
+  }
+
+  private var page: KeyboardFocusSnapshot { KeyboardFocusSnapshot(window: .main, responder: .webContent(.primary), editableFocused: false) }
+  private var typingInPage: KeyboardFocusSnapshot { KeyboardFocusSnapshot(window: .main, responder: .webContent(.primary), editableFocused: true) }
+  private var appChrome: KeyboardFocusSnapshot { KeyboardFocusSnapshot(window: .main, responder: .window) }
+
+  private func press(_ character: Character, _ flags: NSEvent.ModifierFlags = [], _ snapshot: KeyboardFocusSnapshot) -> (down: KeyDispatch, up: KeyDispatch) {
+    let d = pipeline.handleKeyDown(down(character, flags), snapshot: snapshot)
+    let u = pipeline.handleKeyUp(up(character, flags), snapshot: snapshot)
+    return (d, u)
+  }
+
+  private func flags(_ flags: NSEvent.ModifierFlags) {
+    time += 0.05
+    pipeline.handleFlagsChanged(ShortcutModifiers(rawValue: flags.rawValue), timestamp: time)
+  }
+
+  private func closedTabs() -> Int { context.log.filter { $0.hasPrefix("closeTab") }.count }
+
+  // MARK: Single keys and editable focus
+
+  func testSingleKeyShortcutRunsAndSwallowsItsKeyUp() {
+    let primary = context.primaryTabID!
+    let result = press("d", [], page)
+    XCTAssertEqual(result.down, .consume)
+    XCTAssertEqual(result.up, .consume, "keyUp of a consumed keyDown is swallowed")
+    XCTAssertTrue(context.log.contains("closeTab(\(primary))"))
+    XCTAssertEqual(pipeline.handleKeyUp(up("x"), snapshot: page), .passThrough)
+  }
+
+  func testSingleKeysAreSuppressedWhileTypingInAPage() {
+    let result = press("d", [], typingInPage)
+    XCTAssertEqual(result.down, .passThrough)
+    XCTAssertEqual(result.up, .passThrough)
+    XCTAssertEqual(closedTabs(), 0)
+  }
+
+  func testOverrideKeyInvertsWhileTyping() {
+    flags(.function)
+    XCTAssertTrue(env.keyboard.overrideMode)
+    XCTAssertEqual(pipeline.handleKeyDown(down("d", .function), snapshot: typingInPage), .consume)
+    XCTAssertEqual(closedTabs(), 1)
+    flags([])
+    XCTAssertFalse(env.keyboard.overrideMode)
+  }
+
+  func testControlCanBeTheOverrideModifier() {
+    env.settings.settings.overrideModifier = .control
+    flags(.control)
+    XCTAssertTrue(env.keyboard.overrideMode)
+    XCTAssertEqual(pipeline.handleKeyDown(down("d", .control), snapshot: typingInPage), .consume)
+  }
+
+  // MARK: Layer-behind (pre vs post dispatch)
+
+  func testLayerBehindShortcutWaitsForThePage() {
+    // ⌘T with the page focused: pre-dispatch passes it to the page…
+    let cmdT = down("t", .command)
+    XCTAssertEqual(pipeline.handleKeyDown(cmdT, snapshot: page), .passThrough)
+    XCTAssertFalse(context.log.contains("newPage(side:false)"))
+    // …the page didn't consume it → the engine's post-dispatch path runs it.
+    XCTAssertTrue(pipeline.handleUnconsumedKeyDown(cmdT, snapshot: page))
+    XCTAssertTrue(context.log.contains("newPage(side:false)"))
+    XCTAssertEqual(pipeline.handleKeyUp(up("t", .command), snapshot: page), .consume)
+  }
+
+  func testLayerBehindFiresImmediatelyWhenNativeChromeHasFocus() {
+    context.focusedArea = .app
+    XCTAssertEqual(pipeline.handleKeyDown(down("r", .command), snapshot: appChrome), .consume)
+    XCTAssertTrue(context.log.contains { $0.hasPrefix("reload(") })
+  }
+
+  func testSameTimestampRedispatchRunsSecondPass() {
+    let cmdR = down("r", .command)
+    XCTAssertEqual(pipeline.handleKeyDown(cmdR, snapshot: page), .passThrough)
+    XCTAssertEqual(pipeline.handleKeyDown(cmdR, snapshot: page), .consume, "old WebKit re-dispatch path")
+    XCTAssertTrue(context.log.contains { $0.hasPrefix("reload(") })
+  }
+
+  func testCommandShortcutsRunAfterThePageIgnoresThemWhileTyping() {
+    let cmdK = down("k", .command)
+    XCTAssertEqual(pipeline.handleKeyDown(cmdK, snapshot: typingInPage), .passThrough, "mapping is nil while typing")
+    XCTAssertTrue(pipeline.handleUnconsumedKeyDown(cmdK, snapshot: typingInPage))
+    XCTAssertEqual(env.modals.modal, .lazySearch(LazySearchRequest(filter: .command)))
+  }
+
+  func testSecondPassIgnoresSingleKeysAndCommandZWhenWebsitePreferred() {
+    XCTAssertFalse(pipeline.handleUnconsumedKeyDown(down("d"), snapshot: typingInPage), "single keys never run post-dispatch")
+    context.chrome.focusMode = true // default preference → website preferred in focus mode
+    XCTAssertFalse(pipeline.handleUnconsumedKeyDown(down("z", .command), snapshot: page))
+    XCTAssertFalse(context.log.contains("undo"))
+    context.chrome.focusMode = false
+    XCTAssertTrue(pipeline.handleUnconsumedKeyDown(down("z", .command), snapshot: page))
+    XCTAssertTrue(context.log.contains("undo"))
+  }
+
+  // MARK: Blocked shortcuts
+
+  func testBlockedDoublePressShowsShortcutsDisabledOncePerDay() {
+    context.chrome.focusMode = true
+    context.chrome.leftPanelShowing = false
+    context.chrome.topBarShowing = false
+    XCTAssertEqual(press("d", [], page).down, .passThrough)
+    XCTAssertTrue(context.toasts.isEmpty)
+    XCTAssertEqual(press("d", [], page).down, .passThrough)
+    XCTAssertEqual(context.toasts.map(\.title), ["Shortcuts disabled"])
+    XCTAssertEqual(context.toasts.first?.subtitle, "Currently, website shortcuts are preferred.")
+    XCTAssertEqual(context.toasts.first?.shortcutText, "Hold")
+    XCTAssertTrue(context.toasts.first?.decaying == true)
+    _ = press("d", [], page)
+    _ = press("d", [], page)
+    XCTAssertEqual(context.toasts.count, 1, "rate limited to once per day")
+    XCTAssertEqual(closedTabs(), 0)
+  }
+
+  func testSlowDoublePressDoesNotToast() {
+    context.chrome.focusMode = true
+    context.chrome.leftPanelShowing = false
+    context.chrome.topBarShowing = false
+    _ = press("d", [], page)
+    time += 1
+    _ = press("d", [], page)
+    XCTAssertTrue(context.toasts.isEmpty)
+  }
+
+  func testGlobalCommandsRunEvenWhenBlocked() {
+    context.chrome.focusMode = true
+    context.chrome.leftPanelShowing = false
+    context.chrome.topBarShowing = false
+    XCTAssertEqual(pipeline.handleKeyDown(arrowDown(KeyCode.leftArrow, .command), snapshot: page), .consume)
+    XCTAssertTrue(context.chrome.leftPanelShowing)
+    // F (focus mode) is global by default ("enter and leave with the same shortcut").
+    XCTAssertEqual(pipeline.handleKeyDown(down("f"), snapshot: page), .consume)
+    XCTAssertFalse(context.chrome.focusMode)
+  }
+
+  // MARK: Esc
+
+  func testEscapeClicksOutOfModals() {
+    env.run(.lazySearch)
+    XCTAssertEqual(pipeline.handleKeyDown(event(.keyDown, keyCode: KeyCode.escape, characters: "\u{1B}"), snapshot: page), .consume)
+    XCTAssertNil(env.modals.modal)
+  }
+
+  func testEscapeRunsCancelOfSensitiveOperation() {
+    env.run(.clearHistory)
+    XCTAssertNotNil(env.modals.modal)
+    XCTAssertEqual(pipeline.handleKeyDown(event(.keyDown, keyCode: KeyCode.escape, characters: "\u{1B}"), snapshot: page), .consume)
+    XCTAssertNil(env.modals.modal)
+    XCTAssertFalse(context.log.contains("clearHistory"))
+  }
+
+  func testEscapeGoesToPopupPage() {
+    env.modals.present(.popup(tabID: UUID()))
+    XCTAssertEqual(pipeline.handleKeyDown(event(.keyDown, keyCode: KeyCode.escape, characters: "\u{1B}"), snapshot: page), .passThrough)
+    XCTAssertTrue(env.modals.modal?.isPopup == true)
+  }
+
+  func testEscapeLeavesPageTextFieldAfterDelay() async throws {
+    let esc = event(.keyDown, keyCode: KeyCode.escape, characters: "\u{1B}")
+    XCTAssertEqual(pipeline.handleKeyDown(esc, snapshot: typingInPage), .passThrough, "the page still sees Esc")
+    XCTAssertTrue(context.scripts.isEmpty)
+    try await Task.sleep(nanoseconds: 100_000_000)
+    XCTAssertEqual(context.scripts.last?.script, PageFocusScripts.unfocus)
+    XCTAssertEqual(context.scripts.last?.tabID, context.primaryTabID)
+  }
+
+  func testEscapeClearsMultiSelect() {
+    context.selectedTabIDs = [context.tabs[0].id]
+    XCTAssertEqual(pipeline.handleKeyDown(event(.keyDown, keyCode: KeyCode.escape, characters: "\u{1B}"), snapshot: page), .consume)
+    XCTAssertTrue(context.selectedTabIDs.isEmpty)
+  }
+
+  // MARK: Insert mode
+
+  func testInsertModeIsStickyUntilCommandEscape() {
+    XCTAssertEqual(pipeline.handleKeyDown(down("i"), snapshot: page), .consume)
+    XCTAssertTrue(env.keyboard.inInsertMode)
+    // Dew single keys are off (the page gets them), even without an editable focused.
+    XCTAssertEqual(pipeline.handleKeyDown(down("d"), snapshot: page), .passThrough)
+    XCTAssertEqual(closedTabs(), 0)
+    // Releasing modifiers doesn't end the override while in insert mode.
+    flags([])
+    XCTAssertTrue(env.keyboard.overrideMode)
+    // ⌘⎋ exits (and is not swallowed).
+    XCTAssertEqual(pipeline.handleKeyDown(event(.keyDown, keyCode: KeyCode.escape, characters: "\u{1B}", flags: .command), snapshot: page), .passThrough)
+    XCTAssertFalse(env.keyboard.inInsertMode)
+    XCTAssertEqual(pipeline.handleKeyDown(down("d"), snapshot: page), .consume)
+  }
+
+  func testCommandEscapeLeavesFocusMode() {
+    context.chrome.focusMode = true
+    _ = pipeline.handleKeyDown(event(.keyDown, keyCode: KeyCode.escape, characters: "\u{1B}", flags: .command), snapshot: page)
+    XCTAssertFalse(context.chrome.focusMode)
+  }
+
+  // MARK: ⌘Q
+
+  func testCommandQTapShowsQuittingAndDoubleTapQuits() async throws {
+    XCTAssertEqual(press("q", .command, page).down, .consume)
+    XCTAssertEqual(env.modals.modal, .quitting)
+    XCTAssertEqual(terminated, 0)
+    XCTAssertEqual(pipeline.handleKeyDown(down("q", .command), snapshot: page), .consume)
+    XCTAssertEqual(terminated, 1, "second ⌘Q while the modal shows quits")
+  }
+
+  func testCommandQTapThenWaitDismisses() async throws {
+    _ = press("q", .command, page)
+    try await Task.sleep(nanoseconds: 150_000_000)
+    XCTAssertNil(env.modals.modal)
+    XCTAssertEqual(terminated, 0)
+  }
+
+  func testCommandQHoldQuits() async throws {
+    XCTAssertEqual(pipeline.handleKeyDown(down("q", .command), snapshot: page), .consume)
+    XCTAssertEqual(pipeline.handleKeyDown(down("q", .command, repeat: true), snapshot: page), .consume, "auto-repeat swallowed")
+    try await Task.sleep(nanoseconds: 150_000_000)
+    XCTAssertEqual(terminated, 1)
+  }
+
+  func testQuitProtectionOff() {
+    env.settings.settings.blockAccidentalQuitProtection = true
+    _ = pipeline.handleKeyDown(down("q", .command), snapshot: page)
+    XCTAssertEqual(terminated, 1)
+  }
+
+  // MARK: Lazy Search field
+
+  func testSpaceOnEmptyCommandBarFieldClosesIt() {
+    env.run(.lazySearch)
+    let emptyField = KeyboardFocusSnapshot(window: .main, responder: .textField(isCommandBar: true, isEmpty: true))
+    XCTAssertEqual(pipeline.handleKeyDown(down(" "), snapshot: emptyField), .consume)
+    XCTAssertNil(env.modals.modal)
+  }
+
+  func testTypingInCommandBarFieldPassesThrough() {
+    env.run(.lazySearch)
+    let field = KeyboardFocusSnapshot(window: .main, responder: .textField(isCommandBar: true, isEmpty: false))
+    XCTAssertEqual(pipeline.handleKeyDown(down(" "), snapshot: field), .passThrough)
+    XCTAssertEqual(pipeline.handleKeyDown(down("d"), snapshot: field), .passThrough)
+    XCTAssertNotNil(env.modals.modal)
+  }
+
+  func testNativeTextFieldGetsKeys() {
+    let field = KeyboardFocusSnapshot(window: .main, responder: .textField(isCommandBar: false, isEmpty: false))
+    XCTAssertEqual(pipeline.handleKeyDown(down("d"), snapshot: field), .passThrough)
+    XCTAssertEqual(closedTabs(), 0)
+  }
+
+  // MARK: Focus keys
+
+  func testCommandSemicolonTogglesFocus() {
+    context.secondaryTabID = context.tabs[1].id
+    context.chrome.rightPanelShowing = true
+    XCTAssertEqual(pipeline.handleKeyDown(down(";", .command), snapshot: page), .consume)
+    XCTAssertEqual(context.focusedArea, .secondary)
+  }
+
+  func testControlJMovesFocusThenScrolls() {
+    context.focusedArea = .secondary
+    let splitPage = KeyboardFocusSnapshot(window: .main, responder: .webContent(.secondary))
+    XCTAssertEqual(pipeline.handleKeyDown(down("j", .control), snapshot: splitPage), .passThrough)
+    XCTAssertEqual(context.focusedArea, .primary)
+  }
+
+  func testArrowShortcutsMatchWithImplicitFunctionFlag() {
+    XCTAssertEqual(pipeline.handleKeyDown(arrowDown(KeyCode.downArrow), snapshot: page), .consume)
+    XCTAssertTrue(context.log.contains("goToNextTab(primary:true)"))
+    XCTAssertEqual(pipeline.handleKeyDown(arrowDown(KeyCode.upArrow, .command), snapshot: page), .consume)
+    XCTAssertTrue(context.log.contains("goToPreviousWorkspace"))
+  }
+
+  // MARK: Remapping, layouts, single keys
+
+  func testRecordingAShortcut() {
+    env.keyboard.recording = (.renameMainPage, nil)
+    XCTAssertEqual(pipeline.handleKeyDown(down("n", [.command, .option]), snapshot: page), .consume)
+    XCTAssertEqual(env.shortcuts.shortcuts(for: .renameMainPage), [Shortcut("n", [.command, .option])])
+    XCTAssertNil(env.keyboard.recording)
+    XCTAssertEqual(pipeline.handleKeyDown(down("n", [.command, .option]), snapshot: page), .consume)
+    XCTAssertEqual(env.modals.modal, .renameTab(tabID: context.primaryTabID!))
+  }
+
+  func testEscapeCancelsRecording() {
+    env.keyboard.recording = (.renameMainPage, nil)
+    XCTAssertEqual(pipeline.handleKeyDown(event(.keyDown, keyCode: KeyCode.escape, characters: "\u{1B}"), snapshot: page), .consume)
+    XCTAssertEqual(env.shortcuts.shortcuts(for: .renameMainPage), [])
+  }
+
+  func testFrenchLayoutMatchesBaseCharacterOfPhysicalKey() {
+    translator.overrides = [18: "&"]
+    env.shortcuts.setKeyboardLayout("com.apple.keylayout.French")
+    // ⌘ + the key whose base character is "&" (physical 1) → go to workspace 1.
+    context.currentWorkspaceID = context.workspaces[2].id
+    let cmd1 = event(.keyDown, keyCode: 18, characters: "&", flags: .command)
+    XCTAssertEqual(pipeline.handleKeyDown(cmd1, snapshot: page), .consume)
+    XCTAssertEqual(context.currentWorkspaceID, context.workspaces[0].id)
+  }
+
+  func testUSPhysicalPositionsWithoutLayoutTable() {
+    // Layout without a table (e.g. Dvorak): the ABC translation of the physical key is matched.
+    translator.overrides = [2: "e"]
+    XCTAssertEqual(pipeline.handleKeyDown(event(.keyDown, keyCode: 2, characters: "e"), snapshot: page), .consume)
+    XCTAssertEqual(closedTabs(), 1, "physical D key")
+  }
+
+  func testDisabledSingleKeyShortcuts() {
+    env.setMappingMode(.traditional)
+    env.settings.settings.enableSingleKeyShortcuts = false
+    XCTAssertEqual(pipeline.handleKeyDown(down("d"), snapshot: page), .passThrough)
+    XCTAssertEqual(pipeline.handleKeyDown(down("d", .command), snapshot: page), .consume)
+  }
+
+  // MARK: Classic shortcuts
+
+  func testModernClassicAliasShowsNudge() {
+    context.focusedArea = .app
+    XCTAssertEqual(pipeline.handleKeyDown(down("z", .command), snapshot: appChrome), .consume)
+    XCTAssertTrue(context.log.contains("undo"))
+    XCTAssertEqual(context.toasts.last?.title, "Next time, try the Dew way!")
+    XCTAssertEqual(context.toasts.last?.shortcut, Shortcut("z"))
+  }
+
+  func testUnmappedClassicShortcutShowsAboutShortcuts() {
+    let cmdShiftT = down("t", [.command, .shift])
+    XCTAssertEqual(pipeline.handleKeyDown(cmdShiftT, snapshot: page), .passThrough)
+    XCTAssertTrue(pipeline.handleUnconsumedKeyDown(cmdShiftT, snapshot: page))
+    guard case .modalAlert(let content, _) = env.modals.modal else { return XCTFail() }
+    XCTAssertEqual(content.title, "About Shortcuts…")
+  }
+
+  // MARK: Windows, popups, mini-windows
+
+  func testCommandWClosesNonMainWindows() {
+    let devTools = KeyboardFocusSnapshot(window: .other(htmlFullscreenTabID: nil), responder: .devTools)
+    XCTAssertEqual(pipeline.handleKeyDown(down("w", .command), snapshot: devTools), .consumeAndCloseKeyWindow)
+    XCTAssertEqual(pipeline.handleKeyDown(down("d"), snapshot: devTools), .passThrough)
+  }
+
+  func testPiPShortcutInHTMLFullscreenWindow() {
+    let tab = context.tabs[3].id
+    let fullscreen = KeyboardFocusSnapshot(window: .other(htmlFullscreenTabID: tab), responder: .webContent(.primary))
+    XCTAssertEqual(pipeline.handleKeyDown(down("o"), snapshot: fullscreen), .consume)
+    XCTAssertTrue(context.log.contains("togglePictureInPicture(\(tab))"))
+  }
+
+  func testCommandWInMainWindowMarksActivePageDone() {
+    let cmdW = down("w", .command)
+    XCTAssertEqual(pipeline.handleKeyDown(cmdW, snapshot: page), .passThrough)
+    XCTAssertTrue(pipeline.handleUnconsumedKeyDown(cmdW, snapshot: page))
+    XCTAssertEqual(closedTabs(), 1)
+  }
+
+  func testMiniWindowUsesPopOutMapping() {
+    let mini = context.tabs[2].id
+    context.miniWindowTabID = mini
+    let snapshot = KeyboardFocusSnapshot(window: .miniWindow(tabID: mini), responder: .webContent(.primary))
+    XCTAssertEqual(pipeline.handleKeyDown(down("d"), snapshot: snapshot), .consume)
+    XCTAssertTrue(context.log.contains("closeTab(\(mini))"))
+    XCTAssertEqual(pipeline.handleKeyDown(down(" "), snapshot: snapshot), .passThrough, "Lazy Search isn't in the mini-window mapping")
+  }
+
+  func testPopupModalUsesPopupMapping() {
+    let popup = UUID()
+    env.modals.present(.popup(tabID: popup))
+    XCTAssertEqual(pipeline.handleKeyDown(down("d"), snapshot: page), .consume)
+    XCTAssertTrue(context.log.contains("handlePopup(close)"))
+    XCTAssertNil(env.modals.modal)
+  }
+
+  func testModalBlocksAppShortcutsButNotCommandBarGuaranteedOnes() {
+    env.modals.present(.help)
+    XCTAssertEqual(pipeline.handleKeyDown(down("d"), snapshot: appChrome), .passThrough)
+    XCTAssertEqual(closedTabs(), 0)
+  }
+
+  // MARK: Override pass-through
+
+  func testOverridePassThroughDeliversPlainKeyToPage() {
+    env.settings.settings.shortcutPreference = .preferDew
+    flags(.function)
+    // fn+D: Dew shortcuts are now blocked (override inverts) → the page gets a plain "d".
+    let fnD = down("d", .function)
+    guard case .replace(let replaced) = pipeline.handleKeyDown(fnD, snapshot: page) else { return XCTFail("expected replacement") }
+    XCTAssertFalse(replaced.modifiers.contains(.function))
+    XCTAssertEqual(replaced.characters, "d")
+    // fn+↓ arrives as PageDown → delivered as ↓.
+    let pageDown = event(.keyDown, keyCode: 121, characters: "\u{F72D}", flags: .function)
+    guard case .replace(let arrow) = pipeline.handleKeyDown(pageDown, snapshot: page) else { return XCTFail("expected replacement") }
+    XCTAssertEqual(arrow.keyCode, KeyCode.downArrow)
+    XCTAssertEqual(arrow.characters, "\u{F701}")
+    XCTAssertEqual(closedTabs(), 0)
+  }
+
+  // MARK: Modifier gestures
+
+  func testDoubleTapModifierIsALockGesture() {
+    let before = env.keyboard.modifierLockGestureCount
+    flags(.option)
+    flags([])
+    flags(.option)
+    XCTAssertTrue(env.keyboard.modifiersDoubleTapped)
+    XCTAssertEqual(env.keyboard.modifierLockGestureCount, before + 1)
+    XCTAssertEqual(env.keyboard.lastLockGestureModifiers, .option)
+    flags([])
+    time += 1
+    flags(.option)
+    XCTAssertFalse(env.keyboard.modifiersDoubleTapped, "too slow")
+    XCTAssertEqual(env.keyboard.modifierLockGestureCount, before + 1)
+  }
+
+  func testLongPressModifierIsALockGesture() async throws {
+    let before = env.keyboard.modifierLockGestureCount
+    flags(.shift)
+    try await Task.sleep(nanoseconds: 150_000_000)
+    XCTAssertTrue(env.keyboard.modifiersLongPressed)
+    XCTAssertEqual(env.keyboard.modifierLockGestureCount, before + 1)
+    flags([])
+    XCTAssertFalse(env.keyboard.modifiersLongPressed)
+  }
+
+  func testCancelledDelaysDropTheirAction() async throws {
+    // Regression guard: a cancelled delay must not run its action.
+    var ran = false
+    let delay = DelayedAction()
+    delay.schedule(after: 0.05) { ran = true }
+    delay.cancel()
+    try await Task.sleep(nanoseconds: 120_000_000)
+    XCTAssertFalse(ran)
+  }
+
+  func testOverridePeekShowsLeftPanelInFocusMode() async throws {
+    context.chrome.focusMode = true
+    context.chrome.leftPanelShowing = false
+    context.chrome.topBarShowing = false
+    env.timing.overridePeekDelay = 0.01
+    flags(.function)
+    try await Task.sleep(nanoseconds: 80_000_000)
+    XCTAssertTrue(context.chrome.leftPanelShowing, "peeks while fn is held and Dew shortcuts become preferred")
+    flags([])
+    XCTAssertFalse(context.chrome.leftPanelShowing, "restored on release")
+  }
+}

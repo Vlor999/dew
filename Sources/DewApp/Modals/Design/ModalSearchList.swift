@@ -1,0 +1,453 @@
+import Observation
+import DewCore
+import SwiftUI
+
+/// A row of a list modal.
+struct ModalOption: Identifiable {
+  var id = UUID()
+  var title: String
+  var subtitle: String?
+  var rightText: String?
+  var icon: IconSpec
+  var iconColor: Color?
+  var iconSize: CGFloat?
+  var applyCircleMask = true
+  var shortcutLabels: [String]?
+  var disabled = false
+  var action: @MainActor () -> Void
+
+  init(id: UUID = UUID(), title: String, subtitle: String? = nil, rightText: String? = nil, icon: IconSpec, iconColor: Color? = nil,
+       iconSize: CGFloat? = nil, applyCircleMask: Bool = true, shortcutLabels: [String]? = nil, disabled: Bool = false,
+       action: @escaping @MainActor () -> Void) {
+    self.id = id; self.title = title; self.subtitle = subtitle; self.rightText = rightText; self.icon = icon; self.iconColor = iconColor
+    self.iconSize = iconSize; self.applyCircleMask = applyCircleMask; self.shortcutLabels = shortcutLabels; self.disabled = disabled; self.action = action
+  }
+}
+
+/// Keyboard/mouse highlight shared by the list and the text field: hover is ignored for 0.2 s after
+/// the list appears or scrolls under the mouse.
+@MainActor
+@Observable
+final class HighlightState {
+  var index = 0
+  @ObservationIgnored var byMouse = false
+  @ObservationIgnored private(set) var blockHover = false
+  @ObservationIgnored private let unblock = DelayedAction()
+
+  func blockHoverBriefly(_ seconds: TimeInterval = 0.2) {
+    blockHover = true
+    unblock.schedule(after: seconds) { [weak self] in self?.blockHover = false }
+  }
+
+  func setBlockHover(_ blocked: Bool) {
+    unblock.cancel()
+    blockHover = blocked
+  }
+
+  func hover(_ index: Int) {
+    guard !blockHover, self.index != index else { return }
+    byMouse = true
+    self.index = index
+  }
+}
+
+enum ModalSearchStyle { case compact, standard, history, popover
+  var scale: CGFloat { self == .popover ? 0.8 : 1 }
+}
+
+private struct CommandEnvironmentKey: EnvironmentKey {
+  static let defaultValue: CommandEnvironment? = nil
+}
+
+extension EnvironmentValues {
+  var commandEnvironment: CommandEnvironment? {
+    get { self[CommandEnvironmentKey.self] }
+    set { self[CommandEnvironmentKey.self] = newValue }
+  }
+}
+
+/// Generic "icon + field + list" modal chrome.
+struct ModalSearchList<SettingsView: View>: View {
+  @Environment(\.commandTheme) private var theme
+  @Environment(\.commandEnvironment) private var env
+
+  var fixedPlaceholder: String?
+  var placeholder = ""
+  var initialText: String?
+  var style: ModalSearchStyle = .standard
+  var iconName: String?
+  var celebratingCompletion = false
+  var primary = true
+  var maxContentHeight: CGFloat = 250
+  var options: [ModalOption]
+  var searchOptionsOverride: ((String) -> [ModalOption])?
+  var hint: ModalHintPill?
+  var cancel: (() -> Void)?
+  var showSettingsOverride: ((ModalOption?) -> Bool?)?
+  var settingsView: (() -> SettingsView)?
+
+  @State private var text: String
+  @State private var highlight = HighlightState()
+  @State private var taskComplete: ModalOption?
+  @State private var contentHeight: CGFloat = 0
+  @State private var showSettings = false
+
+  init(fixedPlaceholder: String? = nil, placeholder: String = "", initialText: String? = nil, style: ModalSearchStyle = .standard,
+       iconName: String? = nil, celebratingCompletion: Bool = false, primary: Bool = true, maxContentHeight: CGFloat = 250,
+       options: [ModalOption], searchOptionsOverride: ((String) -> [ModalOption])? = nil, hint: ModalHintPill? = nil,
+       cancel: (() -> Void)? = nil, showSettingsOnOpen: Bool = false, showSettingsOverride: ((ModalOption?) -> Bool?)? = nil,
+       settingsView: (() -> SettingsView)?) {
+    self.fixedPlaceholder = fixedPlaceholder; self.placeholder = placeholder; self.initialText = initialText; self.style = style
+    self.iconName = iconName; self.celebratingCompletion = celebratingCompletion; self.primary = primary; self.maxContentHeight = maxContentHeight
+    self.options = options; self.searchOptionsOverride = searchOptionsOverride; self.hint = hint; self.cancel = cancel
+    self.showSettingsOverride = showSettingsOverride; self.settingsView = settingsView
+    self._text = State(initialValue: initialText ?? "")
+    self._showSettings = State(initialValue: showSettingsOnOpen)
+  }
+
+  /// Old filtering: shortcut-label matches (fewest labels first), then title contains, then subtitle contains, then the
+  /// dynamic rows from `searchOptionsOverride`.
+  static func filter(_ options: [ModalOption], text: String, override: ((String) -> [ModalOption])?) -> [ModalOption] {
+    var result: [ModalOption] = []
+    if text.isEmpty {
+      result = options
+    } else if !options.isEmpty {
+      let lower = text.lowercased()
+      var shortcutMatches: [ModalOption] = [], titleMatches: [ModalOption] = [], subtitleMatches: [ModalOption] = []
+      for option in options {
+        if let labels = option.shortcutLabels, labels.map({ $0.lowercased() }).contains(lower) { shortcutMatches.append(option); continue }
+        if option.title.lowercased().contains(lower) { titleMatches.append(option); continue }
+        if option.subtitle?.lowercased().contains(lower) ?? false { subtitleMatches.append(option) }
+      }
+      shortcutMatches.sort { ($0.shortcutLabels?.count ?? 0) < ($1.shortcutLabels?.count ?? 0) }
+      result = shortcutMatches + titleMatches + subtitleMatches
+    }
+    if let override { result += override(text) }
+    return result
+  }
+
+  private var searchedOptions: [ModalOption] { Self.filter(options, text: text, override: searchOptionsOverride) }
+
+  private func choose(_ index: Int) {
+    let searched = searchedOptions
+    guard !searched.isEmpty, taskComplete == nil else { return }
+    let option = searched[min(index, searched.count - 1)]
+    guard !option.disabled else { return }
+    taskComplete = option
+    text = option.title
+    let delay = celebratingCompletion ? (env?.timing.modalCelebrateDelay ?? 0.5) : (env?.timing.modalChooseDelay ?? 0.3)
+    Task { @MainActor in
+      try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+      env?.modals.dismiss()
+      option.action()
+    }
+  }
+
+  private func dismiss() {
+    if let cancel { cancel() } else { env?.modals.dismiss() }
+  }
+
+  var body: some View {
+    let searched = searchedOptions
+    VStack(spacing: 6) {
+      if let hint { hint }
+      VStack(alignment: .leading, spacing: 0) {
+        ModalTextFieldHeader(celebratingCompletion: celebratingCompletion, taskComplete: taskComplete != nil,
+                             contentLeadingPadding: style == .popover ? 11.5 : 20.5, showSettings: $showSettings,
+                             hasSettings: settingsView != nil && showSettingsOverride == nil) {
+          HStack(spacing: 12) {
+            Group {
+              if let option = taskComplete {
+                IconGlyph(icon: option.icon, color: option.iconColor, font: .system(size: 20 * style.scale).weight(.medium), size: 20 * style.scale)
+              } else if let iconName {
+                Image(systemName: iconName)
+                  .foregroundColor(.primary)
+                  .font(.system(size: 20 * style.scale).weight(.medium))
+              }
+            }
+            .frame(width: 20 * style.scale + 5, alignment: .leading)
+            .padding(.leading, style == .standard || style == .popover ? 0 : 4)
+            .padding(.trailing, style == .standard ? 15 : 0)
+
+            HStack(spacing: 0) {
+              if let fixedPlaceholder {
+                Text(fixedPlaceholder + (fixedPlaceholder.last == "#" ? "" : " "))
+                  .font(.system(size: 20 * style.scale, weight: .regular))
+                  .foregroundColor(text.isEmpty ? Color.secondary.opacity(0.5) : .primary)
+              }
+              NavigableTextField(
+                placeholder: placeholder, text: $text, fontSize: 20 * style.scale, insertionColor: primary ? theme.accent : theme.accentAlt,
+                options: .init(numberOfOptions: searched.count, highlightedIndex: $highlight.index, choose: choose),
+                cancel: dismiss, disabled: taskComplete != nil)
+              .clipped()
+            }
+            .padding(.leading, -5)
+          }
+          .animation(.cmdFastSnap, value: taskComplete != nil)
+        } settings: {
+          if let settingsView { settingsView() }
+        }
+
+        if taskComplete == nil {
+          ModalOptionList(options: searched, highlight: highlight, primary: primary, choose: choose, contentHeight: $contentHeight)
+            .frame(height: min(contentHeight, maxContentHeight))
+        }
+      }
+      .onExitCommand { dismiss() }
+      .modifier(ModalCardBackground(style: style))
+    }
+    .onChange(of: text) { _, _ in
+      highlight.index = 0
+      if showSettingsOverride?(searched.first) == false { showSettings = false }
+    }
+    .onChange(of: highlight.index) { _, index in
+      if let forced = showSettingsOverride?(searched[cmdSafe: index]) { showSettings = forced }
+    }
+    .onAppear {
+      if let forced = showSettingsOverride?(searched.first) { showSettings = forced }
+    }
+  }
+}
+
+extension ModalSearchList where SettingsView == EmptyView {
+  init(fixedPlaceholder: String? = nil, placeholder: String = "", initialText: String? = nil, style: ModalSearchStyle = .standard,
+       iconName: String? = nil, celebratingCompletion: Bool = false, primary: Bool = true, maxContentHeight: CGFloat = 250,
+       options: [ModalOption], searchOptionsOverride: ((String) -> [ModalOption])? = nil, hint: ModalHintPill? = nil, cancel: (() -> Void)? = nil) {
+    self.init(fixedPlaceholder: fixedPlaceholder, placeholder: placeholder, initialText: initialText, style: style, iconName: iconName,
+              celebratingCompletion: celebratingCompletion, primary: primary, maxContentHeight: maxContentHeight, options: options,
+              searchOptionsOverride: searchOptionsOverride, hint: hint, cancel: cancel, settingsView: nil)
+  }
+}
+
+private struct ModalCardBackground: ViewModifier {
+  let style: ModalSearchStyle
+  func body(content: Content) -> some View {
+    if style == .popover {
+      content.shadow(color: Color(white: 0.1).opacity(0.03), radius: 3, y: 1)
+    } else {
+      content.background(ModalGlassSurface()).cmdPanelOverlay(cornerRadius: 14)
+    }
+  }
+}
+
+/// 60 pt field row with "Done 🎉" / settings gear.
+struct ModalTextFieldHeader<Content: View, Settings: View>: View {
+  @Environment(\.commandTheme) private var theme
+  var celebratingCompletion: Bool
+  var taskComplete: Bool
+  var contentLeadingPadding: CGFloat = 20.5
+  @Binding var showSettings: Bool
+  var hasSettings = false
+  @ViewBuilder var content: () -> Content
+  @ViewBuilder var settings: () -> Settings
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      ZStack {
+        HStack { content() }
+          .frame(height: 60)
+          .padding(.leading, contentLeadingPadding)
+        if celebratingCompletion && taskComplete {
+          HStack {
+            Spacer()
+            Text("Done 🎉")
+              .font(.system(size: 14, weight: .regular))
+              .padding(.trailing, 10)
+              .transition(.move(edge: .trailing))
+          }
+        } else if hasSettings {
+          HStack {
+            Spacer()
+            Button { showSettings.toggle() } label: {
+              Image(systemName: "gearshape.fill")
+                .font(.title2)
+                .foregroundColor(showSettings ? theme.accent : Color.secondary.opacity(0.4))
+                .padding(5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 10)
+          }
+        }
+      }
+      .animation(.easeOut(duration: 0.1), value: celebratingCompletion && taskComplete)
+      if showSettings {
+        settings()
+        Divider()
+      }
+    }
+  }
+}
+
+extension ModalTextFieldHeader where Settings == EmptyView {
+  init(celebratingCompletion: Bool, taskComplete: Bool, contentLeadingPadding: CGFloat = 20.5, @ViewBuilder content: @escaping () -> Content) {
+    self.init(celebratingCompletion: celebratingCompletion, taskComplete: taskComplete, contentLeadingPadding: contentLeadingPadding,
+              showSettings: .constant(false), hasSettings: false, content: content, settings: { EmptyView() })
+  }
+}
+
+/// Scrollable option list with keyboard auto-scroll and hover highlight.
+struct ModalOptionList: View {
+  let options: [ModalOption]
+  let highlight: HighlightState
+  var primary = true
+  let choose: (Int) -> Void
+  @Binding var contentHeight: CGFloat
+
+  var body: some View {
+    ScrollViewReader { proxy in
+      ScrollView(.vertical, showsIndicators: false) {
+        VStack(alignment: .leading, spacing: 0) {
+          ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
+            ModalOptionRow(option: option, highlighted: highlight.index == index, primary: primary)
+              .id(option.id)
+              .onTapGesture { choose(index) }
+              .onHover { hovering in if hovering { highlight.hover(index) } }
+          }
+        }
+        .padding(.bottom, 8)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+      }
+      .onAppear { highlight.blockHoverBriefly() }
+      .onChange(of: highlight.index) { previous, index in
+        guard !highlight.byMouse else { highlight.byMouse = false; return }
+        guard !options.isEmpty else { return }
+        let target = index > previous ? min(index + 1, options.count - 1) : max(index - 1, 0)
+        highlight.blockHoverBriefly()
+        proxy.scrollTo(options[target].id)
+      }
+    }
+  }
+}
+
+/// Row of a list modal.
+struct ModalOptionRow: View {
+  @Environment(\.commandTheme) private var theme
+  let option: ModalOption
+  let highlighted: Bool
+  var primary = true
+  var skinny = false
+  @State private var pulsed = false
+
+  private var iconSize: CGFloat {
+    if let size = option.iconSize { return size }
+    let name: String?
+    switch option.icon {
+    case .symbol(let s): name = s
+    case .favicon(_, let fallback), .image(_, let fallback): name = fallback
+    default: name = nil
+    }
+    if let name, name.contains("circle.fill") {
+      let chars = Array(name)
+      return chars.count > 1 && chars[1] == "." ? 27 : 20
+    }
+    return 16
+  }
+
+  var body: some View {
+    HStack(alignment: .center, spacing: skinny ? 2 : 10) {
+      IconGlyph(icon: option.icon, color: option.iconColor, font: .system(size: iconSize, weight: .regular), size: 30,
+                applyCircleMask: option.applyCircleMask && !option.icon.isIconLike)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(verbatim: option.title)
+          .font(.system(size: 14, weight: .regular))
+          .padding(.leading, skinny ? 0 : 10)
+          .foregroundColor(.primary)
+        if let subtitle = option.subtitle {
+          Text(verbatim: subtitle)
+            .font(.system(size: 14, weight: .regular))
+            .padding(.leading, skinny ? 0 : 10)
+            .foregroundColor(.secondary)
+        }
+      }
+      .opacity(highlighted ? 1 : 0.7)
+      Spacer()
+      if let rightText = option.rightText {
+        Spacer()
+        Text(rightText)
+          .font(.system(size: 14, weight: .regular))
+          .padding(.leading, 10)
+          .foregroundColor(.secondary)
+      }
+      if let labels = option.shortcutLabels {
+        HStack(alignment: .center, spacing: 0) {
+          ForEach(Array(labels.enumerated()), id: \.offset) { _, label in
+            KeycapView(token: label, style: KeycapView.style(for: labels))
+          }
+        }
+      }
+    }
+    .padding(.horizontal, skinny ? 10 : 20)
+    .padding(.vertical, skinny ? 5 : 15)
+    .background(
+      HoveredSurface(tint: primary ? theme.accent : theme.accentAlt)
+        .opacity(highlighted ? 1 : 0)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
+        .padding(.horizontal, 8)
+    )
+    .contentShape(Rectangle())
+    .scaleEffect(pulsed ? 1.008 : 1)
+    .animation(.cmdFastSnap, value: pulsed)
+    .onChange(of: highlighted) { _, isHighlighted in
+      guard isHighlighted else { return }
+      pulsed = true
+      Task { @MainActor in
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        pulsed = false
+      }
+    }
+  }
+}
+
+/// Hint pill shown above a list modal after a delay.
+struct ModalHintPill: View {
+  @Environment(\.commandTheme) private var theme
+  let title: String
+  var icon = "💡"
+  var shortcutText: String?
+  var shortcutLabels: [String]?
+  var showAfter: TimeInterval = 2
+  var fadeInDuration: TimeInterval = 1
+  @State private var showing = false
+
+  var body: some View {
+    HStack(spacing: 10) {
+      IconGlyph(icon: .symbol(icon), font: .system(size: 24), size: 30)
+      HStack(alignment: .firstTextBaseline, spacing: 0) {
+        Text(LocalizedStringKey(title))
+          .font(.system(size: 14))
+          .foregroundColor(.primary)
+          .lineLimit(1)
+        Spacer(minLength: 10)
+        if let shortcutLabels {
+          HStack(alignment: .center, spacing: 0) {
+            Text(shortcutText ?? "next time, hit ")
+              .foregroundColor(.secondary)
+              .lineLimit(1)
+              .padding(.trailing, 1)
+            ForEach(Array(shortcutLabels.enumerated()), id: \.offset) { _, label in
+              KeycapView(token: label, style: KeycapView.style(for: shortcutLabels))
+            }
+          }
+          .layoutPriority(2)
+        }
+      }
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 5)
+    .background(theme.background)
+    .opacity(showing ? 1 : 0)
+    .cmdPanelOverlay(cornerRadius: 8)
+    .offset(y: showing ? 0 : 50)
+    .animation(.easeInOut(duration: fadeInDuration), value: showing)
+    .task {
+      try? await Task.sleep(nanoseconds: UInt64(showAfter * 1_000_000_000))
+      guard !Task.isCancelled else { return }
+      showing = true
+    }
+  }
+}
+
+extension Array {
+  subscript(cmdSafe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
+}

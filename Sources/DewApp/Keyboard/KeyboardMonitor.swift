@@ -1,0 +1,151 @@
+import AppKit
+import DewCore
+
+/// Builds `KeyboardFocusSnapshot`s from the live window/responder state. The shell configures how to recognise its
+/// windows and web views; defaults cover the common cases.
+@MainActor
+final class KeyboardFocusResolver {
+  let context: any CommandContext
+  /// The main Dew window (set by the shell).
+  weak var mainWindow: NSWindow?
+  /// Tab shown by a pop-out mini-window, if `window` is one.
+  var miniWindowTabID: (NSWindow) -> UUID? = { _ in nil }
+  /// Tab whose HTML5 fullscreen window this is (the PiP shortcut keeps working there).
+  var htmlFullscreenTabID: (NSWindow) -> UUID? = { _ in nil }
+  /// Web area of a responder (a view inside a browser's `BrowserHandle.view`). Defaults to the context's focus area.
+  var webArea: (NSResponder) -> FocusArea? = { _ in nil }
+  /// Responder is a DevTools view.
+  var isDevTools: (NSResponder) -> Bool = { _ in false }
+  /// Responder belongs to an extension popup hosted in the side panel.
+  var isExtensionPopup: (NSResponder) -> Bool = { _ in false }
+
+  init(context: any CommandContext) { self.context = context }
+
+  func snapshot(for window: NSWindow?) -> KeyboardFocusSnapshot {
+    guard let window else { return KeyboardFocusSnapshot(window: .none, responder: .window) }
+    let kind: KeyboardFocusSnapshot.Window
+    if let tabID = miniWindowTabID(window) {
+      kind = .miniWindow(tabID: tabID)
+    } else if mainWindow == nil || window === mainWindow {
+      kind = .main
+    } else {
+      kind = .other(htmlFullscreenTabID: htmlFullscreenTabID(window))
+    }
+    return KeyboardFocusSnapshot(window: kind, responder: responder(in: window), editableFocused: context.isEditableFocused)
+  }
+
+  private func responder(in window: NSWindow) -> KeyboardFocusSnapshot.Responder {
+    guard let firstResponder = window.firstResponder, firstResponder !== window else { return .window }
+    if isDevTools(firstResponder) { return .devTools }
+    if isExtensionPopup(firstResponder) { return .extensionPopup }
+    if let area = webArea(firstResponder) { return .webContent(area) }
+    if let textView = firstResponder as? NSTextView {
+      return .textField(isCommandBar: CommandBarFieldRegistry.isCommandBarFieldEditor(textView), isEmpty: textView.string.isEmpty)
+    }
+    if firstResponder is NSTextField { return .textField(isCommandBar: false, isEmpty: false) }
+    let area = context.focusedArea
+    return area == .app ? .window : .webContent(area)
+  }
+}
+
+/// Carries an `NSEvent` through `MainActor.assumeIsolated` (monitors are always called on the main thread).
+private struct EventBox: @unchecked Sendable {
+  let event: NSEvent?
+  init(_ event: NSEvent?) { self.event = event }
+}
+
+/// Installs the NSEvent local monitors (keyDown, keyUp, flagsChanged) that feed the pipeline. Local monitors run for
+/// events dequeued from the app's event queue — real input and `NSApp.postEvent(_:atStart:)` — before any view (and
+/// before Chromium) sees them. Modifier state is always read from the event, never from hardware.
+@MainActor
+final class KeyboardMonitor {
+  let pipeline: KeyEventPipeline
+  let resolver: KeyboardFocusResolver
+  var translator: SystemKeyTranslator?
+  /// Counts events seen by the monitor (E2E self-test: prove posted events went through it).
+  private(set) var observedKeyDowns = 0
+  private var monitors: [Any] = []
+  private var observers: [NSObjectProtocol] = []
+
+  init(pipeline: KeyEventPipeline, resolver: KeyboardFocusResolver, translator: SystemKeyTranslator?) {
+    self.pipeline = pipeline
+    self.resolver = resolver
+    self.translator = translator
+  }
+
+  func install() {
+    guard monitors.isEmpty else { return }
+    // Monitors run on the main thread; events are boxed to cross the (nominal) isolation boundary.
+    if let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
+      let box = EventBox(event)
+      return MainActor.assumeIsolated { EventBox(self?.keyDown(box.event!) ?? box.event) }.event
+    }) { monitors.append(monitor) }
+    if let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp, handler: { [weak self] event in
+      let box = EventBox(event)
+      return MainActor.assumeIsolated { EventBox(self?.keyUp(box.event!) ?? box.event) }.event
+    }) { monitors.append(monitor) }
+    if let monitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] event in
+      let box = EventBox(event)
+      MainActor.assumeIsolated { self?.flagsChanged(box.event!) }
+      return event
+    }) { monitors.append(monitor) }
+
+    let center = NotificationCenter.default
+    observers.append(center.addObserver(forName: NSTextInputContext.keyboardSelectionDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.keyboardLayoutChanged() }
+    })
+    // Releasing focus resets override mode (a held fn/⌃ won't deliver its keyUp to us).
+    observers.append(center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.pipeline.handleFlagsChanged([], timestamp: ProcessInfo.processInfo.systemUptime) }
+    })
+    keyboardLayoutChanged()
+  }
+
+  func uninstall() {
+    monitors.forEach(NSEvent.removeMonitor)
+    monitors = []
+    observers.forEach(NotificationCenter.default.removeObserver)
+    observers = []
+  }
+
+  private func keyDown(_ event: NSEvent) -> NSEvent? {
+    observedKeyDowns += 1
+    let snapshot = resolver.snapshot(for: event.window ?? NSApp.keyWindow)
+    switch pipeline.handleKeyDown(KeyEvent(event), snapshot: snapshot) {
+    case .passThrough:
+      return event
+    case .consume:
+      return nil
+    case .consumeAndCloseKeyWindow:
+      (event.window ?? NSApp.keyWindow)?.performClose(nil)
+      return nil
+    case .replace(let replacement):
+      return replacement.nsEvent(type: .keyDown, windowNumber: event.windowNumber) ?? event
+    }
+  }
+
+  private func keyUp(_ event: NSEvent) -> NSEvent? {
+    let snapshot = resolver.snapshot(for: event.window ?? NSApp.keyWindow)
+    switch pipeline.handleKeyUp(KeyEvent(event), snapshot: snapshot) {
+    case .passThrough: return event
+    case .replace(let replacement): return replacement.nsEvent(type: .keyUp, windowNumber: event.windowNumber) ?? event
+    case .consume, .consumeAndCloseKeyWindow: return nil
+    }
+  }
+
+  private func flagsChanged(_ event: NSEvent) {
+    pipeline.handleFlagsChanged(ShortcutModifiers(rawValue: event.modifierFlags.rawValue), timestamp: event.timestamp)
+  }
+
+  private func keyboardLayoutChanged() {
+    translator?.invalidate()
+    pipeline.env.shortcuts.setKeyboardLayout(pipeline.translator.currentLayoutID)
+  }
+
+  /// Engine path: `BrowserHandleDelegate.browser(_:handleKeyEvent:isPreDispatch:)`. Pre-dispatch events were already
+  /// handled by the monitor; unconsumed key-downs run the layer-behind second pass.
+  func handleEngineKeyEvent(_ event: NSEvent, isPreDispatch: Bool) -> Bool {
+    guard !isPreDispatch, event.type == .keyDown else { return false }
+    return pipeline.handleUnconsumedKeyDown(KeyEvent(event), snapshot: resolver.snapshot(for: event.window ?? NSApp.keyWindow))
+  }
+}
