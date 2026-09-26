@@ -1,0 +1,187 @@
+import SwiftUI
+import XCTest
+@testable import DewCore
+
+@MainActor
+final class PaletteTests: XCTestCase {
+  private let colourful = PageColors(sampledTop: RGBA(hex: "202124"), themeColor: RGBA(hex: "3B5998"))
+
+  // MARK: Setting
+
+  func testColorSchemeSettingTitlesAndDefault() {
+    XCTAssertEqual(ColorSchemeSetting.default, .magic)
+    XCTAssertEqual(ColorSchemeSetting.allCases.map(\.rawValue), ["light", "dark", "system", "magic"])
+    XCTAssertEqual(ColorSchemeSetting.magic.displayTitle, "🔮 Magic")
+    XCTAssertTrue(ColorSchemeSetting.magic.subtitle.hasPrefix("Magically matches the active webpage"))
+    XCTAssertNil(ColorSchemeSetting.magic.webViewColorScheme)
+    XCTAssertEqual(ColorSchemeSetting.dark.webViewColorScheme, .dark)
+  }
+
+  func testNonMagicReturnsBrandColours() {
+    let palette = Palette(setting: .light)
+    palette.apply(page: colourful)
+    XCTAssertEqual(palette.background, .staticBackground)
+    XCTAssertEqual(palette.accent, .accentMain)
+    XCTAssertEqual(palette.accentAlt, .accentSide)
+    XCTAssertEqual(palette.accentComplement, .accentComplement)
+    XCTAssertEqual(palette.accentHereModifier, Swatch.pink)
+    XCTAssertEqual(palette.preferredColorScheme, .light)
+    assertHex(palette.titleBar.rgba(for: Appearances.light), "FFF2E8")
+    assertHex(palette.titleBar.rgba(for: Appearances.dark), "232630")
+
+    palette.setting = .dark
+    XCTAssertEqual(palette.preferredColorScheme, .dark)
+    palette.setting = .system
+    XCTAssertNil(palette.preferredColorScheme)
+    XCTAssertNil(palette.titleBarColorScheme)
+  }
+
+  // MARK: Magic accent
+
+  func testMagicUsesColourfulThemeColourAsAccent() {
+    let palette = Palette(setting: .magic)
+    palette.apply(page: PageColors(themeColor: RGBA(hex: "3B5998")))
+    let expected = RGBA(hex: "3B5998")!.roundedToAccent(targetSaturation: palette.colorfulTargetSaturation)!
+    assertHex(palette.accent.rgba(for: Appearances.light), expected.hex)
+    assertHex(palette.accentComplement.rgba(for: Appearances.dark), expected.hex)
+  }
+
+  func testMagicAccentFallsBackToSampledTopThenFavicon() {
+    let fromTop = PageColors(sampledTop: RGBA(hex: "FF6600"), themeColor: RGBA(hex: "808080"))
+    assertHex(fromTop.accentCandidate(), RGBA(hex: "FF6600")!.roundedToAccent()!.hex)
+    let fromFavicon = PageColors(themeColor: RGBA(hex: "808080"), faviconAccent: RGBA(hex: "42CA7C"))
+    assertHex(fromFavicon.accentCandidate(), "42CA7C", tolerance: 0)
+    let overridden = PageColors(themeColor: RGBA(hex: "3B5998"), accentOverride: RGBA(hex: "FF6600"))
+    assertHex(overridden.accentCandidate(), RGBA(hex: "FF6600")!.roundedToAccent()!.hex)
+  }
+
+  func testMonochromeAccentRejectedUnlessFaviconColourIncluded() {
+    let palette = Palette(setting: .magic)
+    palette.apply(page: PageColors(background: RGBA(hex: "FFFFFF"), faviconAccent: RGBA(hex: "808080")))
+    XCTAssertEqual(palette.accent, .accentMain)
+    XCTAssertEqual(palette.accentHereModifier, Swatch.pink)
+
+    palette.includeFaviconColor = true
+    XCTAssertNotEqual(palette.accent, .accentMain)
+    // monoChromeSafe grey: readable lightness per appearance.
+    XCTAssertLessThan(palette.accent.hsluv(for: Appearances.light).lightness, 50)
+    XCTAssertGreaterThan(palette.accent.hsluv(for: Appearances.dark).lightness, 50)
+    // Monochrome accent → accentAlt stays fig.
+    XCTAssertEqual(palette.accentAlt, .accentSide)
+  }
+
+  func testAccentAltIsAccentRehuedTo273() {
+    let palette = Palette(setting: .magic)
+    palette.apply(page: PageColors(themeColor: RGBA(hex: "3B5998")))
+    XCTAssertEqual(palette.accentAlt.hsluv(for: Appearances.light).hue, 273.2, accuracy: 0.05)
+    XCTAssertEqual(palette.accentAlt.hsluv(for: Appearances.light).lightness, palette.accent.hsluv(for: Appearances.light).lightness, accuracy: 0.05)
+
+    // No page accent: mandarin re-hued (raw P3 components).
+    palette.apply(page: nil)
+    XCTAssertEqual(palette.accent, .accentMain)
+    assertHex(palette.accentAlt.rgba(for: Appearances.light), "B7A3FF")
+    assertHex(palette.accentAlt.rgba(for: Appearances.dark), "C9BBFF")
+  }
+
+  // MARK: Magic background & appearance
+
+  func testDarkPageColourGivesDarkScheme() {
+    let palette = Palette(setting: .magic)
+    palette.apply(page: PageColors(sampledTop: RGBA(hex: "202124")))
+    XCTAssertEqual(palette.preferredColorScheme, .dark)
+    XCTAssertEqual(palette.titleBarColorScheme, .dark)
+    let expected = RGBA(hex: "202124")!.roundedToHPLuv().highlighted(.low)
+    assertHex(palette.background.rgba(for: Appearances.dark), expected.hex)
+    // Title bar is the quantised sampled top colour (not highlighted).
+    assertHex(palette.titleBar.rgba(for: Appearances.dark), RGBA(hex: "202124")!.roundedToHPLuv().hex)
+  }
+
+  func testWhitePageUsesStaticBackgroundHueMatchedToAccent() {
+    let palette = Palette(setting: .magic)
+    palette.apply(page: PageColors(sampledTop: RGBA(hex: "FFFFFF")))
+    XCTAssertEqual(PageColors(sampledTop: RGBA(hex: "FFFFFF")).pageColor(systemIsDark: false), .staticBackground)
+    XCTAssertNil(palette.preferredColorScheme, "static background follows the system")
+    assertHex(palette.background.rgba(for: Appearances.light), "FFFCFA")
+    assertHex(palette.background.rgba(for: Appearances.dark), "1D1611")
+    // Title bar: sampled top (white) as is.
+    assertHex(palette.titleBar.rgba(for: Appearances.light), "FFFFFF", tolerance: 0)
+  }
+
+  func testLightPageOnDarkSystemFallsBackToStaticBackground() {
+    let page = PageColors(themeColor: RGBA(hex: "E8F0FE"))
+    XCTAssertEqual(page.pageColor(systemIsDark: true), .staticBackground)
+    guard case .color(let color)? = page.pageColor(systemIsDark: false) else { return XCTFail("expected a colour") }
+    assertHex(color, RGBA(hex: "E8F0FE")!.roundedToHPLuv().highlighted(.low).hex)
+
+    let palette = Palette(setting: .magic, systemIsDark: false)
+    palette.apply(page: page)
+    XCTAssertEqual(palette.preferredColorScheme, .light)
+    palette.systemIsDark = true
+    XCTAssertNil(palette.preferredColorScheme)
+  }
+
+  func testPreviousPageColoursAreRememberedUntilCleared() {
+    let palette = Palette(setting: .magic)
+    palette.apply(page: PageColors(sampledTop: RGBA(hex: "202124")))
+    let dark = palette.background.rgba(for: Appearances.dark)
+    // A page without colours yet keeps the previous page's colours...
+    palette.apply(page: PageColors())
+    assertHex(palette.background.rgba(for: Appearances.dark), dark.hex, tolerance: 0)
+    XCTAssertEqual(palette.preferredColorScheme, .dark)
+    // ...a new page / no tab clears them.
+    palette.apply(page: nil)
+    XCTAssertNil(palette.preferredColorScheme)
+    assertHex(palette.background.rgba(for: Appearances.light), "FFFCFA", tolerance: 0)
+    assertHex(palette.titleBar.rgba(for: Appearances.light), "FFF2E8")
+  }
+
+  func testWallpaperDrivesColoursWhileShown() {
+    let wallpaper = WallpaperColors(average: RGBA(hex: "1B2636"), neutral: RGBA(hex: "E9F0FC"), neutralDark: RGBA(hex: "1F2536"), accent: RGBA(hex: "FF6600"))
+    let palette = Palette(setting: .magic)
+    palette.apply(wallpaper: wallpaper)
+    XCTAssertEqual(palette.accent, .accentMain, "wallpaper ignored until shown")
+
+    palette.showsWallpaper = true
+    assertHex(palette.background.rgba(for: Appearances.dark), "1B2636", tolerance: 0)
+    XCTAssertEqual(palette.preferredColorScheme, .dark)
+    assertHex(palette.accent.rgba(for: Appearances.light), "FF6600", tolerance: 0)
+    assertHex(palette.titleBar.rgba(for: Appearances.light), RGBA(hex: "E9F0FC")!.highlighted(.low).hex)
+    assertHex(palette.titleBar.rgba(for: Appearances.dark), RGBA(hex: "1F2536")!.highlighted(.low).hex)
+  }
+
+  func testOutputsAreStableWhenInputsDoNotChange() {
+    let palette = Palette(setting: .magic)
+    palette.apply(page: colourful)
+    let background = palette.background, accent = palette.accent, alt = palette.accentAlt
+    palette.apply(page: colourful)
+    palette.includeFaviconColor = true
+    XCTAssertEqual(palette.background, background)
+    XCTAssertEqual(palette.accent, accent)
+    XCTAssertEqual(palette.accentAlt, alt)
+  }
+
+  func testEngineStateAndSystemAppearanceInputs() {
+    var state = BrowserState()
+    state.pageTopColor = RGBA(hex: "202124")
+    state.themeColor = RGBA(hex: "3B5998")
+    let page = PageColors(state: state)
+    XCTAssertEqual(page.sampledTop, state.pageTopColor)
+    XCTAssertEqual(page.themeColor, state.themeColor)
+
+    let palette = Palette(setting: .magic)
+    palette.updateSystemAppearance(Appearances.dark)
+    XCTAssertTrue(palette.systemIsDark)
+    palette.updateSystemAppearance(Appearances.light)
+    XCTAssertFalse(palette.systemIsDark)
+    assertHex(Color(hex: "#82B6F5")?.rgba(for: Appearances.light), "82B6F5", tolerance: 0)
+    XCTAssertNil(Color(hex: "xyz"))
+  }
+
+  func testPageTitleColourIgnoresThemeColour() {
+    let page = PageColors(themeColor: RGBA(hex: "3B5998"), background: RGBA(hex: "F5F5F5"))
+    assertHex(page.pageTitleColor, "F5F5F5", tolerance: 0)
+    XCTAssertNil(PageColors(themeColor: RGBA(hex: "3B5998")).pageTitleColor)
+    XCTAssertNil(PageColors(faviconAccent: RGBA(hex: "808080")).pageAccentColor(includeFaviconColor: false))
+    XCTAssertNotNil(PageColors(faviconAccent: RGBA(hex: "808080")).pageAccentColor(includeFaviconColor: true))
+  }
+}
