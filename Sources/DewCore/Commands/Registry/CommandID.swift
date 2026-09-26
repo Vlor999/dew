@@ -1,0 +1,250 @@
+import Foundation
+
+/// Stable, persisted command identifier. Values are kept as is (typos included) because remaps
+/// (`CommandSettings.remappedCommands`) and synced sessions are keyed by them.
+public struct CommandID: RawRepresentable, Hashable, Sendable, Codable, ExpressibleByStringLiteral, CustomStringConvertible {
+  public let rawValue: String
+  public init(rawValue: String) { self.rawValue = Self.aliases[rawValue] ?? rawValue }
+  public init(_ rawValue: String) { self.init(rawValue: rawValue) }
+  public init(stringLiteral value: String) { self.init(rawValue: value) }
+  public var description: String { rawValue }
+
+  /// Ids a command had before, read as its id now wherever one comes in (a saved or synced remap, a Mac on an earlier
+  /// build, `dew shortcuts`, a script): Q made a quick workspace of its own each time, and goes to the one Quick now
+  ///.
+  static let aliases: [String: String] = ["createEphemeralWorkspace": "goToQuick"]
+}
+
+public extension CommandID {
+  // MARK: Workspaces
+  static let createWorkspace: CommandID = "createWorkspace"
+  /// Q: Quick, the one inbox, with a New Page and the command bar.
+  static let goToQuick: CommandID = "goToQuick"
+  static let editWorkspaceTitle: CommandID = "editWorkspaceTitle"
+  static let editWorkspaceIcon: CommandID = "editWorkspaceIcon"
+  static let editWorkspaceSettings: CommandID = "editWorkspaceSettings"
+  static let archiveWorkspace: CommandID = "archiveWorkspace"
+  static let deleteWorkspace: CommandID = "deleteWorkspace"
+  static let deleteAllEmptyWorkspaces: CommandID = "deleteAllEmptyWorkspaces"
+  static let viewArchivedWorkspacesToggle: CommandID = "viewArchivedWorkspacesToggle"
+  static let createPrivateWorkspace: CommandID = "createPrivateWorkspace"
+  /// Typo preserved (`clearWorkspace` command).
+  static let clearWorkspace: CommandID = "clearWorkpace"
+  static let previousWorkspace: CommandID = "previousWorkspace"
+  static let nextWorkspace: CommandID = "nextWorkspace"
+  static let moveWorkspaceUp: CommandID = "moveWorkspaceUp"
+  static let moveWorkspaceDown: CommandID = "moveWorkspaceDown"
+  static func goToWorkspace(_ index: Int) -> CommandID { CommandID("goToWorkspace\(index)") }
+
+  // MARK: Page
+  static let doneActivePage: CommandID = "doneActivePage"
+  static let doneMainPage: CommandID = "doneMainPage"
+  static let doneSidePage: CommandID = "doneSidePage"
+  /// `doneMainSubPages` persisted as `doneSubPages`.
+  static let doneMainSubPages: CommandID = "doneSubPages"
+  static let doneSideSubPages: CommandID = "doneSideSubPages"
+  static let toggleAssistant: CommandID = "toggleAssistant"
+  static let toggleRecordingForAssistant: CommandID = "toggleRecordingForAssistant"
+  static let translatePage: CommandID = "translatePage"
+  static let rewordContent: CommandID = "rewordContent"
+  static let summarizeMainPage: CommandID = "summarizeMainPage"
+  static let summarizeSidePage: CommandID = "summarizeSidePage"
+  static let copyLinkMainPage: CommandID = "copyLinkMainPage"
+  static let copyLinkSidePage: CommandID = "copyLinkSidePage"
+  static let moveMainPage: CommandID = "moveMainPage"
+  static let moveSidePage: CommandID = "moveSidePage"
+  static let enterInsertMode: CommandID = "enterInsertMode"
+  static let enterInsertModeInSideView: CommandID = "enterInsertModeInSideView"
+  static let exitInsertMode: CommandID = "exitInsertMode"
+  static let togglePipInMainPage: CommandID = "togglePipInMainPage"
+  static let togglePipInSidePage: CommandID = "togglePipInSidePage"
+
+  // MARK: Customization
+  static let lockMainPage: CommandID = "lockMainPage"
+  static let unlockMainPage: CommandID = "unlockMainPage"
+  static let lockSidePage: CommandID = "lockSidePage"
+  static let unlockSidePage: CommandID = "unlockSidePage"
+  static let renameMainPage: CommandID = "renameMainPage"
+  static let renameSidePage: CommandID = "renameSidePage"
+  static let duplicateMainPage: CommandID = "duplicateMainPage"
+  static let duplicateSidePage: CommandID = "duplicateSidePage"
+  static let makeSubpage: CommandID = "makeSubpage"
+  static let removeSubpage: CommandID = "removeSubpage"
+  static let makeSideSubpage: CommandID = "makeSideSubpage"
+  static let removeSideSubpage: CommandID = "removeSideSubpage"
+  static let editLockedUrl: CommandID = "editLockedUrl"
+  static let editSideLockedUrl: CommandID = "editSideLockedUrl"
+
+  // MARK: Web navigation
+  static let findText: CommandID = "findText"
+  /// `reloadPage` persisted as `reloadMainPage`.
+  static let reloadPage: CommandID = "reloadMainPage"
+  static let forceReloadPage: CommandID = "forceReloadPage"
+  static let goBack: CommandID = "goBack"
+  static let goForward: CommandID = "goForward"
+  static let goBackInSideView: CommandID = "goBackInSideView"
+  static let goForwardInSideView: CommandID = "goForwardInSideView"
+  static let goBackInActive: CommandID = "goBackInActive"
+  static let goForwardInActive: CommandID = "goForwardInActive"
+  static let previousLastAccessedPage: CommandID = "previousLastAccessedPage"
+  static let nextLastAccessedPage: CommandID = "nextLastAccessedPage"
+  static let printPage: CommandID = "printPage"
+  static let goBackToMainLockedUrl: CommandID = "goBackToMainLockedUrl"
+  static let goBackToSideLockedUrl: CommandID = "goBackToSideLockedUrl"
+  static let zoomIn: CommandID = "zoomIn"
+  static let zoomOut: CommandID = "zoomOut"
+  static let zoomTextIn: CommandID = "zoomTextIn"
+  static let zoomTextOut: CommandID = "zoomTextOut"
+  static let zoomReset: CommandID = "zoomReset"
+  // Documentation-only rows.
+  static let openLinkAsSubpage: CommandID = "doc.openLinkAsSubpage"
+  static let openLinkInSplitScreen: CommandID = "doc.openLinkInSplitScreen"
+  static let openLinkInSeparatePage: CommandID = "doc.openLinkInSeparatePage"
+  static let smoothScrollUp: CommandID = "doc.smoothScrollUp"
+  static let smoothScrollDown: CommandID = "doc.smoothScrollDown"
+  static let smoothScrollLeft: CommandID = "doc.smoothScrollLeft"
+  static let smoothScrollRight: CommandID = "doc.smoothScrollRight"
+  static let smoothScrollUpInSide: CommandID = "doc.smoothScrollUpInSide"
+  static let smoothScrollDownInSide: CommandID = "doc.smoothScrollDownInSide"
+  static let smoothScrollLeftInSide: CommandID = "doc.smoothScrollLeftInSide"
+  static let smoothScrollRightInSide: CommandID = "doc.smoothScrollRightInSide"
+
+  // MARK: Lazy Search
+  /// No persisted id (not remappable).
+  static let newPage: CommandID = "newPage"
+  /// No persisted id (not remappable).
+  static let newPageInSide: CommandID = "newPageInSide"
+  static let lazySearch: CommandID = "lazySearch"
+  static let lazySearchInSide: CommandID = "lazySearchInSide"
+  static let editMainPageLink: CommandID = "editMainPageLink"
+  static let editSidePageLink: CommandID = "editSidePageLink"
+  static let editActivePageLink: CommandID = "editActivePageLink"
+  static let lazySearchHistory: CommandID = "lazySearchHistory"
+  static let lazySearchCommands: CommandID = "lazySearchCommands"
+  static let lazySearchNewDocs: CommandID = "lazySearchNewDocs"
+
+  // MARK: Navigation
+  static let previousPage: CommandID = "previousPage"
+  static let nextPage: CommandID = "nextPage"
+  static let previousPageInSideView: CommandID = "previousPageInSideView"
+  static let nextPageInSideView: CommandID = "nextPageInSideView"
+  static let previousPageInActive: CommandID = "previousPageInActive"
+  static let nextPageInActive: CommandID = "nextPageInActive"
+  static let moveMainPageUp: CommandID = "moveMainPageUp"
+  static let moveMainPageDown: CommandID = "moveMainPageDown"
+  static let moveSidePageUp: CommandID = "moveSidePageUp"
+  static let moveSidePageDown: CommandID = "moveSidePageDown"
+  static let undoLastAction: CommandID = "undoLastAction"
+  static let selectMainPage: CommandID = "selectMainPage"
+  static let selectSidePage: CommandID = "selectSidePage"
+  static let selectAllPages: CommandID = "selectAllPages"
+  static let focusMode: CommandID = "focusMode"
+  static let goToFirstPage: CommandID = "goToFirstPage"
+  /// Typo preserved (`goToLastPage` command).
+  static let goToLastPage: CommandID = "goToLasttPage"
+
+  // MARK: Split screen / mini-window
+  static let toggleLeftPanel: CommandID = "toggleLeftPanel"
+  static let toggleRightPanel: CommandID = "toggleRightPanel"
+  static let sendToSideView: CommandID = "sendToSideView"
+  static let sendToMainView: CommandID = "sendToMainView"
+  static let toggleMainPagePopOut: CommandID = "toggleMainPagePopOut"
+  static let toggleSidePagePopOut: CommandID = "toggleSidePagePopOut"
+  static let markMiniWindowAsDone: CommandID = "miniWindow.markAsDone"
+  static let reloadMiniWindow: CommandID = "miniWindow.reload"
+  static let copyMiniWindowLink: CommandID = "miniWindow.copyLink"
+  static let findInMiniWindow: CommandID = "miniWindow.find"
+
+  // MARK: Extensions
+  static let favoriteExtensionsLauncher: CommandID = "favoriteExtensionsLauncher"
+  static let toggleExtensionsManager: CommandID = "toggleExtensionsManager"
+  static let importUnpackedExtension: CommandID = "importUnpackedExtension"
+  static let assignTag: CommandID = "assignTag"
+  static let assignTagSide: CommandID = "assignTagSide"
+
+  // MARK: Shelves
+  static let savePage: CommandID = "savePage"
+  static let saveSidePage: CommandID = "saveSidePage"
+  static let showShelves: CommandID = "showShelves"
+  static let toggleTagsManager: CommandID = "toggleTagsManager"
+  static let chooseEditTag: CommandID = "chooseEditTag"
+  static let createTodoMain: CommandID = "createTodoMain"
+  static let createTodoSide: CommandID = "createTodoSide"
+  static let toggleTodos: CommandID = "toggleTodos"
+
+  // MARK: Advanced
+  static let showInspectorMain: CommandID = "showInspectorMain"
+  static let toggleFocus: CommandID = "toggleFocus"
+  static let clearTabs: CommandID = "clearTabs"
+  static let clearHistory: CommandID = "clearHistory"
+  static let toggleDownloadsManager: CommandID = "toggleDownloadsManager"
+  static let clearAllCookies: CommandID = "clearAllCookies"
+  static let checkForUpdates: CommandID = "checkForUpdates"
+  static let mutePages: CommandID = "mutePages"
+  static let windowFullscreen: CommandID = "windowFullscreen"
+  static let showEmojiPicker: CommandID = "showEmojiPicker"
+  static let pasteAndMatchStyle: CommandID = "pasteAndMatchStyle"
+  static let toggleQuitProtection: CommandID = "settings.toggleQuitProtection"
+  static let toggleEngineFeature: CommandID = "settings.toggleWebKitPlus"
+  static let toggleShowLinksOnHover: CommandID = "settings.toggleShowLinksOnHover"
+  static let toggleAutomaticPageSuspension: CommandID = "settings.toggleAutomaticPageSuspension"
+  static let saveState: CommandID = "saveState"
+  static let loadState: CommandID = "loadState"
+
+  // MARK: Help
+  static let openFeedbackForm: CommandID = "openFeedbackForm"
+  static let suggestIdea: CommandID = "suggestIdea"
+  static let showReports: CommandID = "showReports"
+  static let toggleCheatSheet: CommandID = "toggleCheatSheet"
+  static let restartWalkthrough: CommandID = "restartWalkthrough"
+  static let endWalkthrough: CommandID = "endWalkthrough"
+  static let showHelp: CommandID = "showHelp"
+
+  // MARK: Migration
+  static let migrateBrowser: CommandID = "migrateBrowser"
+  static let importBookmarks: CommandID = "importBookmarks"
+  static let importCookies: CommandID = "importCookies"
+  static let importPasswords: CommandID = "importPasswords"
+  static let importHistory: CommandID = "importHistory"
+  static let importExtensions: CommandID = "importExtensions"
+  static let importPages: CommandID = "importPages"
+  /// No persisted id.
+  static let resetAccount: CommandID = "resetAccount"
+
+  // MARK: Passwords
+  static let openPasswordManager: CommandID = "openPasswordManager"
+  static let viewDewPasswords: CommandID = "viewDewPasswords"
+  static let addNewCreditCard: CommandID = "addNewCreditCard"
+  static let viewCardCredentials: CommandID = "viewCardCredentials"
+  static let changePasswordManager: CommandID = "changePasswordManager"
+
+  // MARK: Settings & privacy
+  static let accountPreferences: CommandID = "accountPreferences"
+  static let setDefaultBrowser: CommandID = "setDefaultBrowser"
+  static let showWebsiteSettings: CommandID = "showWebsiteSettings"
+  static let changeAdBlocker: CommandID = "changeAdBlocker"
+  static let autoHideTopbar: CommandID = "autoHideTopbar"
+  static let editAutoSyncPreferences: CommandID = "editAutoSyncPreferences"
+  static let showAccountInformation: CommandID = "showAccountInformation"
+  static let notificationSettings: CommandID = "settings.notificationSettings"
+  static let changeColorScheme: CommandID = "settings.changeColorScheme"
+  static let changeSearchEngine: CommandID = "settings.changeSearchEngine"
+  static let manageWebsiteData: CommandID = "settings.manageWebsiteData"
+  static let toggleThirdPartyCookies: CommandID = "settings.toggleThirdPartyCookies"
+  static let openPrivacyPolicy: CommandID = "openPrivacyPolicy"
+  static let logOut: CommandID = "logOut"
+  static let toggleNudges: CommandID = "toggleNudges"
+  static let resetNudges: CommandID = "resetNudges"
+
+  // MARK: Quick actions (new docs)
+  static let newDocsCreateWorkspace: CommandID = "newDocsCreateWorkspace"
+  static let newDocsCreateEmptyPage: CommandID = "newDocsCreateEmptyPage"
+  static func quickCreate(_ command: QuickCreateCommand, inSide: Bool) -> CommandID {
+    CommandID("quickCreate.\(command.rawValue)\(inSide ? ".side" : "")")
+  }
+
+  // MARK: Popup modal
+  static let closePopup: CommandID = "closePopup"
+  static let sendPopupToSideView: CommandID = "sendPopupToSideView"
+  static let sendPopupToMiniWindow: CommandID = "sendPopupToMiniWindow"
+}

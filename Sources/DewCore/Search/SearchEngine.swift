@@ -1,0 +1,162 @@
+import Foundation
+
+/// Search engines. Persisted by `rawValue` (custom engines persist their template).
+public enum SearchEngine: RawRepresentable, CaseIterable, Codable, Sendable, Hashable {
+  case google
+  case chatGPT, perplexity
+  case duckDuckGo, ecosia, bing
+  case youtube, googleImages, googleMaps, wikipedia, amazon, twitter, gmail
+  case exa
+  case custom(String)
+
+  public static var allCases: [SearchEngine] {
+    [.google, .chatGPT, .perplexity, .duckDuckGo, .ecosia, .bing, .youtube, .googleImages, .googleMaps, .wikipedia, .amazon, .twitter, .gmail, .exa, .custom("")]
+  }
+
+  public init(rawValue: String) {
+    switch rawValue {
+    case "google": self = .google
+    case "chatGPT": self = .chatGPT
+    case "duckDuckGo": self = .duckDuckGo
+    case "ecosia": self = .ecosia
+    case "bing": self = .bing
+    case "youtube": self = .youtube
+    case "googleImages": self = .googleImages
+    case "googleMaps": self = .googleMaps
+    case "wikipedia": self = .wikipedia
+    case "amazon": self = .amazon
+    case "twitter": self = .twitter
+    case "gmail": self = .gmail
+    case "perplexity": self = .perplexity
+    case "exa": self = .exa
+    default: self = .custom(rawValue)
+    }
+  }
+
+  public var rawValue: String {
+    switch self {
+    case .google: return "google"
+    case .chatGPT: return "chatGPT"
+    case .perplexity: return "perplexity"
+    case .duckDuckGo: return "duckDuckGo"
+    case .ecosia: return "ecosia"
+    case .bing: return "bing"
+    case .youtube: return "youtube"
+    case .googleImages: return "googleImages"
+    case .googleMaps: return "googleMaps"
+    case .wikipedia: return "wikipedia"
+    case .amazon: return "amazon"
+    case .twitter: return "twitter"
+    case .gmail: return "gmail"
+    case .exa: return "exa"
+    case .custom(let template): return template
+    }
+  }
+
+  public init(from decoder: any Decoder) throws {
+    self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+  }
+
+  public func encode(to encoder: any Encoder) throws {
+    var container = encoder.singleValueContainer()
+    try container.encode(rawValue)
+  }
+
+  /// Engines offered in "Change search engine".
+  public var usableAsDefault: Bool {
+    switch self {
+    case .google, .chatGPT, .perplexity, .duckDuckGo, .ecosia, .bing, .custom: return true
+    default: return false
+    }
+  }
+
+  public var usableAsInitialDefault: Bool {
+    if case .custom = self { return false }
+    return usableAsDefault
+  }
+
+  public var name: String {
+    switch self {
+    case .googleImages: return "Google Images"
+    case .googleMaps: return "Google Maps"
+    case .custom: return URL(string: searchURLTemplate)?.websiteName?.capitalizingFirstLetter() ?? "Custom"
+    default: return rawValue.capitalizingFirstLetter()
+    }
+  }
+
+  /// URL template with `[searchTerms]`.
+  public var searchURLTemplate: String {
+    switch self {
+    case .google: return "https://www.google.com/search?q=[searchTerms]"
+    case .chatGPT: return "https://chatgpt.com/?hints=search&q=[searchTerms]"
+    case .perplexity: return "https://www.perplexity.ai/search?q=[searchTerms]"
+    case .duckDuckGo: return "https://duckduckgo.com/?q=[searchTerms]"
+    case .ecosia: return "https://www.ecosia.org/search?q=[searchTerms]"
+    case .bing: return "https://www.bing.com/search?q=[searchTerms]"
+    case .youtube: return "https://www.youtube.com/results?search_query=[searchTerms]"
+    case .googleImages: return "https://www.google.com/images?q=[searchTerms]"
+    case .googleMaps: return "https://www.google.com/maps?q=[searchTerms]"
+    case .wikipedia: return "https://www.wikipedia.org/w/index.php?title=Special:Search&search=[searchTerms]"
+    case .amazon: return "https://www.amazon.com/s/?field-keywords=[searchTerms]"
+    case .twitter: return "https://twitter.com/search?q=[searchTerms]"
+    case .gmail: return "https://mail.google.com/mail/u/1/#search/[searchTerms]"
+    case .exa: return "https://www.exa.ai/search?q=[searchTerms]"
+    case .custom(let template): return template
+    }
+  }
+
+  /// Chrome prepopulated engine id (settings override).
+  public var prepopulatedId: Int? {
+    if case .duckDuckGo = self { return 92 }
+    return nil
+  }
+
+  /// Row data: favicon of the search URL, name ("{Site} (custom)"), and the template as subtitle for custom engines.
+  public var displayTitle: String {
+    if case .custom = self { return name == "Custom" ? name : "\(name) (custom)" }
+    return name
+  }
+
+  public var displaySubtitle: String {
+    if case .custom = self { return searchURLTemplate }
+    return ""
+  }
+
+  public var icon: IconSpec {
+    let url = URL(string: searchURLTemplate) ?? URL(string: "about:blank")!
+    if case .custom = self { return .favicon(page: url, fallback: "star.fill") }
+    return .favicon(page: url, fallback: "magnifyingglass")
+  }
+
+  /// Substitute (percent-encoded, `+` → `%2B`) search terms into the template.
+  public func searchURL(for text: String) -> URL? {
+    let encoded = (text.addingPercentEncoding(withAllowedCharacters: .urlQueryValueAllowed) ?? text).replacingOccurrences(of: "+", with: "%2B")
+    return URL(string: searchURLTemplate.replacingOccurrences(of: "[searchTerms]", with: encoded))
+  }
+
+  /// If `urlString` is a search on this engine, the decoded `q` terms.
+  public func searchTerms(in urlString: String) -> String? {
+    let prefix = searchURLTemplate.replacingOccurrences(of: "[searchTerms]", with: "")
+    guard !prefix.isEmpty, urlString.contains(prefix) else { return nil }
+    return Self.decodedQuery(urlString)
+  }
+
+  /// A page's search terms as its title: decoded `q` terms when the URL starts with any engine's search prefix.
+  public static func searchTerms(inEngineURL urlString: String) -> String? {
+    guard allCases.contains(where: { engine in
+      let prefix = engine.searchURLTemplate.replacingOccurrences(of: "[searchTerms]", with: "")
+      return !engine.searchURLTemplate.isEmpty && urlString.hasPrefix(prefix)
+    }) else { return nil }
+    return decodedQuery(urlString)
+  }
+
+  static func decodedQuery(_ urlString: String) -> String? {
+    guard let value = URLComponents(string: urlString)?.percentEncodedQueryItems?.first(where: { $0.name == "q" })?.value else { return nil }
+    return value.replacingOccurrences(of: "+", with: " ").removingPercentEncoding
+  }
+}
+
+public extension CharacterSet {
+  /// Query-allowed minus `&` and `=`.
+  static let urlQueryValueAllowed: CharacterSet = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&="))
+}

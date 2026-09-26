@@ -1,0 +1,408 @@
+import Foundation
+
+extension Commands {
+  static var extensions: [CommandDefinition] {
+    [
+      CommandDefinition(.favoriteExtensionsLauncher, row: { _ in
+        CommandRow(title: "Launch pinned extensions", icon: .symbol("puzzlepiece.extension.fill"), category: .extensions, keywords: "chrome plug-in", priority: .high)
+      }) { inv in
+        let active = inv.context.activeExtensions
+        switch active.count {
+        case 0: inv.env.run(.toggleExtensionsManager, keyboardShortcut: inv.keyboardShortcut)
+        case 1: inv.context.toggleExtensionPopup(active[0].id)
+        default:
+          // Old guard checked `.lazySearch` (bug: pressing E again didn't close the launcher); fixed to toggle.
+          if inv.modals.modal == .extensionLauncher { inv.modals.dismiss() } else { inv.modals.present(.extensionLauncher, keyboardShortcut: inv.keyboardShortcut) }
+        }
+      },
+
+      CommandDefinition(.toggleExtensionsManager, row: { _ in
+        CommandRow(title: "Manage extensions", icon: .symbol("puzzlepiece.extension.fill"), category: .extensions, keywords: "chrome plug-in", priority: .medium)
+      }) { inv in
+        inv.context.toggleSideView(.extensions)
+        if !inv.keyboardShortcut, inv.context.chrome.rightPanelShowing { inv.env.shortcutNudge(for: .toggleExtensionsManager) }
+      },
+
+      CommandDefinition(.importUnpackedExtension, row: { _ in
+        CommandRow(title: "Install unpacked extensions", icon: .symbol("puzzlepiece.extension.fill"), category: .extensions,
+                   keywords: "chrome plug-in custom unpackaged", priority: .high)
+      }) { inv in inv.context.importUnpackedExtension() },
+    ]
+  }
+
+  static var advanced: [CommandDefinition] {
+    [
+      CommandDefinition(.forceReloadPage, row: { env in
+        CommandRow(title: "Force reload page", icon: .symbol("arrow.clockwise"), disabled: env.context.primaryTabID == nil, category: .advanced,
+                   keywords: "tab refresh", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.activeTab) else { return }
+        inv.context.reload(tabID, ignoringCache: true)
+      },
+
+      CommandDefinition(.showInspectorMain, row: { env in
+        CommandRow(title: "Show inspector", icon: .symbol("eyeglasses"), disabled: env.context.primaryTabID == nil, category: .advanced,
+                   keywords: "developer tools", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.activeTab) else { return }
+        inv.context.showDevTools(tabID)
+      },
+
+      CommandDefinition(.toggleFocus, row: { env in
+        let chrome = env.context.chrome
+        let icon = chrome.rightPanelShowing && chrome.sideView == nil ? "rectangle.lefthalf.inset.fill" : "rectangle.inset.fill"
+        return CommandRow(title: "Toggle focus", icon: .symbol(icon), category: .advanced, priority: .low, fixedShortcut: Shortcut(";", .command))
+      }) { inv in inv.env.toggleFocus() },
+
+      CommandDefinition(.clearTabs, row: { _ in
+        CommandRow(title: "Free active pages", icon: .symbol("bolt.fill"), category: .advanced, keywords: "clear RAM", priority: .low)
+      }) { inv in inv.modals.present(.clearTabs, keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.clearHistory, row: { _ in
+        CommandRow(title: "Clear history", icon: .symbol("trash.circle.fill"), category: .advanced, keywords: "reset", priority: .low)
+      }) { inv in
+        inv.modals.present(.sensitiveOperation(SensitiveOperation(
+          title: "Clear all history?", message: "This action cannot be reversed.", icon: nil,
+          buttons: [
+            ModalButton(title: "Yes, clear history", style: .mainAction) { [context = inv.context] in context.clearHistory() },
+            ModalButton(title: "Cancel", style: .cancelAction) { [modals = inv.modals] in modals.dismiss() },
+          ])), keyboardShortcut: inv.keyboardShortcut)
+      },
+
+      CommandDefinition(.toggleDownloadsManager, row: { env in
+        CommandRow(title: env.context.chrome.sideView == .downloadManager ? "Hide downloads" : "Show downloads", icon: .symbol("arrow.down.circle.fill"),
+                   category: .advanced, priority: .low)
+      }) { inv in inv.context.toggleSideView(.downloadManager) },
+
+      CommandDefinition(.clearAllCookies, row: { _ in
+        CommandRow(title: "Clear all cookies", icon: .symbol("trash.circle.fill"), category: .advanced, keywords: "reset", priority: .low)
+      }) { inv in
+        inv.modals.present(.sensitiveOperation(SensitiveOperation(
+          title: "Goodbye cookies!", message: "This is permanent, are you sure you want to clear all your cookies?", icon: .symbol("trash.circle.fill"),
+          buttons: [ModalButton(title: "Clear all cookies", style: .mainAction) { [context = inv.context] in context.clearAllCookies() }])),
+          keyboardShortcut: inv.keyboardShortcut)
+      },
+
+      CommandDefinition(.checkForUpdates, row: { _ in
+        CommandRow(title: "Check for updates", icon: .symbol("icloud.and.arrow.down"), category: .advanced, priority: .low)
+      }) { inv in inv.context.performBackendAction(.checkForUpdates) },
+
+      CommandDefinition(.mutePages, row: { _ in
+        CommandRow(title: "Mute all pages currently playing audio", icon: .symbol("speaker.slash.fill"), category: .advanced,
+                   keywords: "tab mute sound", priority: .low)
+      }) { inv in
+        for tab in inv.context.tabs where tab.isPlayingAudio && !tab.isAudioMuted { inv.context.setAudioMuted(tab.id, muted: true) }
+      },
+    ]
+  }
+
+  static var help: [CommandDefinition] {
+    [
+      CommandDefinition(.openFeedbackForm, row: { _ in
+        CommandRow(title: "Report a problem", subtitle: "tell the Dew team what went wrong", icon: .symbol("exclamationmark.bubble.fill"),
+                   category: .help, keywords: "feedback send bug broken crash issue fix support customer", priority: .low)
+      }) { inv in inv.modals.present(.report(ReportRequest(kind: .problem)), keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.toggleCheatSheet, row: { _ in
+        CommandRow(title: "Shortcuts cheat sheet", icon: .symbol("keyboard"), category: .help, keywords: "keyboard", priority: .low)
+      }) { inv in inv.context.toggleSideView(.cheatSheet) },
+
+      CommandDefinition(.restartWalkthrough, row: { _ in
+        CommandRow(title: "Restart walkthrough", icon: .symbol("checklist"), category: .help, keywords: "tutorial help", priority: .low)
+      }) { inv in inv.context.startWalkthrough() },
+
+      CommandDefinition(.endWalkthrough, row: { _ in
+        CommandRow(title: "End walkthrough", icon: .symbol("checklist"), category: .help, keywords: "tutorial help", priority: .low)
+      }) { inv in inv.context.endWalkthrough() },
+
+      CommandDefinition(.showHelp, row: { _ in
+        CommandRow(title: "Show help", icon: .symbol("questionmark"), category: .help, keywords: "problem how can’t", priority: .low)
+      }) { inv in inv.modals.present(.help, keyboardShortcut: inv.keyboardShortcut) },
+    ]
+  }
+
+  static let migrationBrowsers = "Safari Chrome Brave Arc Firefox Opera Sidekick Vivaldi Edge"
+
+  static var migration: [CommandDefinition] {
+    func importCommand(_ id: CommandID, _ title: String, icon: String, keywords: String, modal: Modal, subtitle: String? = nil) -> CommandDefinition {
+      CommandDefinition(id, row: { _ in
+        CommandRow(title: title, subtitle: subtitle, icon: .symbol(icon), category: .migration, keywords: keywords, priority: .low)
+      }) { inv in inv.modals.present(modal, keyboardShortcut: inv.keyboardShortcut) }
+    }
+    return [
+      importCommand(.migrateBrowser, "Migrate browser", icon: "arrow.triangle.2.circlepath.circle.fill", keywords: migrationBrowsers,
+                    modal: .syncBrowserView(importTypes: nil), subtitle: "to bring over everything from your old browser"),
+      importCommand(.importBookmarks, "Import bookmarks", icon: "bookmark", keywords: "\(migrationBrowsers) migrate shelves", modal: .syncBrowserView(importTypes: [.bookmarks])),
+      importCommand(.importCookies, "Import cookies", icon: "line.3.crossed.swirl.circle.fill", keywords: "\(migrationBrowsers) migrate", modal: .syncBrowserView(importTypes: [.cookies])),
+      importCommand(.importPasswords, "Import passwords", icon: "key.fill", keywords: "\(migrationBrowsers) migrate", modal: .importView(.passwords)),
+      importCommand(.importHistory, "Import history", icon: "clock.arrow.circlepath", keywords: "\(migrationBrowsers) migrate", modal: .syncBrowserView(importTypes: [.history])),
+      importCommand(.importExtensions, "Import extensions", icon: "puzzlepiece.extension.fill", keywords: "\(migrationBrowsers) migrate", modal: .syncBrowserView(importTypes: [.extensions])),
+      importCommand(.importPages, "Import pages", icon: "macwindow", keywords: "\(migrationBrowsers) migrate tabs", modal: .syncBrowserView(importTypes: [.session])),
+      CommandDefinition(.resetAccount, persistedID: false, row: { _ in
+        CommandRow(title: "Reset account", icon: .symbol("sun.and.horizon.fill"), category: .migration, keywords: "clear restart delete fresh", priority: .low)
+      }) { inv in
+        inv.modals.present(.sensitiveOperation(SensitiveOperation(
+          title: "Start fresh!", message: "Reset your Dew to a fresh new account", icon: .symbol("sun.and.horizon.fill"),
+          buttons: [
+            ModalButton(title: "Reset account", style: .mainAction) { [context = inv.context] in context.performBackendAction(.resetAccount) },
+            ModalButton(title: "Cancel", style: .cancelAction) { [modals = inv.modals] in modals.dismiss() },
+          ])))
+      },
+    ]
+  }
+
+  static var passwords: [CommandDefinition] {
+    [
+      CommandDefinition(.openPasswordManager, row: { _ in
+        CommandRow(title: "Show password manager", icon: .symbol("key.fill"), category: .passwordsCredentials, keywords: "autofill", priority: .medium)
+      }) { inv in
+        inv.modals.present(.accountPreferences(.passwordManager), keyboardShortcut: inv.keyboardShortcut)
+      },
+
+      CommandDefinition(.viewDewPasswords, row: { _ in
+        CommandRow(title: "View Dew Keychain passwords", subtitle: "(Dew)", icon: .symbol("key.icloud.fill"), category: .passwordsCredentials,
+                   keywords: "password manager autofill", priority: .medium)
+      }) { inv in inv.modals.present(.accountPreferences(.passwordManager), keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.addNewCreditCard, row: { _ in
+        CommandRow(title: "Add new card details", icon: .symbol("creditcard.fill"), category: .passwordsCredentials,
+                   keywords: "credit debit payment autofill", priority: .low)
+      }) { inv in inv.modals.present(.addNewCreditCard, keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.viewCardCredentials, row: { _ in
+        CommandRow(title: "View card details", icon: .symbol("creditcard.and.123"), category: .passwordsCredentials,
+                   keywords: "credit debit payment modify autofill", priority: .low)
+      }) { inv in inv.modals.present(.viewCardCredentials(action: .copy), keyboardShortcut: inv.keyboardShortcut) },
+    ]
+  }
+
+  static var settings: [CommandDefinition] {
+    [
+      CommandDefinition(.accountPreferences, row: { _ in
+        CommandRow(title: "Dew Settings", icon: .symbol("gearshape.fill"), category: .settingsPrivacy,
+                   keywords: "settings preferences customize shortcuts credits account", priority: .low)
+      }) { inv in
+        if case .accountPreferences = inv.modals.modal { inv.modals.dismiss() } else { inv.modals.present(.accountPreferences(nil), keyboardShortcut: inv.keyboardShortcut) }
+      },
+
+      CommandDefinition(.setDefaultBrowser, row: { _ in
+        CommandRow(title: "Set Dew as default browser", icon: .symbol("star.fill"), category: .settingsPrivacy, keywords: "settings preferences", priority: .low)
+      }) { inv in
+        inv.context.showToast(ToastRequest(title: "Not available yet", subtitle: "This feature needs the Dew backend.", icon: "icloud.slash", sentiment: .negative))
+      },
+
+      CommandDefinition(.showWebsiteSettings, row: { _ in
+        CommandRow(title: "Website settings", icon: .symbol("doc.badge.gearshape.fill"), category: .settingsPrivacy, keywords: "settings preferences", priority: .low)
+      }) { inv in inv.modals.present(.preferencesList, keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.changePasswordManager, row: { _ in
+        CommandRow(title: "Change password manager", icon: .symbol("key.fill"), category: .passwordsCredentials,
+                   keywords: "set default icloud autofill", priority: .low)
+      }) { inv in inv.modals.present(.chooseDefaultPasswordManager(source: .commandLine), keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.changeAdBlocker, row: { _ in
+        CommandRow(title: "Change ad blocker", icon: .symbol("shield.checkerboard"), category: .settingsPrivacy, keywords: "set default adblock ublock", priority: .low)
+      }) { inv in inv.modals.present(.chooseDefaultAdBlocker(source: .commandLine), keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.autoHideTopbar, row: { env in
+        CommandRow(title: "Always show top bar", subtitle: env.context.boolPreference(.enableAutoHideTopbar) ? "Off" : "On",
+                   icon: .symbol("menubar.arrow.up.rectangle"), category: .settingsPrivacy,
+                   keywords: "settings preferences topbar top bar hide remove auto hide", priority: .low)
+      }) { inv in inv.context.setBoolPreference(.enableAutoHideTopbar, !inv.context.boolPreference(.enableAutoHideTopbar)) },
+
+      preferenceToggle(.toggleAutomaticPageSuspension, "Automatic Page Suspension", icon: "moon.zzz", pref: .enableAutomaticPageSuspension,
+                       newFeature: true, keywords: "free active preferences ram speed tab suspend sleep hibernate"),
+
+      CommandDefinition(.editAutoSyncPreferences, row: { _ in
+        CommandRow(title: "Auto-sync preferences", subtitle: "off", rightText: "Pro feature ⚡️", icon: .symbol("arrow.clockwise.icloud.fill"),
+                   category: .settingsPrivacy, keywords: "settings preferences", priority: .low)
+      }) { inv in inv.modals.present(.autoSyncPreferences, keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.showAccountInformation, row: { _ in
+        CommandRow(title: "Account information", icon: .symbol("person.crop.square.filled.and.at.rectangle.fill"), category: .settingsPrivacy,
+                   keywords: "settings preferences profile membership manage subscription plan payment card", priority: .low)
+      }) { inv in inv.modals.present(.profileView, keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.notificationSettings, persistedID: false, row: { env in
+        CommandRow(title: "Notification settings", subtitle: env.context.notificationSetting.title.lowercased(), icon: .symbol("bell.circle.fill"),
+                   category: .settingsPrivacy, keywords: "settings preferences alerts", priority: .low)
+      }) { inv in inv.modals.present(.changeNotificationSetting, keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.changeColorScheme, persistedID: false, row: { env in
+        CommandRow(title: "Change color scheme", subtitle: env.context.colorScheme.rawValue.lowercased(), icon: .symbol("sparkles"),
+                   category: .settingsPrivacy, keywords: "settings preferences light dark system magic mode edit", priority: .low)
+      }) { inv in inv.modals.present(.changePreferredColorScheme, keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.changeSearchEngine, persistedID: false, row: { env in
+        CommandRow(title: "Change search engine", subtitle: env.settings.settings.preferredSearchEngine.name, icon: .symbol("magnifyingglass.circle.fill"),
+                   category: .settingsPrivacy, keywords: "settings preferences", priority: .low)
+      }) { inv in inv.modals.present(.changeSearchEngine, keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.manageWebsiteData, persistedID: false, row: { _ in
+        CommandRow(title: "Manage website data", icon: .symbol("magnifyingglass.circle.fill"), category: .settingsPrivacy,
+                   keywords: "settings preferences cache cookies database clear storage", priority: .low)
+      }) { inv in inv.modals.present(.accountPreferences(.websiteSettings(.manageWebsiteData)), keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.toggleThirdPartyCookies, persistedID: false, row: { env in
+        let allowing = env.context.boolPreference(.allowThirdPartyCookies)
+        return CommandRow(title: "\(allowing ? "Block" : "Allow") third-party cookies", subtitle: "currently \(allowing ? "allowing" : "blocking")",
+                          icon: .symbol("line.3.crossed.swirl.circle.fill"), category: .settingsPrivacy, keywords: "settings preferences", priority: .low)
+      }) { inv in
+        inv.context.setBoolPreference(.allowThirdPartyCookies, !inv.context.boolPreference(.allowThirdPartyCookies))
+        inv.modals.present(.modalAlert(AlertCatalogue.preferencesChanged(env: inv.env, laterReturnsTo: nil), large: false))
+      },
+
+      CommandDefinition(.toggleQuitProtection, persistedID: false, row: { env in
+        CommandRow(title: "Turn \(env.settings.settings.blockAccidentalQuitProtection ? "on" : "off") accidental quit protection (⌘Q)",
+                   icon: .symbol("hand.wave.fill"), category: .advanced, keywords: "cmd preferences", priority: .low)
+      }) { inv in inv.env.settings.settings.blockAccidentalQuitProtection.toggle() },
+
+      preferenceToggle(.toggleShowLinksOnHover, "Preview URL when hovering Links", icon: "link", pref: .showLinksOnHover, category: .advanced,
+                       keywords: "cmd preferences"),
+
+      CommandDefinition(.openPrivacyPolicy, row: { _ in
+        CommandRow(title: "Privacy policy", icon: .symbol("newspaper"), category: .settingsPrivacy, keywords: "settings", priority: .low)
+      }) { inv in inv.context.createTab(url: DewURLs.privacyPolicy, options: TabOpenOptions()) },
+
+      CommandDefinition(.logOut, row: { _ in
+        CommandRow(title: "Log out", icon: .symbol("lock.circle.fill"), category: .settingsPrivacy, keywords: "settings preferences logout", priority: .low)
+      }) { inv in inv.context.performBackendAction(.logOut) },
+
+      CommandDefinition(.toggleNudges, row: { env in
+        CommandRow(title: "\(env.context.boolPreference(.enableNudges) ? "Disable" : "Enable") tips", icon: .symbol("note.text"), category: .settingsPrivacy,
+                   keywords: "settings preferences nudges notifications hints tips", priority: .low)
+      }) { inv in inv.context.setBoolPreference(.enableNudges, !inv.context.boolPreference(.enableNudges)) },
+
+      CommandDefinition(.resetNudges, row: { _ in
+        CommandRow(title: "Reset tips", icon: .symbol("note.text"), category: .settingsPrivacy,
+                   keywords: "settings preferences nudges notifications hints tips", priority: .low)
+      }) { inv in inv.context.performBackendAction(.resetNudges) },
+    ]
+  }
+
+  static func preferenceToggle(_ id: CommandID, _ title: String, icon: String, pref: AppPreference, category: CommandCategory = .advanced,
+                               newFeature: Bool = false, keywords: String) -> CommandDefinition {
+    CommandDefinition(id, persistedID: false, row: { env in
+      CommandRow(title: title, subtitle: env.context.boolPreference(pref) ? "on" : "off", icon: .symbol(icon), newFeature: newFeature,
+                 category: category, keywords: keywords, priority: .low)
+    }) { inv in inv.context.setBoolPreference(pref, !inv.context.boolPreference(pref)) }
+  }
+
+  static var newDocs: [CommandDefinition] {
+    var list: [CommandDefinition] = [
+      CommandDefinition(.newDocsCreateWorkspace, row: { env in
+        CommandRow(title: "New workspace", icon: .symbol("plus.rectangle.on.folder"), category: .webAppActions, keywords: "new create document dew",
+                   fixedShortcut: env.shortcuts.displayShortcut(for: .createWorkspace))
+      }) { inv in inv.env.run(.createWorkspace, keyboardShortcut: inv.keyboardShortcut) },
+
+      CommandDefinition(.newDocsCreateEmptyPage, row: { _ in
+        CommandRow(title: "New empty page", icon: .symbol("doc"), category: .webAppActions, keywords: "new create document dew tab")
+      }) { inv in inv.context.createTab(url: URL(string: "about:blank")!, options: TabOpenOptions()) },
+    ]
+    for inSide in [false, true] {
+      for command in QuickCreateCommand.allCases {
+        list.append(CommandDefinition(.quickCreate(command, inSide: inSide), persistedID: false, row: { _ in
+          CommandRow(title: command.commandTitle, subtitle: inSide ? "in Split Screen" : nil, icon: command.icon,
+                     newFeature: inSide ? false : command.newFeature, shiftOption: inSide, category: .webAppActions,
+                     keywords: "new create document \(command.category.rawValue)")
+        }) { inv in inv.context.createTab(url: command.url, options: TabOpenOptions(inSide: inSide)) })
+      }
+    }
+    list.append(CommandDefinition(.lazySearchNewDocs, row: { _ in
+      CommandRow(title: "Show quick actions", icon: .symbol("magnifyingglass"), category: .advanced, priority: .high)
+    }) { inv in
+      if inv.modals.modal?.isLazySearch == true {
+        inv.modals.dismiss()
+      } else {
+        inv.modals.present(.lazySearch(LazySearchRequest(filter: .newDocs)), keyboardShortcut: inv.keyboardShortcut)
+      }
+    })
+    return list
+  }
+
+  /// Commands without a command-bar row.
+  static var shortcutOnly: [CommandDefinition] {
+    var list: [CommandDefinition] = []
+    for index in 0..<9 {
+      list.append(CommandDefinition(.goToWorkspace(index)) { inv in
+        let visible = inv.context.visibleWorkspaces
+        guard index < visible.count else { return }
+        inv.context.goToWorkspace(visible[index].id)
+      })
+    }
+    list += [
+      CommandDefinition(.moveWorkspaceUp) { inv in
+        guard let id = inv.context.currentWorkspaceID else { return }
+        inv.context.moveWorkspaceUp(id)
+      },
+      CommandDefinition(.moveWorkspaceDown) { inv in
+        guard let id = inv.context.currentWorkspaceID else { return }
+        inv.context.moveWorkspaceDown(id)
+      },
+      CommandDefinition(.zoomIn) { inv in if let id = inv.tabID(.activeTab) { inv.context.zoom(id, .zoomIn) } },
+      CommandDefinition(.zoomOut) { inv in if let id = inv.tabID(.activeTab) { inv.context.zoom(id, .zoomOut) } },
+      CommandDefinition(.zoomTextIn) { inv in if let id = inv.tabID(.activeTab) { inv.context.zoom(id, .textIn) } },
+      CommandDefinition(.zoomTextOut) { inv in if let id = inv.tabID(.activeTab) { inv.context.zoom(id, .textOut) } },
+      CommandDefinition(.zoomReset) { inv in if let id = inv.tabID(.activeTab) { inv.context.zoom(id, .reset) } },
+      CommandDefinition(.windowFullscreen) { inv in inv.context.toggleFullScreen() },
+      CommandDefinition(.goForwardInActive) { inv in if let id = inv.tabID(.activeTab) { inv.context.goForward(id) } },
+      CommandDefinition(.goBackInActive) { inv in if let id = inv.tabID(.activeTab) { inv.context.goBack(id) } },
+      CommandDefinition(.nextPageInActive) { inv in
+        guard let id = inv.tabID(.activeTab) else { return }
+        inv.context.goToNextTab(primary: inv.context.tab(id)?.isInSideView != true)
+      },
+      CommandDefinition(.previousPageInActive) { inv in
+        guard let id = inv.tabID(.activeTab) else { return }
+        inv.context.goToPreviousTab(primary: inv.context.tab(id)?.isInSideView != true)
+      },
+      CommandDefinition(.doneActivePage) { inv in
+        inv.withSelectionTarget(.activeTab) { target in inv.env.markDone(target, source: inv.source) }
+      },
+      CommandDefinition(.editActivePageLink) { inv in if let id = inv.tabID(.activeTab) { inv.env.editTabURL(id, keyboardShortcut: inv.keyboardShortcut) } },
+      CommandDefinition(.goToFirstPage) { inv in
+        guard let ws = inv.context.currentWorkspaceID, let first = inv.context.tabs(inWorkspace: ws).first(where: { !$0.isInSideView }) else { return }
+        inv.context.goToTab(first.id)
+      },
+      CommandDefinition(.goToLastPage) { inv in
+        guard let ws = inv.context.currentWorkspaceID, let last = inv.context.tabs(inWorkspace: ws).last(where: { !$0.isInSideView }) else { return }
+        inv.context.goToTab(last.id)
+      },
+      CommandDefinition(.showEmojiPicker, global: true) { _ in
+        guard let responder = NSAppKeyWindowResponder.current else { return }
+        NSAppKeyWindowResponder.orderFrontCharacterPalette(responder)
+      },
+      CommandDefinition(.pasteAndMatchStyle, global: true) { _ in NSAppKeyWindowResponder.pasteAndMatchStyle() },
+      CommandDefinition(.newPageInSide, persistedID: false) { inv in inv.env.newPageCommand(inSide: true) },
+      CommandDefinition(.closePopup) { inv in
+        if case .sensitiveOperation(let operation) = inv.modals.modal, operation.title == "Close pop-up?" {
+          operation.buttons.last?.action()
+        }
+        guard case .popup(let tabID) = inv.modals.modal else { return }
+        inv.modals.dismiss()
+        inv.context.handlePopup(tabID, action: .close)
+      },
+      CommandDefinition(.sendPopupToSideView) { inv in
+        guard case .popup(let tabID) = inv.modals.modal else { return }
+        inv.modals.dismiss()
+        inv.context.handlePopup(tabID, action: .sendToSplitScreen)
+      },
+      CommandDefinition(.sendPopupToMiniWindow) { inv in
+        guard case .popup(let tabID) = inv.modals.modal else { return }
+        inv.modals.dismiss()
+        inv.context.handlePopup(tabID, action: .sendToMiniWindow)
+      },
+    ]
+    return list
+  }
+}
+
+public extension CommandEnvironment {
+  /// ⌘; cycles keyboard focus main ↔ split.
+  func toggleFocus() {
+    let ctx = context
+    let target = ctx.focusedArea.nextFocus(includePrimary: ctx.primaryTabID != nil,
+                                           includeSecondary: ctx.chrome.rightPanelShowing && ctx.secondaryTabID != nil)
+    guard target != ctx.focusedArea else { return }
+    ctx.setKeyboardFocus(target)
+  }
+}

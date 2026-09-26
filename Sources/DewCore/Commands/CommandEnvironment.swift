@@ -1,0 +1,386 @@
+import AppKit
+import Foundation
+
+/// A cancellable delay that **drops** its action on cancellation (a bare `try? await Task.sleep`
+/// would run cancelled actions immediately).
+@MainActor
+public final class DelayedAction {
+  private var task: Task<Void, Never>?
+  public init() {}
+
+  public func schedule(after seconds: TimeInterval, _ action: @escaping @MainActor () -> Void) {
+    task?.cancel()
+    task = Task { @MainActor in
+      do {
+        try await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+      } catch {
+        return
+      }
+      guard !Task.isCancelled else { return }
+      action()
+    }
+  }
+
+  public func cancel() {
+    task?.cancel()
+    task = nil
+  }
+
+  public var isScheduled: Bool { task != nil && !(task?.isCancelled ?? true) }
+}
+
+/// Root of the command system: owns settings, shortcut mappings, the modal state and keyboard modes, and runs commands
+/// against the app's `CommandContext`.
+@MainActor
+public final class CommandEnvironment {
+  public struct Timing: Sendable {
+    public var quitHold: TimeInterval = 1
+    public var overridePeekDelay: TimeInterval = 0.08
+    public var escapeUnfocusDelay: TimeInterval = 0.01
+    public var escapeUnfocusGoogleDocsDelay: TimeInterval = 0.1
+    public var blockedShortcutDoublePress: TimeInterval = 0.5
+    public var modifierLongPress: TimeInterval = KeyboardModeState.longPressInterval
+    public var modifierDoubleTap: TimeInterval = KeyboardModeState.doubleTapInterval
+    public var modalChooseDelay: TimeInterval = 0.3
+    public var modalCelebrateDelay: TimeInterval = 0.5
+    public init() {}
+  }
+
+  public let context: any CommandContext
+  public let settings: CommandSettingsStore
+  public let shortcuts: ShortcutStore
+  public let modals: ModalCenter
+  public let keyboard: KeyboardModeState
+  public let registry: CommandRegistry
+  public var timing = Timing()
+  public var now: () -> Date = Date.init
+  /// Current keyboard focus (installed by the AppKit monitor; derived from the context by default).
+  public var focusSnapshotProvider: (() -> KeyboardFocusSnapshot)?
+  /// Called when the app should quit (defaults to `context.terminateApp()`).
+  public var terminate: (() -> Void)?
+
+  private let overridePeek = DelayedAction()
+  private var overridePeekCache: Bool?
+  private var focusModeCache: Bool?
+
+  public init(context: any CommandContext, settingsPersistence: any CommandSettingsPersistence, keyboardLayoutID: String? = nil) {
+    self.context = context
+    self.settings = CommandSettingsStore(persistence: settingsPersistence)
+    self.registry = CommandRegistry.standard
+    self.shortcuts = ShortcutStore(settings: settings, remappableOrder: registry.remappableOrder, layoutID: keyboardLayoutID)
+    self.modals = ModalCenter()
+    self.keyboard = KeyboardModeState()
+    modals.delegate = self
+    modals.miniWindowTabID = { [weak self] in self?.context.miniWindowTabID }
+  }
+
+  // MARK: Running commands
+
+  public func definition(_ id: CommandID) -> CommandDefinition? { registry[id] }
+
+  public func run(_ id: CommandID, keyboardShortcut: Bool = false, eventCharacters: String? = nil) {
+    if let definition = registry[id] {
+      definition.perform(CommandInvocation(env: self, keyboardShortcut: keyboardShortcut, eventCharacters: eventCharacters))
+    } else if let classic = DefaultShortcuts.classic.first(where: { $0.trapID == id }) {
+      runClassicTrap(classic)
+    }
+  }
+
+  /// `global` commands run even when Dew shortcuts are blocked. Focus mode is global iff "Enter and Leave Focus
+  /// mode with the same shortcut" is on, the preference isn't Prefer Website and Insert mode is off.
+  public func isGlobal(_ id: CommandID) -> Bool {
+    if id == .focusMode {
+      let s = settings.settings
+      return s.mergeEnterAndExitFocusMode && s.shortcutPreference != .preferWebsite && !keyboard.inInsertMode
+    }
+    return registry[id]?.global ?? false
+  }
+
+  public func isLayerBehind(_ id: CommandID) -> Bool {
+    if registry[id]?.layerBehind == true { return true }
+    return DefaultShortcuts.classic.contains { $0.trapID == id }
+  }
+
+  /// Row for a command (nil when it has none or is inactive).
+  public func row(_ id: CommandID) -> CommandRow? { registry[id]?.row?(self) }
+
+  /// The keycaps a row shows: its fixed shortcut or the command's current shortcut.
+  public func rowShortcutStrings(_ id: CommandID, row: CommandRow) -> [String] {
+    row.fixedShortcut?.strings ?? shortcuts.displayShortcut(for: id)?.strings ?? []
+  }
+
+  // MARK: Focus & shortcut mode
+
+  public var focusSnapshot: KeyboardFocusSnapshot {
+    if let focusSnapshotProvider { return focusSnapshotProvider() }
+    let responder: KeyboardFocusSnapshot.Responder = context.focusedArea == .app ? .window : .webContent(context.focusedArea)
+    let window: KeyboardFocusSnapshot.Window = context.miniWindowTabID.map { .miniWindow(tabID: $0) } ?? .main
+    return KeyboardFocusSnapshot(window: window, responder: responder, editableFocused: context.isEditableFocused)
+  }
+
+  /// Which mapping applies (strict), or `nil` (no Dew shortcuts; the key goes to
+  /// the responder).
+  public func strictMappingState(_ snapshot: KeyboardFocusSnapshot) -> ShortcutMappingState? {
+    let override = keyboard.overrideMode
+    let appFieldFocused: Bool = {
+      switch snapshot.responder {
+      case .webContent, .window: return false
+      case .textField, .devTools, .extensionPopup: return true
+      }
+    }()
+    let webViewFocused = snapshot.isWebContent && snapshot.editableFocused
+    if case .miniWindow(let tabID) = snapshot.window {
+      let modalInMiniWindow = modals.modal?.canShowInMiniWindow(miniWindowTabID: tabID) == true
+      return (!webViewFocused || override) && !appFieldFocused && !modalInMiniWindow ? .popout : nil
+    }
+    if modals.modal?.isPopup == true {
+      return (!webViewFocused || override) && !appFieldFocused ? .popup : nil
+    }
+    let extensionPopupFocused = snapshot.responder == .extensionPopup
+    let noBlockingModal = modals.modal == nil || modals.showingInMiniWindow
+    if (!webViewFocused || override) && (extensionPopupFocused || !appFieldFocused) && noBlockingModal { return .app }
+    return nil
+  }
+
+  public func guaranteedMappingState(_ snapshot: KeyboardFocusSnapshot) -> ShortcutMappingState {
+    if case .miniWindow = snapshot.window { return .popout }
+    if modals.modal?.isPopup == true { return .popup }
+    return .app
+  }
+
+  /// Old `Preference.getMode(overrideMode:focusMode:ignoreTextField:includePanelOverride:)`.
+  public func shortcutMode(ignoreTextField: Bool, includePanelOverride: Bool = false, snapshot: KeyboardFocusSnapshot? = nil) -> ShortcutMode {
+    let snapshot = snapshot ?? focusSnapshot
+    let chrome = context.chrome
+    return ShortcutModePreference.mode(ShortcutModeInputs(
+      preference: settings.settings.shortcutPreference,
+      overrideMode: keyboard.overrideMode,
+      focusMode: chrome.focusMode,
+      ignoreTextField: ignoreTextField,
+      includePanelOverride: includePanelOverride,
+      mappingState: guaranteedMappingState(snapshot),
+      firstResponderIsWebContent: snapshot.isWebContent,
+      webContentEditableFocused: snapshot.editableFocused,
+      chromePeeking: chrome.leftPanelShowing || chrome.topBarShowing
+    ))
+  }
+
+  public var currentShortcutMode: ShortcutMode { shortcutMode(ignoreTextField: keyboard.inInsertMode) }
+
+  public var overrideFlag: ShortcutModifiers { settings.settings.overrideModifier.flag }
+
+  // MARK: Override & insert mode
+
+  /// Override mode side effect: when it turns on and Dew shortcuts are (now) preferred, peek the left panel after
+  /// 0.08 s; restore it on release.
+  public func setOverrideMode(_ on: Bool) {
+    guard keyboard.overrideMode != on else { return }
+    keyboard.overrideMode = on
+    overridePeek.cancel()
+    if on {
+      guard currentShortcutMode == .preferDew else { return }
+      overridePeek.schedule(after: timing.overridePeekDelay) { [weak self] in
+        guard let self else { return }
+        let chrome = self.context.chrome
+        self.overridePeekCache = self.overridePeekCache ?? chrome.leftPanelShowing
+        self.context.setLeftPanel(showing: true, floating: chrome.leftPanelFloating)
+      }
+    } else if let cached = overridePeekCache {
+      context.setLeftPanel(showing: cached, floating: context.chrome.leftPanelFloating)
+      overridePeekCache = nil
+    }
+  }
+
+  public func enterInsertMode(area: FocusArea, tabID: UUID) {
+    guard !context.chrome.focusMode else { return }
+    guard context.setKeyboardFocus(area), context.focusedArea == area else { return }
+    keyboard.inInsertMode = true
+    keyboard.insertModeArea = area
+    // Blur the hidden focus sink so the page's own key handling works.
+    context.evaluatePageScript(tabID, script: PageFocusScripts.blurFocusSink, mainFrameOnly: false)
+    setOverrideMode(true)
+  }
+
+  /// Exit Insert mode (⌘⎋, tapping the dim overlay, or automatically on tab switch / new tab).
+  public func exitInsertMode(userInitiated: Bool = true) {
+    guard keyboard.inInsertMode else { return }
+    keyboard.inInsertMode = false
+    if let tabID = context.activeTabID {
+      context.evaluatePageScript(tabID, script: PageFocusScripts.unfocus, mainFrameOnly: PageFocusScripts.isGoogleDocs(host: context.focusedPageHost))
+    }
+    setOverrideMode(false)
+  }
+
+  /// The app calls this when the active tab changes (tab switch, new tab): Insert mode ends.
+  public func activeTabDidChange() { exitInsertMode(userInitiated: false) }
+
+  // MARK: Focus mode
+
+  public func toggleFocusMode() {
+    guard context.chrome.walkthroughComplete else { return }
+    let chrome = context.chrome
+    let turningOn = !chrome.focusMode
+    if turningOn {
+      focusModeCache = chrome.leftPanelShowing && !chrome.leftPanelFloating
+      context.setFocusMode(true)
+      context.setLeftPanel(showing: false, floating: true)
+      context.showToast(ToastRequest(
+        title: "Focus mode activated",
+        subtitle: "\(currentShortcutMode == .preferDew ? "Dew" : "Website") shortcuts are now preferred.",
+        icon: "target", importance: .critical, sentiment: .default, showDismiss: false, primary: true))
+    } else {
+      let cache = focusModeCache ?? false
+      focusModeCache = nil
+      context.setFocusMode(false)
+      context.setLeftPanel(showing: cache, floating: !cache)
+      context.setTopBarShowing(false)
+      context.showToast(ToastRequest(
+        title: "Left Focus mode",
+        subtitle: "\(currentShortcutMode == .preferDew ? "Dew" : "Website") shortcuts are now preferred.",
+        icon: "circle.slash", importance: .critical, sentiment: .negative, showDismiss: false, primary: true))
+    }
+  }
+
+  // MARK: Lazy Search
+
+  public func presentLazySearch(inSide: Bool = false, createLastTab: Bool = false, keyboardShortcut: Bool = false) {
+    modals.present(.lazySearch(LazySearchRequest(modifiers: inSide ? .side : nil, createLastTab: createLastTab)), keyboardShortcut: keyboardShortcut)
+  }
+
+  /// Lazy Search prefilled with the URL (or the decoded query of a search on the preferred engine),
+  /// Replace locked (+ Split Screen for side tabs); toggles when identical.
+  public func editTabURL(_ tabID: UUID, keyboardShortcut: Bool = false) {
+    guard let tab = context.tab(tabID), var text = tab.url?.absoluteString else { return }
+    if let terms = settings.settings.preferredSearchEngine.searchTerms(in: text) { text = terms }
+    let modifiers: LazySearchModifiers = tab.isInSideView ? [.here, .side] : .here
+    let request = LazySearchRequest(text: text, modifiers: modifiers)
+    if modals.modal == .lazySearch(request) {
+      modals.dismiss()
+    } else {
+      modals.present(.lazySearch(request), keyboardShortcut: keyboardShortcut)
+    }
+  }
+
+  // MARK: Nudges
+
+  /// "Next time, use the shortcut!" (panel opened with the mouse).
+  public func shortcutNudge(for id: CommandID) {
+    guard let shortcut = shortcuts.displayShortcut(for: id) else { return }
+    context.showToast(ToastRequest(id: id.rawValue, title: "Next time, use the shortcut!", icon: "keyboard.fill", decaying: true, shortcut: shortcut))
+  }
+
+  /// "Next time, try the Dew way!" after using a Modern-mode classic alias whose command has another shortcut.
+  public func classicShortcutNudgeIfNeeded(for usedShortcut: Shortcut) {
+    guard let classic = shortcuts.modernClassicAlias(for: usedShortcut),
+          let suggested = shortcuts.displayShortcut(for: classic.command), suggested != usedShortcut else { return }
+    context.showToast(ToastRequest(id: suggested.strings.joined(separator: " "), title: "Next time, try the Dew way!", icon: "keyboard.fill",
+                                   decaying: true, shortcut: suggested, shortcutText: "Hit"))
+  }
+
+  /// Modern-mode "About Shortcuts…" teaching alert for an unmapped classic shortcut.
+  func runClassicTrap(_ classic: ClassicShortcut) {
+    guard strictMappingState(focusSnapshot) == .app, currentShortcutMode == .preferDew else { return }
+    guard let suggested = shortcuts.shortcuts(for: classic.mappedCommand ?? classic.command).first else { return }
+    modals.present(.modalAlert(ModalContent(
+      title: "About Shortcuts…",
+      icon: .shortcuts(classic.shortcut.strings, changedTo: suggested.strings),
+      text: "We designed Dew's shortcut system to be **easy** to learn, match your **intentions**, and make you feel **fast**.\n\n If you prefer, you can also enable traditional shortcuts!",
+      buttons: [
+        ModalButton(title: "Stick to Dew shortcuts", style: .mainAction) { [weak self] in
+          guard let self else { return }
+          self.modals.dismiss()
+          if self.context.chrome.sideView != .cheatSheet || !self.context.chrome.rightPanelShowing {
+            self.context.toggleSideView(.cheatSheet)
+          }
+        },
+        ModalButton(title: "Allow Traditional Shortcuts", style: .cancelAction, shortcutEnabled: false) { [weak self] in
+          guard let self else { return }
+          self.settings.settings.shortcutMappingMode = .traditional
+          self.shortcuts.rebuild()
+          self.modals.dismiss()
+        },
+      ]), large: false))
+  }
+
+  /// Change the default mapping (switching to Modern forces single-key shortcuts on).
+  public func setMappingMode(_ mode: ShortcutMappingMode) {
+    settings.settings.shortcutMappingMode = mode
+    if mode == .modern { settings.settings.enableSingleKeyShortcuts = true }
+    shortcuts.rebuild()
+  }
+}
+
+extension CommandEnvironment: ModalCenterDelegate {
+  public func modalCenterLazySearchClickOut(keyboardShortcut: Bool) {
+    // Remove the fresh new pages created for this Lazy Search (no undo); leave a hidden special workspace.
+    for tabID in [context.primaryTabID, context.secondaryTabID].compactMap({ $0 }) {
+      guard let tab = context.tab(tabID), tab.isFreshNewPage else { continue }
+      context.closeTab(tabID, source: .app, stackUndo: false, userInitiated: false, canUndo: false)
+    }
+    if let workspace = context.currentWorkspace, workspace.closesWhenEmpty, context.tabs(inWorkspace: workspace.id).isEmpty {
+      context.goToLastAccessedWorkspace()
+    }
+  }
+
+  public func modalCenterClosePopup() { run(.closePopup) }
+
+  public func modalCenterToggleExtensionPopup(_ extensionID: String) {
+    context.toggleExtensionPopup(extensionID)
+    modals.dismiss()
+  }
+
+  public func modalCenterShouldBlur(for request: LazySearchRequest) -> Bool {
+    request.modifiers?.contains(.here) != true && context.primaryTab?.isNewPage == false
+  }
+
+  public func modalCenterDidChange(from oldValue: Modal?, to newValue: Modal?) {
+    if (oldValue == nil) != (newValue == nil) { context.modalPresentationDidChange(isPresented: newValue != nil) }
+  }
+}
+
+/// JavaScript run in pages for keyboard focus management (the hidden `#dew-focus-handler` sink).
+public enum PageFocusScripts {
+  /// Move focus to the hidden focus sink (or blur) — Esc leaves a page text field so single keys work again.
+  public static let unfocus = """
+  (function() {
+    const focusHandler = document.getElementById('dew-focus-handler')
+    if (focusHandler) {
+      focusHandler.focus()
+    } else {
+      document.activeElement.blur()
+    }
+  })()
+  """
+
+  /// Insert mode: leave the focus sink so the page's own key handling works.
+  public static let blurFocusSink = """
+  if (document.activeElement.id === "dew-focus-handler") {
+    document.activeElement.blur()
+  }
+  """
+
+  public static func isGoogleDocs(host: String?) -> Bool {
+    guard let host else { return false }
+    return host.contains("docs.google") || host.contains("sheets.google")
+  }
+}
+
+public enum IconText {
+  public static func isSFSymbol(_ name: String) -> Bool {
+    !name.isEmpty && NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil
+  }
+
+  public static func titleWithIcon(_ workspace: WorkspaceSummary, prefix: String? = nil, titleFirst: Bool = true) -> String {
+    var title = workspace.title
+    if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { title = "Unnamed workspace" }
+    let icon = workspace.icon
+    let titleAndIcon: String
+    if !icon.isEmpty, !isSFSymbol(icon) {
+      titleAndIcon = titleFirst ? "\(title) \(icon)" : "\(icon) \(title)"
+    } else {
+      titleAndIcon = title
+    }
+    guard let prefix else { return titleAndIcon }
+    return "\(prefix) \(titleAndIcon)"
+  }
+}

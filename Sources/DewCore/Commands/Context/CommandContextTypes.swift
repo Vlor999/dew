@@ -1,0 +1,311 @@
+import Foundation
+
+// Value types the command system, Lazy Search and modals read from the app. They are snapshots: the app builds them
+// from its live models when asked (cheap structs; no references into the model graph).
+
+/// Which web area has keyboard focus.
+public enum FocusArea: String, Sendable, Hashable, CaseIterable {
+  case primary, secondary, app
+
+  /// `⌘;` cycling: primary → secondary (if available); secondary/app → primary.
+  public func nextFocus(includePrimary: Bool, includeSecondary: Bool) -> FocusArea {
+    switch self {
+    case .primary: return includeSecondary ? .secondary : .primary
+    case .secondary, .app: return includePrimary ? .primary : .secondary
+    }
+  }
+}
+
+public struct TabSummary: Identifiable, Hashable, Sendable {
+  public var id: UUID
+  public var workspaceID: UUID?
+  /// Page title as reported by the engine.
+  public var title: String
+  /// User-set custom title (rename).
+  public var overriddenTitle: String?
+  public var url: URL?
+  public var faviconURL: URL?
+  /// Lives in the split-screen (side) list.
+  public var isInSideView: Bool
+  public var parentID: UUID?
+  public var childIDs: [UUID]
+  public var isLocked: Bool
+  public var lockedURL: URL?
+  /// Current URL differs from the locked URL (fragment-only differences don't count).
+  public var canGoBackToLockedURL: Bool
+  public var isPlayingAudio: Bool
+  public var isAudioMuted: Bool
+  public var lastAccessed: Date?
+  /// `dew://newpage` without a generated report.
+  public var isFreshNewPage: Bool
+  /// Recently closed ("limbo"): still undoable.
+  public var isPendingDeletion: Bool
+  public var timeDeleted: Date?
+  /// Currently shown in a pop-out mini-window.
+  public var isPoppedOut: Bool
+  /// History entry of the tab's current page (joins Lazy Search top hits with open tabs).
+  public var historyEntryID: UUID?
+
+  public init(
+    id: UUID = UUID(), workspaceID: UUID? = nil, title: String = "", overriddenTitle: String? = nil, url: URL? = nil,
+    faviconURL: URL? = nil, isInSideView: Bool = false, parentID: UUID? = nil, childIDs: [UUID] = [], isLocked: Bool = false,
+    lockedURL: URL? = nil, canGoBackToLockedURL: Bool = false, isPlayingAudio: Bool = false,
+    isAudioMuted: Bool = false, lastAccessed: Date? = nil, isFreshNewPage: Bool = false, isPendingDeletion: Bool = false,
+    timeDeleted: Date? = nil, isPoppedOut: Bool = false, historyEntryID: UUID? = nil
+  ) {
+    self.id = id; self.workspaceID = workspaceID; self.title = title; self.overriddenTitle = overriddenTitle; self.url = url
+    self.faviconURL = faviconURL; self.isInSideView = isInSideView; self.parentID = parentID; self.childIDs = childIDs
+    self.isLocked = isLocked; self.lockedURL = lockedURL; self.canGoBackToLockedURL = canGoBackToLockedURL
+    self.isPlayingAudio = isPlayingAudio; self.isAudioMuted = isAudioMuted; self.lastAccessed = lastAccessed
+    self.isFreshNewPage = isFreshNewPage; self.isPendingDeletion = isPendingDeletion; self.timeDeleted = timeDeleted
+    self.isPoppedOut = isPoppedOut; self.historyEntryID = historyEntryID
+  }
+
+  /// `dew://newpage…`
+  public var isNewPage: Bool { url?.absoluteString.hasPrefix("dew://newpage") ?? false }
+
+  /// "New Page" for new pages, custom title, decoded search terms for engine searches, page title.
+  public var userFacingTitle: String? {
+    if isNewPage { return "New Page" }
+    if let overriddenTitle, !overriddenTitle.isEmpty { return overriddenTitle }
+    if let url, let terms = SearchEngine.searchTerms(inEngineURL: url.absoluteString) { return terms }
+    return title.isEmpty ? nil : title
+  }
+
+  public var rowTitle: String {
+    if let userFacingTitle { return userFacingTitle }
+    if let host = url?.host, !host.isEmpty { return host }
+    if let string = url?.absoluteString, !string.isEmpty { return string }
+    return "Unnamed page"
+  }
+
+  /// Subtitle text used by page commands (`overriddenTitle ?? title ?? url`).
+  public var commandSubtitle: String {
+    if let overriddenTitle { return overriddenTitle }
+    if !title.isEmpty { return title }
+    return url?.absoluteString ?? ""
+  }
+}
+
+public struct WorkspaceSummary: Identifiable, Hashable, Sendable {
+  public var id: UUID
+  public var title: String
+  /// Emoji, SF symbol name or `x.circle.fill` letter icon (`IconView` rules).
+  public var icon: String
+  /// Uploaded icon image, if any.
+  public var iconURL: URL?
+  /// Dew's own (Shared with me, Quick): can't be archived/deleted.
+  public var isSpecial: Bool
+  /// Quick (the one inbox): its name, icon and settings are Dew's; nothing in it is locked.
+  public var isQuick: Bool
+  public var isPrivate: Bool
+  /// Incognito, closing once its last page goes (`Workspace.closesWhenEmpty`).
+  public var closesWhenEmpty: Bool
+  public var archivedAt: Date?
+  /// Open (non-pending) pages.
+  public var tabCount: Int
+  public var lastAccessed: Date?
+
+  public init(id: UUID = UUID(), title: String, icon: String = "", iconURL: URL? = nil, isSpecial: Bool = false, isPrivate: Bool = false,
+              closesWhenEmpty: Bool = false, archivedAt: Date? = nil, tabCount: Int = 0, lastAccessed: Date? = nil, isQuick: Bool = false) {
+    self.id = id; self.title = title; self.icon = icon; self.iconURL = iconURL; self.isSpecial = isSpecial; self.isPrivate = isPrivate
+    self.isQuick = isQuick
+    self.closesWhenEmpty = closesWhenEmpty; self.archivedAt = archivedAt; self.tabCount = tabCount; self.lastAccessed = lastAccessed
+  }
+
+  public var iconSpec: IconSpec { iconURL.map { .image($0, fallback: "circle.dashed") } ?? .symbol(icon) }
+}
+
+/// A history item (one per URL) with its accumulated visit score.
+public struct HistoryEntry: Identifiable, Hashable, Sendable {
+  public var id: UUID
+  public var url: URL
+  /// Custom title given to the page (in SigmaOS, or an older import's short bookmark name).
+  public var overriddenTitle: String?
+  /// Last non-empty visit title.
+  public var lastVisitTitle: String
+  /// `visitCountScore` (+100 per visit).
+  public var visitScore: Double
+  public var lastVisit: Date?
+  public var faviconURL: URL?
+  /// Tabs whose visits reference this item (open or recently closed). Used to exclude items that are open.
+  public var linkedTabIDs: [UUID]
+
+  public init(id: UUID = UUID(), url: URL, overriddenTitle: String? = nil, lastVisitTitle: String = "", visitScore: Double = 100,
+              lastVisit: Date? = nil, faviconURL: URL? = nil, linkedTabIDs: [UUID] = []) {
+    self.id = id; self.url = url; self.overriddenTitle = overriddenTitle; self.lastVisitTitle = lastVisitTitle; self.visitScore = visitScore
+    self.lastVisit = lastVisit; self.faviconURL = faviconURL; self.linkedTabIDs = linkedTabIDs
+  }
+
+  /// `historyItem.overriddenTitle ?? last non-empty visit title`.
+  public var displayTitle: String { overriddenTitle ?? lastVisitTitle }
+}
+
+/// A single visit (History filter of Lazy Search).
+public struct HistoryVisitEntry: Hashable, Sendable {
+  public var url: URL
+  public var title: String
+  public var visitDate: Date
+  public var faviconURL: URL?
+  public init(url: URL, title: String, visitDate: Date, faviconURL: URL? = nil) {
+    self.url = url; self.title = title; self.visitDate = visitDate; self.faviconURL = faviconURL
+  }
+}
+
+public struct ExtensionSummary: Identifiable, Hashable, Sendable {
+  public var id: String
+  public var name: String
+  public var iconURL: URL?
+  public var omniboxKeyword: String?
+  public var hasPopup: Bool
+  public init(id: String, name: String, iconURL: URL? = nil, omniboxKeyword: String? = nil, hasPopup: Bool = true) {
+    self.id = id; self.name = name; self.iconURL = iconURL; self.omniboxKeyword = omniboxKeyword; self.hasPopup = hasPopup
+  }
+}
+
+/// Right-panel ("side view") content kinds commands toggle.
+public enum SideViewKind: String, Sendable, Hashable {
+  case cheatSheet, extensions, downloadManager, assistant
+}
+
+/// Shell layout flags commands read.
+public struct ChromeState: Sendable, Hashable {
+  public var leftPanelShowing: Bool
+  /// Sidebar is in "floating" mode (hidden; reveals on hover).
+  public var leftPanelFloating: Bool
+  public var rightPanelShowing: Bool
+  public var sideView: SideViewKind?
+  public var topBarShowing: Bool
+  public var focusMode: Bool
+  public var isSmallWindow: Bool
+  public var walkthroughComplete: Bool
+  /// Walkthrough "pages" step hides Top Hits / Active Media / Workspaces / Recent sections.
+  public var walkthroughOnPagesStep: Bool
+
+  public init(leftPanelShowing: Bool = true, leftPanelFloating: Bool = false, rightPanelShowing: Bool = false, sideView: SideViewKind? = nil,
+              topBarShowing: Bool = true, focusMode: Bool = false, isSmallWindow: Bool = false,
+              walkthroughComplete: Bool = true, walkthroughOnPagesStep: Bool = false) {
+    self.leftPanelShowing = leftPanelShowing; self.leftPanelFloating = leftPanelFloating; self.rightPanelShowing = rightPanelShowing
+    self.sideView = sideView; self.topBarShowing = topBarShowing; self.focusMode = focusMode; self.isSmallWindow = isSmallWindow
+    self.walkthroughComplete = walkthroughComplete; self.walkthroughOnPagesStep = walkthroughOnPagesStep
+  }
+}
+
+/// Where a new tab goes.
+public struct TabOpenOptions: Sendable, Hashable {
+  public var inSide: Bool
+  public var switchToTab: Bool
+  /// Append at the end (⌘T / new page) instead of right after the current tab.
+  public var createLast: Bool
+  public var parentID: UUID?
+  public var workspaceID: UUID?
+  public init(inSide: Bool = false, switchToTab: Bool = true, createLast: Bool = false, parentID: UUID? = nil, workspaceID: UUID? = nil) {
+    self.inSide = inSide; self.switchToTab = switchToTab; self.createLast = createLast; self.parentID = parentID; self.workspaceID = workspaceID
+  }
+}
+
+public enum WorkspaceEditAttribute: String, Sendable { case title, icon, settings }
+
+/// Analytics-style origin of an action.
+public enum ActionOrigin: String, Sendable { case keyboardShortcut, app, commandLine, accountPreferences, contextMenu }
+
+public enum ToastImportance: Sendable { case normal, critical }
+public enum ToastSentiment: Sendable { case `default`, positive, negative }
+
+/// A notification toast request (rendered by the shell's toast stack).
+public struct ToastRequest: Sendable, Hashable {
+  /// Stable id: toasts with the same id replace each other; `decaying` ids are shown at most once.
+  public var id: String?
+  public var title: String
+  public var subtitle: String?
+  /// SF Symbol name.
+  public var icon: String?
+  public var importance: ToastImportance
+  public var sentiment: ToastSentiment
+  public var decaying: Bool
+  /// Keycap hint shown next to `shortcutText` (e.g. "Hold [🌐 fn]").
+  public var shortcut: Shortcut?
+  public var shortcutText: String?
+  public var showDismiss: Bool
+  public var primary: Bool
+
+  public init(id: String? = nil, title: String, subtitle: String? = nil, icon: String? = nil, importance: ToastImportance = .normal,
+              sentiment: ToastSentiment = .default, decaying: Bool = false, shortcut: Shortcut? = nil, shortcutText: String? = nil,
+              showDismiss: Bool = true, primary: Bool = true) {
+    self.id = id; self.title = title; self.subtitle = subtitle; self.icon = icon; self.importance = importance; self.sentiment = sentiment
+    self.decaying = decaying; self.shortcut = shortcut; self.shortcutText = shortcutText; self.showDismiss = showDismiss; self.primary = primary
+  }
+}
+
+/// App-owned boolean preferences surfaced by commands and the Preferences modal.
+public enum AppPreference: String, Sendable, CaseIterable {
+  case allowThirdPartyCookies, showLinksOnHover, enableAutomaticPageSuspension
+  /// Stored inverted: the "Always show top bar" row shows `!enableAutoHideTopbar`.
+  case enableAutoHideTopbar
+  case enableAnimations, reduceHints, orderedLockedTabList, showUrlInTitleBar, prefer60FPS, enableNudges
+}
+
+/// Theme preference.
+public enum ColorSchemePreference: String, Sendable, CaseIterable, Codable {
+  case light, dark, system, magic
+
+  public var icon: String {
+    switch self {
+    case .light: return "☀️"
+    case .dark: return "🌙"
+    case .system: return "💻"
+    case .magic: return "🔮"
+    }
+  }
+  public var title: String {
+    switch self {
+    case .light: return "Light"
+    case .dark: return "Dark"
+    case .system: return "System"
+    case .magic: return "Magic"
+    }
+  }
+  public var text: String {
+    switch self {
+    case .light, .dark: return ""
+    case .system: return "Automatically switch between *Light* and *Dark* to match your system theme."
+    case .magic: return "Magically matches the active webpage. It was custom built by the Dew team to help you focus!"
+    }
+  }
+}
+
+/// Web notification preference.
+public enum WebNotificationSetting: String, Sendable, CaseIterable, Codable {
+  case all, currentWorkspace, none
+
+  public var icon: String {
+    switch self {
+    case .all: return "bell.fill"
+    case .currentWorkspace: return "bell.badge.fill"
+    case .none: return "bell.slash.fill"
+    }
+  }
+  public var title: String {
+    switch self {
+    case .all: return "Show all (default)"
+    case .currentWorkspace: return "Current workspace only"
+    case .none: return "Never"
+    }
+  }
+  public var text: String {
+    switch self {
+    case .all: return "All approved notifications will appear in your notification center"
+    case .currentWorkspace: return "Only notifications related to the current workspace will be shown"
+    case .none: return "Block all web notifications on Dew"
+    }
+  }
+}
+
+/// A website with stored data (Website Data manager).
+public struct WebsiteDataRecord: Identifiable, Hashable, Sendable {
+  public var id: String { domain }
+  public var domain: String
+  /// e.g. ["Cookies", "Local Storage"].
+  public var kinds: [String]
+  public init(domain: String, kinds: [String]) { self.domain = domain; self.kinds = kinds }
+}

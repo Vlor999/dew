@@ -1,0 +1,102 @@
+import Foundation
+
+/// Command-bar row data, rebuilt on every query so titles can be dynamic.
+public struct CommandRow: Sendable, Hashable {
+  public var title: String
+  public var subtitle: String?
+  public var subtitleIcon: IconSpec?
+  public var rightText: String?
+  public var icon: IconSpec
+  public var disabled: Bool
+  /// Listed under "New Features" in the palette.
+  public var newFeature: Bool
+  /// Split-screen twin of a command: secondary (purple) keycaps; the only rows kept while ⇧ is active in the palette.
+  public var shiftOption: Bool
+  public var category: CommandCategory
+  /// Extra search tokens (not lowercased, as before).
+  public var keywords: String?
+  public var priority: CommandPriority?
+  /// Display-only shortcut; marks the row as not remappable.
+  public var fixedShortcut: Shortcut?
+
+  public init(title: String, subtitle: String? = nil, subtitleIcon: IconSpec? = nil, rightText: String? = nil, icon: IconSpec,
+              disabled: Bool = false, newFeature: Bool = false, shiftOption: Bool = false, category: CommandCategory,
+              keywords: String? = nil, priority: CommandPriority? = nil, fixedShortcut: Shortcut? = nil) {
+    self.title = title; self.subtitle = subtitle; self.subtitleIcon = subtitleIcon; self.rightText = rightText; self.icon = icon
+    self.disabled = disabled; self.newFeature = newFeature; self.shiftOption = shiftOption; self.category = category
+    self.keywords = keywords; self.priority = priority; self.fixedShortcut = fixedShortcut
+  }
+
+  /// Old command-palette search target: `"{title lowercased} {keywords}"`.
+  public var searchText: String { "\(title.lowercased()) \(keywords ?? "")" }
+}
+
+/// Target tab resolution, resolved at invocation time.
+public enum CommandTarget: Sendable {
+  /// Key mini-window's tab, else the focused area's tab.
+  case activeTab
+  /// Key mini-window's tab, else the main tab.
+  case miniWindowAndPrimaryTab
+  case primaryTab
+  case secondaryTab
+}
+
+/// A registered command.
+public struct CommandDefinition: Identifiable {
+  public let id: CommandID
+  /// Runs even when Dew shortcuts are blocked (prefer-website / override).
+  public let global: Bool
+  /// Only fires if web content didn't consume the key.
+  public let layerBehind: Bool
+  /// Has a persisted id (remap UI lists it when it also has a row without a fixed shortcut).
+  public let persistedID: Bool
+  public let perform: @MainActor (CommandInvocation) -> Void
+  /// `nil` → no command-bar row (shortcut-only / internal). Returning `nil` from the closure hides the row.
+  public let row: (@MainActor (CommandEnvironment) -> CommandRow?)?
+
+  public init(_ id: CommandID, global: Bool = false, layerBehind: Bool = false, persistedID: Bool = true,
+              row: (@MainActor (CommandEnvironment) -> CommandRow?)? = nil, perform: @escaping @MainActor (CommandInvocation) -> Void) {
+    self.id = id; self.global = global; self.layerBehind = layerBehind; self.persistedID = persistedID; self.perform = perform; self.row = row
+  }
+
+  public var hasRow: Bool { row != nil }
+}
+
+/// Invocation context handed to a command.
+@MainActor
+public struct CommandInvocation {
+  public let env: CommandEnvironment
+  /// Triggered by a keyboard shortcut (vs. command bar / menu / button).
+  public let keyboardShortcut: Bool
+  /// `NSEvent.characters` of the triggering key event, if any.
+  public let eventCharacters: String?
+
+  public var context: any CommandContext { env.context }
+  public var modals: ModalCenter { env.modals }
+
+  public init(env: CommandEnvironment, keyboardShortcut: Bool, eventCharacters: String? = nil) {
+    self.env = env; self.keyboardShortcut = keyboardShortcut; self.eventCharacters = eventCharacters
+  }
+
+  public var source: ActionOrigin { keyboardShortcut ? .keyboardShortcut : .app }
+
+  public func tabID(_ target: CommandTarget) -> UUID? {
+    switch target {
+    case .activeTab: return context.activeTabID
+    case .miniWindowAndPrimaryTab: return context.miniWindowOrPrimaryTabID
+    case .primaryTab: return context.primaryTabID
+    case .secondaryTab: return context.secondaryTabID
+    }
+  }
+
+  /// Old `selectionTarget:` constructors: in multi-select mode pass the selection (and clear it afterwards, except
+  /// for the `.primaryTab` variant which relies on the command to clear), otherwise the target tab.
+  public func withSelectionTarget(_ target: CommandTarget, _ body: (ModalTarget) -> Void) {
+    if context.isSelectMode {
+      body(.selection(context.selectedTabIDs))
+      if case .primaryTab = target {} else { context.selectedTabIDs = [] }
+    } else if let tabID = tabID(target) {
+      body(.tab(tabID))
+    }
+  }
+}

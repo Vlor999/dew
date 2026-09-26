@@ -1,0 +1,258 @@
+import XCTest
+@testable import DewCore
+
+@MainActor
+final class CommandRegistryTests: XCTestCase {
+  private var context: PreviewCommandContext!
+  private var env: CommandEnvironment!
+
+  override func setUp() async throws {
+    context = PreviewCommandContext.sample()
+    env = CommandEnvironment(context: context, settingsPersistence: InMemorySettingsPersistence())
+  }
+
+  // MARK: Registry shape
+
+  func testRegistryCoversTheCatalogue() {
+    let registry = CommandRegistry.standard
+    let rows = env.paletteCommands()
+    XCTAssertGreaterThanOrEqual(registry.definitions.count, 170, "every command")
+    XCTAssertGreaterThanOrEqual(rows.count, 150)
+    XCTAssertEqual(Set(registry.ids).count, registry.ids.count, "ids are unique")
+    XCTAssertTrue(rows.allSatisfy { !$0.row.title.isEmpty })
+  }
+
+  func testPersistedIDsKeepOldTypos() {
+    XCTAssertEqual(CommandID.reloadPage.rawValue, "reloadMainPage")
+    XCTAssertEqual(CommandID.doneMainSubPages.rawValue, "doneSubPages")
+    XCTAssertEqual(CommandID.goToLastPage.rawValue, "goToLasttPage")
+    XCTAssertEqual(CommandID.clearWorkspace.rawValue, "clearWorkpace")
+    for id: CommandID in [.reloadPage, .doneMainSubPages, .goToLastPage, .clearWorkspace] {
+      XCTAssertNotNil(CommandRegistry.standard[id], "\(id) registered")
+    }
+  }
+
+  func testRemappableOrderMatchesOldRules() {
+    let remappable = Set(CommandRegistry.standard.remappableOrder)
+    XCTAssertTrue(remappable.contains(.doneMainPage))
+    XCTAssertTrue(remappable.contains(.renameMainPage))
+    XCTAssertFalse(remappable.contains(.newPage), "old id nil")
+    XCTAssertFalse(remappable.contains(.resetAccount), "old id nil")
+    XCTAssertFalse(remappable.contains(.goToWorkspace(0)), "no command-bar row")
+    XCTAssertFalse(remappable.contains(.smoothScrollDown), "documentation row")
+  }
+
+  func testCategoriesAndSectionTitles() {
+    XCTAssertEqual(CommandCategory.allCases.first, .workspaces)
+    XCTAssertEqual(CommandCategory.passwordsCredentials.sectionTitle, "Password Manager")
+    XCTAssertEqual(CommandCategory.webAppActions.sectionTitle, "Quick Actions")
+    XCTAssertEqual(env.row(.goBackToMainLockedUrl)?.category, .webNavigation)
+    XCTAssertEqual(env.row(.editLockedUrl)?.category, .customization)
+  }
+
+  func testDynamicRowsReadContext() {
+    XCTAssertEqual(env.row(.doneMainPage)?.subtitle, "GitHub")
+    XCTAssertEqual(env.row(.focusMode)?.title, "Turn on Focus Mode")
+    context.chrome.focusMode = true
+    XCTAssertEqual(env.row(.focusMode)?.title, "Turn off Focus Mode")
+    context.selectedTabIDs = [context.tabs[0].id, context.tabs[1].id]
+    XCTAssertEqual(env.row(.moveMainPage)?.subtitle, "2 selected pages")
+    XCTAssertEqual(env.row(.deleteAllEmptyWorkspaces)?.subtitle, "Nothing to delete")
+    XCTAssertEqual(env.row(.toggleThirdPartyCookies)?.title, "Allow third-party cookies")
+  }
+
+  func testRowShortcutsComeFromMappingOrFixedShortcut() {
+    XCTAssertEqual(env.rowShortcutStrings(.doneMainPage, row: env.row(.doneMainPage)!), ["d"])
+    XCTAssertEqual(env.rowShortcutStrings(.exitInsertMode, row: env.row(.exitInsertMode)!), ["command", "escape"])
+    XCTAssertEqual(env.rowShortcutStrings(.renameMainPage, row: env.row(.renameMainPage)!), [])
+  }
+
+  // MARK: Execution
+
+  func testDoneMainPageClosesPrimaryTab() {
+    let primary = context.primaryTabID!
+    env.run(.doneMainPage, keyboardShortcut: true)
+    XCTAssertTrue(context.log.contains("closeTab(\(primary))"))
+    XCTAssertNil(context.primaryTabID)
+  }
+
+  func testDoneOnLockedTabShowsItsLockedAlert() {
+    context.tabs[0].isLocked = true
+    env.run(.doneMainPage, keyboardShortcut: true)
+    guard case .sensitiveOperation(let operation) = env.modals.modal else { return XCTFail("expected alert") }
+    XCTAssertEqual(operation.title, "It's locked!")
+    XCTAssertEqual(operation.message, "You need to unlock this page before marking it as done!")
+    XCTAssertEqual(operation.buttons.map(\.title), ["Unlock"])
+    XCTAssertFalse(context.log.contains { $0.hasPrefix("closeTab") })
+  }
+
+  func testSelectionTargetSemantics() {
+    let ids = [context.tabs[0].id, context.tabs[1].id]
+    context.selectedTabIDs = ids
+    env.run(.moveMainPage)
+    XCTAssertEqual(env.modals.modal, .workspaceMoveView(.selection(ids)))
+    XCTAssertEqual(context.selectedTabIDs, ids, ".primaryTab variant keeps the selection")
+    env.modals.dismiss()
+    env.run(.doneMainPage)
+    XCTAssertEqual(context.selectedTabIDs, [], "selection is cleared after marking done")
+    XCTAssertEqual(context.log.filter { $0.hasPrefix("closeTab") }.count, 2)
+  }
+
+  func testCopyLinkShowsToast() {
+    env.run(.copyLinkMainPage)
+    XCTAssertTrue(context.log.contains("copy:https://github.com"))
+    XCTAssertEqual(context.toasts.last?.title, "Link copied")
+    XCTAssertEqual(context.toasts.last?.subtitle, "https://github.com")
+    XCTAssertEqual(context.toasts.last?.icon, "link.circle.fill")
+  }
+
+  func testLazySearchCommandsToggle() {
+    env.run(.lazySearch)
+    XCTAssertEqual(env.modals.modal, .lazySearch(LazySearchRequest()))
+    env.run(.lazySearch)
+    XCTAssertNil(env.modals.modal)
+    env.run(.lazySearchCommands)
+    XCTAssertEqual(env.modals.modal, .lazySearch(LazySearchRequest(filter: .command)))
+    env.run(.lazySearchCommands)
+    XCTAssertNil(env.modals.modal)
+    env.run(.lazySearchInSide)
+    XCTAssertEqual(env.modals.modal, .lazySearch(LazySearchRequest(modifiers: .side)))
+  }
+
+  func testNewPageReusesFreshNewPage() {
+    env.run(.newPage, keyboardShortcut: true)
+    XCTAssertTrue(context.log.contains("newPage(side:false)"))
+    XCTAssertEqual(env.modals.modal, .lazySearch(LazySearchRequest(createLastTab: true)))
+    // ⌘T again closes Lazy Search; a third ⌘T reuses the fresh page instead of creating another.
+    env.run(.newPage)
+    XCTAssertNil(env.modals.modal)
+    context.clearLog()
+    env.run(.newPage)
+    XCTAssertFalse(context.log.contains("newPage(side:false)"))
+    XCTAssertEqual(env.modals.modal, .lazySearch(LazySearchRequest(createLastTab: true)))
+  }
+
+  func testEscapeOnLazySearchRemovesFreshNewPage() {
+    env.run(.newPage)
+    let fresh = context.primaryTabID!
+    env.modals.clickOut(keyboardShortcut: true)
+    XCTAssertNil(env.modals.modal)
+    XCTAssertTrue(context.log.contains("closeTab(\(fresh))"))
+  }
+
+  func testEditTabURLDecodesSearchTermsAndLocksReplace() {
+    context.tabs[0].url = URL(string: "https://www.google.com/search?q=swift+concurrency%3F")
+    env.run(.editMainPageLink)
+    XCTAssertEqual(env.modals.modal, .lazySearch(LazySearchRequest(text: "swift concurrency?", modifiers: .here)))
+    env.run(.editMainPageLink)
+    XCTAssertNil(env.modals.modal, "toggles when identical")
+  }
+
+  func testFocusModeTogglesPanelsAndToasts() {
+    context.chrome.leftPanelShowing = true
+    env.run(.focusMode, keyboardShortcut: true)
+    XCTAssertTrue(context.chrome.focusMode)
+    XCTAssertFalse(context.chrome.leftPanelShowing)
+    XCTAssertTrue(context.chrome.leftPanelFloating)
+    XCTAssertEqual(context.toasts.last?.title, "Focus mode activated")
+    env.run(.focusMode, keyboardShortcut: true)
+    XCTAssertFalse(context.chrome.focusMode)
+    XCTAssertTrue(context.chrome.leftPanelShowing, "restores the cached panel state")
+    XCTAssertEqual(context.toasts.last?.title, "Left Focus mode")
+  }
+
+  func testFocusModeGlobalFlag() {
+    XCTAssertTrue(env.isGlobal(.focusMode))
+    env.settings.settings.shortcutPreference = .preferWebsite
+    XCTAssertFalse(env.isGlobal(.focusMode))
+    env.settings.settings.shortcutPreference = .preferDew
+    env.keyboard.inInsertMode = true
+    XCTAssertFalse(env.isGlobal(.focusMode))
+    XCTAssertTrue(env.isGlobal(.toggleLeftPanel))
+    XCTAssertFalse(env.isGlobal(.doneMainPage))
+    XCTAssertTrue(env.isLayerBehind(.reloadPage))
+    XCTAssertTrue(env.isLayerBehind(CommandID("shift command t")))
+  }
+
+  func testToggleLeftPanelRules() {
+    context.chrome.leftPanelShowing = false
+    context.chrome.leftPanelFloating = true
+    env.run(.toggleLeftPanel)
+    XCTAssertTrue(context.chrome.leftPanelShowing)
+    XCTAssertFalse(context.chrome.leftPanelFloating, "floating sidebar gets pinned")
+    env.run(.toggleLeftPanel)
+    XCTAssertFalse(context.chrome.leftPanelShowing)
+  }
+
+  func testInsertModeEnterExit() {
+    let tab = context.primaryTabID!
+    env.run(.enterInsertMode, keyboardShortcut: true)
+    XCTAssertTrue(env.keyboard.inInsertMode)
+    XCTAssertTrue(env.keyboard.overrideMode, "insert mode inverts the preference")
+    XCTAssertEqual(context.scripts.last?.script, PageFocusScripts.blurFocusSink)
+    env.run(.exitInsertMode, keyboardShortcut: true)
+    XCTAssertFalse(env.keyboard.inInsertMode)
+    XCTAssertFalse(env.keyboard.overrideMode)
+    XCTAssertEqual(context.scripts.last?.tabID, tab)
+    XCTAssertEqual(context.scripts.last?.script, PageFocusScripts.unfocus)
+  }
+
+  func testInsertModeRefusedInFocusMode() {
+    context.chrome.focusMode = true
+    env.run(.enterInsertMode)
+    XCTAssertFalse(env.keyboard.inInsertMode)
+  }
+
+  func testClearWorkspaceConfirmationCopy() {
+    env.run(.clearWorkspace)
+    guard case .sensitiveOperation(let op) = env.modals.modal else { return XCTFail() }
+    XCTAssertEqual(op.title, "sweep sweep")
+    XCTAssertEqual(op.message, "**3 pages** in **Work 💼** will be marked as done. \nDon't worry, locked pages will be spared.")
+    XCTAssertEqual(op.buttons.map(\.title), ["Clean up", "Cancel"])
+    op.buttons[0].action()
+    XCTAssertTrue(context.log.contains("clearWorkspace(\(context.currentWorkspaceID!))"))
+  }
+
+  func testGoToWorkspaceNumberUsesVisibleWorkspaces() {
+    env.run(.goToWorkspace(1))
+    XCTAssertEqual(context.currentWorkspaceID, context.workspaces[1].id)
+    env.run(.goToWorkspace(8))
+    XCTAssertEqual(context.currentWorkspaceID, context.workspaces[1].id, "out of range is a no-op")
+  }
+
+  func testMuteAllPagesPlayingAudio() {
+    env.run(.mutePages)
+    XCTAssertTrue(context.tabs.first { $0.isPlayingAudio }!.isAudioMuted)
+  }
+
+  func testQuickActionsRows() {
+    let rows = env.paletteCommands().filter { $0.row.category == .webAppActions }
+    XCTAssertEqual(rows.first?.row.title, "New workspace")
+    XCTAssertEqual(rows.first?.shortcutStrings, ["w"])
+    XCTAssertTrue(rows.contains { $0.row.title == "New Google Doc" && !$0.row.shiftOption })
+    XCTAssertTrue(rows.contains { $0.row.title == "New Google Doc" && $0.row.shiftOption && $0.row.subtitle == "in Split Screen" })
+  }
+
+  func testClassicTrapShowsAboutShortcuts() {
+    context.focusedArea = .app
+    env.run(CommandID("shift command t"))
+    guard case .modalAlert(let content, _) = env.modals.modal else { return XCTFail("expected About Shortcuts…") }
+    XCTAssertEqual(content.title, "About Shortcuts…")
+    XCTAssertEqual(content.icon, .shortcuts(["shift", "command", "t"], changedTo: ["z"]))
+    XCTAssertEqual(content.buttons.map(\.title), ["Stick to Dew shortcuts", "Allow Traditional Shortcuts"])
+    content.buttons[1].action()
+    XCTAssertEqual(env.shortcuts.mappingMode, .traditional)
+    XCTAssertEqual(env.shortcuts.shortcuts(for: .undoLastAction).count, 3)
+  }
+
+  // MARK: Menus
+
+  func testMenuBarReflectsRemaps() {
+    let commandsMenu = { self.env.menuBarModel().menus.first { $0.title == "Commands" }!.items.first! }
+    XCTAssertEqual(commandsMenu().shortcut, Shortcut("k", .command))
+    env.shortcuts.setShortcuts([Shortcut("j", .command)], for: .lazySearchCommands)
+    XCTAssertEqual(commandsMenu().shortcut, Shortcut("j", .command))
+    let file = env.menuBarModel().menus.first { $0.title == "File" }!
+    XCTAssertEqual(file.items.map(\.title), ["Print"], "no New/Save/Close items: ⌘W can't close the window")
+  }
+}

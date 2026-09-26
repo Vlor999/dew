@@ -1,0 +1,88 @@
+import AppKit
+import Foundation
+
+/// Alert/confirmation copy used outside dedicated modal views.
+/// Copy is kept as is, quirks included.
+@MainActor
+public enum AlertCatalogue {
+  /// "Preferences changed" — third-party cookies / 120 FPS toggles.
+  public static func preferencesChanged(env: CommandEnvironment, laterReturnsTo category: PreferencesCategory?) -> ModalContent {
+    ModalContent(title: "Preferences changed", icon: .symbol("arrow.clockwise"), text: "Restart Dew for your changes to take effect.", buttons: [
+      ModalButton(title: "Restart now", style: .mainAction, shortcutEnabled: false) { [weak env] in
+        env?.modals.dismiss()
+        env?.relaunchApp()
+      },
+      ModalButton(title: "Later", style: .cancelAction) { [weak env] in
+        if let category { env?.modals.present(.accountPreferences(category)) } else { env?.modals.dismiss() }
+      },
+    ])
+  }
+
+  /// "Locked at the top" (Advanced › Auto-order locked pages).
+  public static func lockedAtTheTop(context: any CommandContext) -> SensitiveOperation {
+    SensitiveOperation(
+      title: "Locked at the top",
+      message: "Keep your workspaces tidy by letting Dew automatically order locked pages above other pages. Dragging a page into the locked area will also lock it for you.",
+      icon: .symbol("lock.rectangle.stack"),
+      buttons: [
+        ModalButton(title: "Organize my locked pages", icon: .symbol("lock.fill"), style: .mainAction) {
+          context.setBoolPreference(.orderedLockedTabList, true)
+        },
+        ModalButton(title: "Keep manual order", style: .cancelAction) {},
+      ])
+  }
+
+  /// "Log out" confirmation from Preferences › Account.
+  public static func logOut(context: any CommandContext, modals: ModalCenter) -> SensitiveOperation {
+    SensitiveOperation(
+      title: nil,
+      message: "You won't lose your workspaces and pages. Log back in at any time.",
+      icon: .symbol("hand.wave.fill"),
+      buttons: [
+        ModalButton(title: "Log out", style: .mainAction) { context.performBackendAction(.logOut) },
+        ModalButton(title: "Cancel", style: .cancelAction) { modals.present(.accountPreferences(.account)) },
+      ])
+  }
+
+  /// Delete-workspace confirmation (archived workspaces).
+  public static func deleteWorkspace(_ selection: DeleteWorkspaceSelection, context: any CommandContext) -> (text: String, mainTitle: String) {
+    switch selection {
+    case .single(let id):
+      let workspace = (context.archivedWorkspaces + context.workspaces).first { $0.id == id }
+      let name = workspace.map { IconText.titleWithIcon($0) } ?? "this workspace"
+      return ("You're about to permanently delete **\(name)**.\n\n⚠️ **This cannot be undone** ⚠️", "Delete")
+    case .multiple(let count):
+      let workspaces = "workspace".pluralize(count: count)
+      return ("You're about to permanently delete **\(count)** \(workspaces).\n\n⚠️ **This cannot be undone** ⚠️", "Delete \(count) \(workspaces)")
+    }
+  }
+}
+
+public extension CommandEnvironment {
+  /// Relaunch the app ("Restart now").
+  func relaunchApp() {
+    let path = Bundle.main.bundleURL.path
+    let task = Process()
+    task.launchPath = "/bin/sh"
+    task.arguments = ["-c", "sleep 1; open -n \"$0\"", path]
+    try? task.run()
+    (terminate ?? { [context] in context.terminateApp() })()
+  }
+}
+
+/// First-responder helpers for the Edit-menu style global commands.
+@MainActor
+enum NSAppKeyWindowResponder {
+  static var current: NSResponder? { NSApp.keyWindow?.firstResponder }
+
+  static func orderFrontCharacterPalette(_ responder: NSResponder) {
+    NSApp.orderFrontCharacterPalette(responder)
+  }
+
+  /// ⇧⌘V / ⌥⇧⌘V: Chromium's content view implements `pasteAndMatchStyle:`; native text views `pasteAsPlainText:`.
+  static func pasteAndMatchStyle() {
+    if !NSApp.sendAction(Selector(("pasteAndMatchStyle:")), to: nil, from: nil) {
+      NSApp.sendAction(#selector(NSTextView.pasteAsPlainText(_:)), to: nil, from: nil)
+    }
+  }
+}

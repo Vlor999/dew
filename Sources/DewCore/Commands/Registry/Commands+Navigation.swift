@@ -1,0 +1,578 @@
+import Foundation
+
+extension Commands {
+  static var customization: [CommandDefinition] {
+    [
+      CommandDefinition(.lockMainPage, row: { env in
+        let tab = env.context.primaryTab
+        // Nothing is locked in Quick.
+        let inQuick = env.context.currentWorkspace?.isQuick == true
+        return CommandRow(title: "Lock page", subtitle: inQuick ? quickRefusal : tab?.commandSubtitle, icon: .symbol("lock.fill"),
+                          disabled: tab == nil || tab?.isLocked == true || inQuick,
+                          category: .customization, keywords: "pin unpin tab lock unlock", priority: .medium)
+      }) { inv in
+        inv.withSelectionTarget(.primaryTab) { target in
+          switch target {
+          case .selection(let ids): inv.context.setTabLocked(ids, locked: true)
+          case .tab(let id): if inv.context.tab(id)?.isLocked == false { inv.context.setTabLocked([id], locked: true) }
+          }
+        }
+      },
+
+      CommandDefinition(.unlockMainPage, row: { env in
+        let tab = env.context.primaryTab
+        return CommandRow(title: "Unlock main page", subtitle: tab?.commandSubtitle, icon: .symbol("lock.open.fill"), disabled: tab == nil || tab?.isLocked == false,
+                          category: .customization, keywords: "pin unpin tab lock unlock", priority: .medium)
+      }) { inv in
+        inv.withSelectionTarget(.primaryTab) { target in
+          switch target {
+          case .selection(let ids): inv.context.setTabLocked(ids, locked: false)
+          case .tab(let id): if inv.context.tab(id)?.isLocked == true { inv.context.setTabLocked([id], locked: false) }
+          }
+        }
+      },
+
+      CommandDefinition(.renameMainPage, row: { env in
+        CommandRow(title: "Rename page", icon: .symbol("highlighter"), disabled: env.context.primaryTabID == nil, category: .customization,
+                   keywords: "edit modify tab", priority: .high)
+      }) { inv in
+        guard let tabID = inv.tabID(.primaryTab) else { return }
+        inv.modals.present(.renameTab(tabID: tabID), keyboardShortcut: inv.keyboardShortcut)
+      },
+
+      CommandDefinition(.duplicateMainPage, row: { env in
+        CommandRow(title: "Duplicate page", icon: .symbol("doc.on.doc"), disabled: env.context.primaryTabID == nil, category: .customization,
+                   keywords: "copy tab", priority: .high)
+      }) { inv in
+        guard let tabID = inv.tabID(.primaryTab) else { return }
+        inv.context.duplicateTab(tabID, inSide: false, switchToTab: false)
+      },
+
+      CommandDefinition(.makeSubpage, row: { env in
+        let ctx = env.context
+        // Old (always-false) disabled condition kept: `!selectMode && primary == nil && primary?.parent != nil`.
+        return CommandRow(title: "Make main subpage", subtitle: pageSubtitle(env, secondary: false), icon: .symbol("chevron.right"),
+                          disabled: !ctx.isSelectMode && ctx.primaryTab == nil && ctx.primaryTab?.parentID != nil,
+                          category: .customization, keywords: "indent tab page subtab", priority: .low)
+      }) { inv in
+        inv.withSelectionTarget(.primaryTab) { target in target.tabIDs.forEach(inv.context.makeSubtab) }
+      },
+
+      CommandDefinition(.removeSubpage, row: { env in
+        let ctx = env.context
+        return CommandRow(title: "Remove main subpage", subtitle: pageSubtitle(env, secondary: false), icon: .symbol("chevron.left"),
+                          disabled: !ctx.isSelectMode && ctx.primaryTab == nil && ctx.primaryTab?.parentID == nil,
+                          category: .customization, keywords: "indent tab page subtab", priority: .low)
+      }) { inv in
+        inv.withSelectionTarget(.primaryTab) { target in target.tabIDs.forEach(inv.context.removeSubtab) }
+      },
+
+      CommandDefinition(.lockSidePage, row: { env in
+        let tab = env.context.secondaryTab
+        let inQuick = env.context.currentWorkspace?.isQuick == true
+        return CommandRow(title: "Lock side page", subtitle: inQuick ? quickRefusal : tab?.commandSubtitle, icon: .symbol("lock.fill"),
+                          disabled: tab == nil || tab?.isLocked == true || inQuick,
+                          shiftOption: true, category: .customization, keywords: "pin unpin tab lock unlock", priority: .medium)
+      }) { inv in
+        inv.withSelectionTarget(.secondaryTab) { target in
+          switch target {
+          case .selection(let ids): inv.context.setTabLocked(ids, locked: true)
+          case .tab(let id):
+            if inv.context.tab(id)?.isLocked == true {
+              inv.context.showToast(ToastRequest(title: "Did you mean unlock?", importance: .critical, sentiment: .negative, primary: false))
+            } else {
+              inv.context.setTabLocked([id], locked: true)
+            }
+          }
+        }
+      },
+
+      CommandDefinition(.unlockSidePage, row: { env in
+        let tab = env.context.secondaryTab
+        // Old quirk kept: `secondary == nil && secondary?.locked == false` is never true.
+        return CommandRow(title: "Unlock side page", subtitle: tab?.commandSubtitle, icon: .symbol("lock.open.fill"), disabled: tab == nil && tab?.isLocked == false,
+                          shiftOption: true, category: .customization, keywords: "pin unpin tab lock unlock", priority: .medium)
+      }) { inv in
+        inv.withSelectionTarget(.secondaryTab) { target in
+          switch target {
+          case .selection(let ids): inv.context.setTabLocked(ids, locked: false)
+          case .tab(let id):
+            if inv.context.tab(id)?.isLocked == true {
+              inv.context.setTabLocked([id], locked: false)
+            } else {
+              inv.context.showToast(ToastRequest(title: "Did you mean lock?", importance: .critical, sentiment: .negative, primary: false))
+            }
+          }
+        }
+      },
+
+      CommandDefinition(.renameSidePage, row: { env in
+        CommandRow(title: "Rename side page", icon: .symbol("highlighter"), disabled: env.context.secondaryTabID == nil, category: .customization,
+                   keywords: "edit modify tab", priority: .medium)
+      }) { inv in
+        guard let tabID = inv.tabID(.secondaryTab) else { return }
+        inv.modals.present(.renameTab(tabID: tabID), keyboardShortcut: inv.keyboardShortcut)
+      },
+
+      CommandDefinition(.duplicateSidePage, row: { env in
+        CommandRow(title: "Duplicate side page", icon: .symbol("doc.on.doc"), disabled: env.context.secondaryTabID == nil, shiftOption: true,
+                   category: .customization, keywords: "copy tab", priority: .medium)
+      }) { inv in
+        guard let tabID = inv.tabID(.secondaryTab) else { return }
+        inv.context.duplicateTab(tabID, inSide: true, switchToTab: false)
+      },
+
+      CommandDefinition(.makeSideSubpage, row: { env in
+        let ctx = env.context
+        return CommandRow(title: "Make side subpage", subtitle: pageSubtitle(env, secondary: true), icon: .symbol("chevron.right"),
+                          disabled: !ctx.isSelectMode && ctx.secondaryTab == nil && ctx.secondaryTab?.parentID != nil,
+                          category: .customization, keywords: "indent tab page subtab", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.secondaryTab) else { return }
+        inv.context.makeSubtab(tabID)
+      },
+
+      CommandDefinition(.removeSideSubpage, row: { env in
+        let ctx = env.context
+        return CommandRow(title: "Remove side subpage", subtitle: pageSubtitle(env, secondary: true), icon: .symbol("chevron.left"),
+                          disabled: !ctx.isSelectMode && ctx.secondaryTab == nil && ctx.secondaryTab?.parentID == nil,
+                          category: .customization, keywords: "indent tab page subtab", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.secondaryTab) else { return }
+        inv.context.removeSubtab(tabID)
+      },
+    ]
+  }
+
+  static var webNavigation: [CommandDefinition] {
+    [
+      CommandDefinition(.findText, layerBehind: true, row: { env in
+        CommandRow(title: "Find in page", icon: .symbol("text.viewfinder"), disabled: env.context.primaryTabID == nil, category: .webNavigation,
+                   keywords: "search lookup tab", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.activeTab) else { return }
+        inv.context.startFind(tabID)
+      },
+
+      CommandDefinition(.reloadPage, layerBehind: true, row: { env in
+        CommandRow(title: "Reload page", icon: .symbol("arrow.clockwise"), disabled: env.context.primaryTabID == nil, category: .webNavigation,
+                   keywords: "refresh tab", priority: .high)
+      }) { inv in
+        guard let tabID = inv.tabID(.activeTab) else { return }
+        inv.context.reload(tabID, ignoringCache: false)
+      },
+
+      CommandDefinition(.goBack, row: { _ in
+        CommandRow(title: "Go back in page history", icon: .symbol("arrow.left.to.line.alt"), category: .webNavigation, keywords: "tab", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.miniWindowAndPrimaryTab) else { return }
+        inv.context.goBack(tabID)
+      },
+
+      CommandDefinition(.goForward, row: { _ in
+        CommandRow(title: "Go forward in page history", icon: .symbol("arrow.right.to.line.alt"), category: .webNavigation, keywords: "tab", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.miniWindowAndPrimaryTab) else { return }
+        inv.context.goForward(tabID)
+      },
+
+      CommandDefinition(.previousLastAccessedPage, row: { _ in
+        CommandRow(title: "Go to last accessed page", icon: .symbol("arrow.left.to.line.alt"), category: .webNavigation,
+                   keywords: "tab last previous visited", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.activeTab) else { return }
+        inv.context.goToPreviousLastAccessedTab(from: tabID)
+      },
+
+      CommandDefinition(.nextLastAccessedPage, row: { _ in
+        CommandRow(title: "Go to next accessed page", icon: .symbol("arrow.right.to.line.alt"), category: .webNavigation,
+                   keywords: "tab next visited", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.activeTab) else { return }
+        inv.context.goToNextLastAccessedTab(from: tabID)
+      },
+
+      documentationRow(.openLinkAsSubpage, "Open link as subpage", icon: "chevron.right", fixed: Shortcut(fake: "click", .command)),
+      documentationRow(.openLinkInSplitScreen, "Open link in split screen", icon: "rectangle.portrait.and.arrow.right", shift: true,
+                       fixed: Shortcut(fake: "click", .shift)),
+      documentationRow(.openLinkInSeparatePage, "Open link in separate page", icon: "doc.on.doc", shift: true,
+                       fixed: Shortcut(fake: "click", [.command, .option])),
+      // Labels are swapped vs behaviour (⌃J scrolls down); kept as is.
+      documentationRow(.smoothScrollUp, "Smooth scroll up", icon: "arrow.up.square", keywords: "vertical", fixed: Shortcut("j", .control)),
+      documentationRow(.smoothScrollDown, "Smooth scroll down", icon: "arrow.down.square", keywords: "vertical", fixed: Shortcut("k", .control)),
+      documentationRow(.smoothScrollLeft, "Smooth scroll left", icon: "arrow.left.square", keywords: "horizontal", fixed: Shortcut("h", .control)),
+      documentationRow(.smoothScrollRight, "Smooth scroll right", icon: "arrow.right.square", keywords: "horizontal", fixed: Shortcut("l", .control)),
+
+      CommandDefinition(.printPage, layerBehind: true, row: { env in
+        CommandRow(title: "Print page", icon: .symbol("printer.fill"), disabled: env.context.primaryTabID == nil, category: .webNavigation,
+                   keywords: "tab", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.activeTab) else { return }
+        inv.context.printPage(tabID)
+      },
+
+      CommandDefinition(.goBackInSideView, row: { _ in
+        CommandRow(title: "Go back in side page history", icon: .symbol("arrow.left.to.line.alt"), shiftOption: true, category: .webNavigation,
+                   keywords: "tab", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.secondaryTab) else { return }
+        inv.context.goBack(tabID)
+      },
+
+      CommandDefinition(.goForwardInSideView, row: { _ in
+        CommandRow(title: "Go forward in side page history", icon: .symbol("arrow.right.to.line.alt"), shiftOption: true, category: .webNavigation,
+                   keywords: "tab", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.secondaryTab) else { return }
+        inv.context.goForward(tabID)
+      },
+
+      documentationRow(.smoothScrollUpInSide, "Smooth scroll up split screen", icon: "arrow.up.square", shift: true, keywords: "vertical",
+                       fixed: Shortcut("j", [.shift, .control])),
+      documentationRow(.smoothScrollDownInSide, "Smooth scroll down split screen", icon: "arrow.down.square", shift: true, keywords: "vertical",
+                       fixed: Shortcut("k", [.shift, .control])),
+      documentationRow(.smoothScrollLeftInSide, "Smooth scroll left split screen", icon: "arrow.left.square", shift: true, keywords: "horizontal",
+                       fixed: Shortcut("h", [.shift, .control])),
+      documentationRow(.smoothScrollRightInSide, "Smooth scroll right split screen", icon: "arrow.right.square", shift: true, keywords: "horizontal",
+                       fixed: Shortcut("l", [.shift, .control])),
+    ]
+  }
+
+  /// Disabled "documentation" rows (commands without id).
+  static func documentationRow(_ id: CommandID, _ title: String, icon: String, shift: Bool = false, keywords: String? = nil,
+                               fixed: Shortcut) -> CommandDefinition {
+    CommandDefinition(id, persistedID: false, row: { _ in
+      CommandRow(title: title, icon: .symbol(icon), disabled: true, shiftOption: shift, category: .webNavigation, keywords: keywords,
+                 priority: .low, fixedShortcut: fixed)
+    }) { _ in }
+  }
+
+  static var lazySearch: [CommandDefinition] {
+    [
+      CommandDefinition(.newPage, persistedID: false, row: { _ in
+        CommandRow(title: "New page", subtitle: "open a new page and mentally reset", icon: .symbol("magnifyingglass"), category: .lazySearch,
+                   keywords: "new tab go to page", priority: .critical)
+      }) { inv in
+        inv.env.newPageCommand(inSide: false)
+      },
+
+      CommandDefinition(.lazySearch, row: { _ in
+        CommandRow(title: "Lazy Search", subtitle: "search your pages or jump to an existing one", icon: .symbol("magnifyingglass"),
+                   category: .lazySearch, keywords: "go to page", priority: .medium)
+      }) { inv in
+        if inv.modals.modal?.isLazySearch == true { inv.modals.dismiss() } else { inv.env.presentLazySearch(keyboardShortcut: inv.keyboardShortcut) }
+      },
+
+      CommandDefinition(.editMainPageLink, row: { env in
+        CommandRow(title: "Search in current page", icon: .symbol("magnifyingglass"),
+                   disabled: env.context.currentWorkspaceID.map { env.context.tabs(inWorkspace: $0).isEmpty } ?? false,
+                   category: .lazySearch, keywords: "edit tab change url link", priority: .medium)
+      }) { inv in
+        guard let tabID = inv.tabID(.primaryTab) else { return }
+        inv.env.editTabURL(tabID, keyboardShortcut: inv.keyboardShortcut)
+      },
+
+      CommandDefinition(.lazySearchHistory, row: { _ in
+        CommandRow(title: "Search history", icon: .symbol("clock"), category: .lazySearch, priority: .high)
+      }) { inv in
+        if inv.modals.modal?.isLazySearch == true {
+          inv.modals.dismiss()
+        } else {
+          inv.modals.present(.lazySearch(LazySearchRequest(filter: .history)), keyboardShortcut: inv.keyboardShortcut)
+        }
+      },
+
+      CommandDefinition(.lazySearchInSide, row: { _ in
+        CommandRow(title: "Search in split screen", subtitle: "to multi-task", icon: .symbol("magnifyingglass"), shiftOption: true,
+                   category: .lazySearch, keywords: "go to page", priority: .low)
+      }) { inv in
+        if inv.modals.modal == .lazySearch(LazySearchRequest(modifiers: .side)) {
+          inv.modals.dismiss()
+        } else {
+          inv.env.presentLazySearch(inSide: true, keyboardShortcut: inv.keyboardShortcut)
+        }
+      },
+
+      CommandDefinition(.editSidePageLink, row: { _ in
+        CommandRow(title: "Search in current side page", icon: .symbol("magnifyingglass"), shiftOption: true, category: .lazySearch,
+                   keywords: "edit tab change url link", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.secondaryTab) else { return }
+        inv.env.editTabURL(tabID, keyboardShortcut: inv.keyboardShortcut)
+      },
+
+      CommandDefinition(.lazySearchCommands, row: { _ in
+        CommandRow(title: "Command line", subtitle: "search all Dew commands", icon: .symbol("magnifyingglass"), category: .lazySearch,
+                   keywords: "palette functions help tools", priority: .critical)
+      }) { inv in
+        if case .lazySearch(let request) = inv.modals.modal, request.filter == .command {
+          inv.modals.dismiss()
+        } else {
+          inv.modals.present(.lazySearch(LazySearchRequest(filter: .command)), keyboardShortcut: inv.keyboardShortcut)
+        }
+      },
+    ]
+  }
+
+  static var navigation: [CommandDefinition] {
+    [
+      CommandDefinition(.previousPage, row: { _ in
+        CommandRow(title: "Go up a page", icon: .symbol("arrow.up.to.line.alt"), category: .navigation, keywords: "navigate tab", priority: .low)
+      }) { inv in inv.context.goToPreviousTab(primary: true) },
+
+      CommandDefinition(.nextPage, row: { _ in
+        CommandRow(title: "Go down a page", icon: .symbol("arrow.down.to.line.alt"), category: .navigation, keywords: "navigate tab", priority: .low)
+      }) { inv in inv.context.goToNextTab(primary: true) },
+
+      CommandDefinition(.previousWorkspace, row: { _ in
+        CommandRow(title: "Go up a workspace", icon: .symbol("arrow.up.to.line.alt"), category: .navigation, keywords: "change navigate", priority: .high)
+      }) { inv in inv.context.goToPreviousWorkspace() },
+
+      CommandDefinition(.nextWorkspace, row: { _ in
+        CommandRow(title: "Go down a workspace", icon: .symbol("arrow.down.to.line.alt"), category: .navigation, keywords: "change navigate", priority: .high)
+      }) { inv in inv.context.goToNextWorkspace() },
+
+      CommandDefinition(.moveMainPageUp, row: { _ in
+        CommandRow(title: "Move page up", icon: .symbol("arrow.up.to.line.alt"), category: .navigation, keywords: "reorder tab", priority: .low)
+      }) { inv in
+        inv.withSelectionTarget(.primaryTab) { target in inv.env.moveTabs(target, up: true) }
+      },
+
+      CommandDefinition(.moveMainPageDown, row: { _ in
+        CommandRow(title: "Move page down", icon: .symbol("arrow.down.to.line.alt"), category: .navigation, keywords: "reorder tab", priority: .low)
+      }) { inv in
+        inv.withSelectionTarget(.primaryTab) { target in inv.env.moveTabs(target, up: false) }
+      },
+
+      CommandDefinition(.undoLastAction, row: { _ in
+        CommandRow(title: "Undo last action", icon: .symbol("arrow.uturn.backward"), category: .navigation, priority: .high)
+      }) { inv in inv.context.undo() },
+
+      CommandDefinition(.selectMainPage, row: { env in
+        CommandRow(title: "Multi-select pages", icon: .symbol("checklist"), disabled: env.context.primaryTabID == nil, category: .navigation,
+                   keywords: "select tabs batch", priority: .medium)
+      }) { inv in
+        guard let tabID = inv.context.hoveredTabID ?? inv.context.primaryTabID else { return }
+        inv.env.toggleSelection(tabID)
+      },
+
+      CommandDefinition(.focusMode, row: { env in
+        CommandRow(title: "Turn \(env.context.chrome.focusMode ? "off" : "on") Focus Mode", subtitle: "hides all distractions, including the top-bar",
+                   icon: .symbol("✨"), newFeature: true, category: .navigation, keywords: "focus fullscreen", priority: .medium)
+      }) { inv in inv.env.toggleFocusMode() },
+
+      CommandDefinition(.selectAllPages, row: { _ in
+        CommandRow(title: "Select all in multi-select mode", icon: .symbol("checklist"), category: .navigation, priority: .low,
+                   fixedShortcut: Shortcut("a", .command))
+      }) { inv in inv.env.selectAllPages() },
+
+      CommandDefinition(.previousPageInSideView, row: { env in
+        CommandRow(title: "Go up a side page", icon: .symbol("arrow.up.to.line.alt"), disabled: env.context.secondaryTabID == nil, shiftOption: true,
+                   category: .navigation, keywords: "navigate tab", priority: .high)
+      }) { inv in inv.context.goToPreviousTab(primary: false) },
+
+      CommandDefinition(.nextPageInSideView, row: { env in
+        CommandRow(title: "Go down a side page", icon: .symbol("arrow.down.to.line.alt"), disabled: env.context.secondaryTabID == nil, shiftOption: true,
+                   category: .navigation, keywords: "navigate tab", priority: .high)
+      }) { inv in inv.context.goToNextTab(primary: false) },
+
+      CommandDefinition(.moveSidePageUp, row: { env in
+        CommandRow(title: "Move side page up", icon: .symbol("arrow.up.to.line.alt"), disabled: env.context.secondaryTabID == nil, shiftOption: true,
+                   category: .navigation, keywords: "reorder tab", priority: .high)
+      }) { inv in
+        guard let tabID = inv.tabID(.secondaryTab) else { return }
+        inv.context.moveTabUp(tabID)
+      },
+
+      CommandDefinition(.moveSidePageDown, row: { env in
+        CommandRow(title: "Move side page down", icon: .symbol("arrow.down.to.line.alt"), disabled: env.context.secondaryTabID == nil, shiftOption: true,
+                   category: .navigation, keywords: "reorder tab", priority: .high)
+      }) { inv in
+        guard let tabID = inv.tabID(.secondaryTab) else { return }
+        inv.context.moveTabDown(tabID)
+      },
+
+      CommandDefinition(.selectSidePage, row: { env in
+        CommandRow(title: "Multi-select side pages", icon: .symbol("checklist"), disabled: env.context.secondaryTabID == nil, shiftOption: true,
+                   category: .navigation, priority: .low)
+      }) { inv in
+        guard let tabID = inv.context.hoveredTabID ?? inv.context.secondaryTabID else { return }
+        inv.env.toggleSelection(tabID)
+      },
+    ]
+  }
+
+  static var splitScreen: [CommandDefinition] {
+    [
+      CommandDefinition(.toggleRightPanel, global: true, row: { env in
+        let showing = env.context.chrome.rightPanelShowing
+        // Old quirk kept: the row is disabled while the split screen shows.
+        return CommandRow(title: "\(showing ? "Close" : "Open") split screen", icon: .symbol("sidebar.right"), disabled: showing, shiftOption: true,
+                          category: .splitScreen, keywords: "hide right panel", priority: .critical)
+      }) { inv in inv.context.toggleSplitScreen() },
+
+      CommandDefinition(.toggleLeftPanel, global: true, row: { env in
+        CommandRow(title: "\(env.context.chrome.leftPanelShowing ? "Close" : "Open") left panel", icon: .symbol("sidebar.left"), shiftOption: true,
+                   category: .splitScreen, keywords: "hide left panel", priority: .critical)
+      }) { inv in
+        let chrome = inv.context.chrome
+        guard chrome.walkthroughComplete else { return }
+        if chrome.isSmallWindow {
+          inv.context.setLeftPanel(showing: !chrome.leftPanelShowing, floating: chrome.leftPanelFloating)
+        } else if chrome.leftPanelFloating && !chrome.focusMode {
+          inv.context.setLeftPanel(showing: true, floating: false)
+        } else {
+          inv.context.setLeftPanel(showing: !chrome.leftPanelShowing, floating: chrome.leftPanelFloating)
+        }
+      },
+
+      CommandDefinition(.sendToSideView, row: { env in
+        CommandRow(title: "Send page to side", icon: .symbol("rectangle.righthalf.inset.fill.arrow.right"), disabled: env.context.primaryTabID == nil,
+                   shiftOption: true, category: .splitScreen, keywords: "move tab", priority: .high)
+      }) { inv in
+        inv.withSelectionTarget(.primaryTab) { target in
+          switch target {
+          case .selection(let ids):
+            for id in ids where inv.context.tab(id)?.isInSideView == false { inv.context.toggleTabInSideView(id) }
+            inv.context.selectedTabIDs = []
+          case .tab(let id):
+            inv.context.toggleTabInSideView(id)
+          }
+        }
+      },
+
+      CommandDefinition(.sendToMainView, row: { env in
+        CommandRow(title: "Send side page to main", icon: .symbol("rectangle.lefthalf.inset.fill.arrow.left"), disabled: env.context.secondaryTabID == nil,
+                   shiftOption: true, category: .splitScreen, keywords: "move tab", priority: .high)
+      }) { inv in
+        let panelShowing = inv.context.chrome.rightPanelShowing
+        inv.withSelectionTarget(.secondaryTab) { target in
+          switch target {
+          case .selection(let ids):
+            for id in ids where inv.context.tab(id)?.isInSideView == true { inv.context.toggleTabInSideView(id) }
+            inv.context.selectedTabIDs = []
+          case .tab(let id):
+            guard panelShowing else { return }
+            inv.context.toggleTabInSideView(id)
+          }
+        }
+      },
+    ]
+  }
+
+  static var miniWindow: [CommandDefinition] {
+    [
+      CommandDefinition(.toggleMainPagePopOut, row: { env in
+        CommandRow(title: "Toggle main page in mini-window", icon: .symbol("pip"), disabled: env.context.primaryTabID == nil, category: .miniWindow,
+                   keywords: "open close mini window mini-window", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.miniWindowAndPrimaryTab), let tab = inv.context.tab(tabID) else { return }
+        inv.context.setPoppedOut(tabID, !tab.isPoppedOut)
+      },
+
+      CommandDefinition(.toggleSidePagePopOut, row: { env in
+        CommandRow(title: "Toggle side page in mini-window", icon: .symbol("pip"), disabled: env.context.secondaryTabID == nil, shiftOption: true,
+                   category: .miniWindow, keywords: "open close mini window mini-window", priority: .low)
+      }) { inv in
+        guard let tabID = inv.tabID(.secondaryTab), let tab = inv.context.tab(tabID) else { return }
+        inv.context.setPoppedOut(tabID, !tab.isPoppedOut)
+      },
+
+      CommandDefinition(.markMiniWindowAsDone, persistedID: false, row: { env in
+        CommandRow(title: "Mark mini-window as done", icon: .symbol("pip"), disabled: env.poppedOutActiveTab == nil, category: .miniWindow,
+                   keywords: "mini window mini-window close", priority: .low, fixedShortcut: env.shortcuts.displayShortcut(for: .doneMainPage))
+      }) { inv in
+        guard let tabID = inv.env.poppedOutActiveTab else { return }
+        inv.context.closeTab(tabID, source: .commandLine, stackUndo: false, userInitiated: true, canUndo: true)
+      },
+
+      CommandDefinition(.reloadMiniWindow, persistedID: false, row: { env in
+        CommandRow(title: "Reload mini-window", icon: .symbol("pip"), disabled: env.poppedOutActiveTab == nil, category: .miniWindow,
+                   keywords: "mini window refresh", priority: .low, fixedShortcut: env.shortcuts.displayShortcut(for: .reloadPage))
+      }) { inv in
+        guard let tabID = inv.env.poppedOutActiveTab else { return }
+        inv.context.reload(tabID, ignoringCache: false)
+      },
+
+      CommandDefinition(.copyMiniWindowLink, persistedID: false, row: { env in
+        CommandRow(title: "Copy mini-window link", icon: .symbol("pip"), disabled: env.poppedOutActiveTab == nil, category: .miniWindow,
+                   keywords: "mini window", priority: .low, fixedShortcut: env.shortcuts.displayShortcut(for: .copyLinkMainPage))
+      }) { inv in
+        guard let tabID = inv.env.poppedOutActiveTab else { return }
+        inv.env.copyLink(tabID)
+      },
+
+      CommandDefinition(.findInMiniWindow, persistedID: false, row: { env in
+        CommandRow(title: "Find in mini-window", icon: .symbol("pip"), disabled: env.poppedOutActiveTab == nil, category: .miniWindow,
+                   keywords: "mini window search lookup", priority: .low, fixedShortcut: env.shortcuts.displayShortcut(for: .findText))
+      }) { inv in
+        guard let tabID = inv.env.poppedOutActiveTab else { return }
+        inv.context.startFind(tabID)
+      },
+    ]
+  }
+}
+
+public extension CommandEnvironment {
+  /// The active tab when it is shown in a mini-window.
+  var poppedOutActiveTab: UUID? {
+    guard let id = context.activeTabID, context.tab(id)?.isPoppedOut == true else { return nil }
+    return id
+  }
+
+  /// ⌘T / "New page": close Lazy Search if open; else reuse the workspace's fresh new page or create one, then open
+  /// Lazy Search with `createLastTab`.
+  func newPageCommand(inSide: Bool) {
+    if !inSide, modals.modal?.isLazySearch == true {
+      modals.dismiss()
+      return
+    }
+    let workspaceTabs = context.currentWorkspaceID.map { context.tabs(inWorkspace: $0) } ?? []
+    if let fresh = workspaceTabs.first(where: { $0.isFreshNewPage && $0.isInSideView == inSide }) {
+      let activeID = inSide ? context.secondaryTabID : context.primaryTabID
+      if activeID != fresh.id { context.goToTab(fresh.id) }
+    } else {
+      context.newPage(inSide: inSide)
+    }
+    presentLazySearch(inSide: inSide, createLastTab: true)
+  }
+
+  /// Toggles a tab (and its children) in the multi-select selection.
+  func toggleSelection(_ tabID: UUID) {
+    guard let tab = context.tab(tabID) else { return }
+    var selection = context.selectedTabIDs
+    if selection.contains(tabID) {
+      if tab.parentID == nil || !selection.contains(tab.parentID!) {
+        selection.removeAll { $0 == tabID || tab.childIDs.contains($0) }
+      }
+    } else {
+      selection.append(tabID)
+      selection.append(contentsOf: tab.childIDs)
+    }
+    context.selectedTabIDs = selection
+  }
+
+  /// ⌘A in multi-select mode.
+  func selectAllPages() {
+    guard context.isSelectMode, let workspaceID = context.currentWorkspaceID else { return }
+    var selection = context.selectedTabIDs
+    for tab in context.tabs(inWorkspace: workspaceID) where tab.parentID == nil && !selection.contains(tab.id) {
+      selection.append(tab.id)
+      selection.append(contentsOf: tab.childIDs)
+    }
+    context.selectedTabIDs = selection
+  }
+
+  /// Move tabs up/down; multi-select moves are ordered so the list doesn't reshuffle (ascending for up, descending for down).
+  func moveTabs(_ target: ModalTarget, up: Bool) {
+    switch target {
+    case .tab(let id):
+      up ? context.moveTabUp(id) : context.moveTabDown(id)
+    case .selection(let ids):
+      guard let workspaceID = context.currentWorkspaceID else { return }
+      let order = context.tabs(inWorkspace: workspaceID).map(\.id)
+      let sorted = ids.compactMap { id in order.firstIndex(of: id).map { (id, $0) } }.sorted { up ? $0.1 < $1.1 : $0.1 > $1.1 }
+      for (id, _) in sorted { up ? context.moveTabUp(id) : context.moveTabDown(id) }
+    }
+  }
+}

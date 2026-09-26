@@ -1,0 +1,232 @@
+import AppKit
+
+/// Everything the command registry, the keyboard pipeline, Lazy Search and the modals need from the app.
+///
+/// The app's state root (`AppState`) conforms to this protocol; `PreviewCommandContext` is an in-memory fake for
+/// previews and tests. All ids are the app's stable model UUIDs. Snapshot getters (`tabs`, `workspaces`…) are called
+/// often (every command-bar keystroke), so they should be cheap (cache/derive incrementally when possible).
+///
+/// Requirements without a default implementation are the **core** the app must implement. Requirements with a
+/// default (see the extension at the bottom) are optional features that fall back to a no-op or a stub.
+@MainActor
+public protocol CommandContext: AnyObject {
+  // MARK: - State: workspaces & tabs
+
+  /// Non-archived workspaces in sidebar order.
+  var workspaces: [WorkspaceSummary] { get }
+  /// Archived workspaces, newest archive first.
+  var archivedWorkspaces: [WorkspaceSummary] { get }
+  var currentWorkspaceID: UUID? { get }
+  /// Open tabs of all workspaces, in workspace order then tree order (excludes recently closed tabs).
+  var tabs: [TabSummary] { get }
+  /// Recently closed ("limbo") tabs that can still be undone, most recent first.
+  var recentlyClosedTabs: [TabSummary] { get }
+  func tab(_ id: UUID) -> TabSummary?
+
+  /// Main-area tab of the current workspace.
+  var primaryTabID: UUID? { get }
+  /// Split-screen tab of the current workspace.
+  var secondaryTabID: UUID? { get }
+  /// The tab of the key pop-out mini-window, if the key window is a mini-window.
+  var miniWindowTabID: UUID? { get }
+  /// Multi-select selection of the current workspace (empty = not in select mode).
+  var selectedTabIDs: [UUID] { get set }
+  /// Tab row under the mouse in the sidebar (multi-select targets it).
+  var hoveredTabID: UUID? { get }
+
+  // MARK: - State: focus & chrome
+
+  /// Which web area is first responder (`.app` = native UI or the window itself).
+  var focusedArea: FocusArea { get }
+  /// The focused web area has an editable element focused (from the engine's `BrowserState.isEditableFocused`).
+  var isEditableFocused: Bool { get }
+  /// Host of the page in the focused area (Google Docs special cases).
+  var focusedPageHost: String? { get }
+  var chrome: ChromeState { get }
+
+  // MARK: - State: data
+
+  /// All history items sorted by `visitScore` descending.
+  func historyEntries() -> [HistoryEntry]
+  /// All visits, newest first (History filter).
+  func historyVisits() -> [HistoryVisitEntry]
+  /// History items visited in a workspace, grouped by item, summed score descending (empty-state Top Hits).
+  func workspaceTopHits(_ workspaceID: UUID) -> [HistoryEntry]
+  /// Active (enabled, pinned) extensions.
+  var activeExtensions: [ExtensionSummary] { get }
+
+  // MARK: - Actions: pages
+
+  /// Create a tab loading `url` (in the current workspace unless `options.workspaceID`). Returns the new tab id.
+  @discardableResult func createTab(url: URL, options: TabOpenOptions) -> UUID?
+  /// Navigate an existing tab.
+  func navigate(tabID: UUID, to url: URL)
+  /// Create a fresh `dew://newpage` tab and switch to it.
+  @discardableResult func newPage(inSide: Bool) -> UUID?
+  /// Switch to a tab (switching workspace if needed).
+  func goToTab(_ tabID: UUID)
+  func duplicateTab(_ tabID: UUID, inSide: Bool, switchToTab: Bool)
+  /// Move a tab between the main list and the split-screen list.
+  func toggleTabInSideView(_ tabID: UUID)
+  /// Mark as done. `stackUndo` merges with the previous undo step (multi-select).
+  func closeTab(_ tabID: UUID, source: ActionOrigin, stackUndo: Bool, userInitiated: Bool, canUndo: Bool)
+  func renameTab(_ tabID: UUID, title: String)
+  func setTabLocked(_ tabIDs: [UUID], locked: Bool)
+  func editLockedURL(_ tabID: UUID, urlString: String)
+  func goBackToLockedURL(_ tabIDs: [UUID])
+  func moveTab(_ tabID: UUID, toWorkspace workspaceID: UUID, stackUndo: Bool)
+  func moveTabUp(_ tabID: UUID)
+  func moveTabDown(_ tabID: UUID)
+  func makeSubtab(_ tabID: UUID)
+  func removeSubtab(_ tabID: UUID)
+  func goToNextTab(primary: Bool)
+  func goToPreviousTab(primary: Bool)
+  func goToPreviousLastAccessedTab(from tabID: UUID)
+  func goToNextLastAccessedTab(from tabID: UUID)
+  /// Unload the web contents of every loaded tab in these workspaces (keeps the tab models).
+  func freeTabs(inWorkspaces workspaceIDs: [UUID])
+
+  // MARK: - Actions: web content (engine)
+
+  func reload(_ tabID: UUID, ignoringCache: Bool)
+  func goBack(_ tabID: UUID)
+  func goForward(_ tabID: UUID)
+  /// Show the find bar for the tab (prefilled from the find pasteboard).
+  func startFind(_ tabID: UUID)
+  func zoom(_ tabID: UUID, _ action: ZoomAction)
+  func setAudioMuted(_ tabID: UUID, muted: Bool)
+  func togglePictureInPicture(_ tabID: UUID)
+  func showDevTools(_ tabID: UUID)
+  func printPage(_ tabID: UUID)
+  /// Run page JavaScript in the tab's focused frames (`mainFrameOnly` for Google Docs/Sheets).
+  func evaluatePageScript(_ tabID: UUID, script: String, mainFrameOnly: Bool)
+
+  // MARK: - Actions: workspaces
+
+  @discardableResult func createWorkspace(title: String, icon: String, isPrivate: Bool, switchTo: Bool) -> UUID?
+  /// Q: Quick (the one inbox) with a New Page that remembers where Q was pressed (`BrowserActions.openQuick`); the
+  /// caller opens the command bar. The New Page's id.
+  @discardableResult func openQuick() -> UUID?
+  func startEditingWorkspace(_ workspaceID: UUID, attribute: WorkspaceEditAttribute)
+  func goToWorkspace(_ workspaceID: UUID)
+  func goToNextWorkspace()
+  func goToPreviousWorkspace()
+  func goToLastAccessedWorkspace()
+  func moveWorkspaceUp(_ workspaceID: UUID)
+  func moveWorkspaceDown(_ workspaceID: UUID)
+  func archiveWorkspace(_ workspaceID: UUID)
+  func unarchiveWorkspace(_ workspaceID: UUID)
+  func deleteWorkspace(_ workspaceID: UUID, undoable: Bool)
+  /// Mark every non-locked, non-snoozed page of the workspace as done (after the "sweep sweep" confirmation).
+  func clearWorkspace(_ workspaceID: UUID)
+
+  // MARK: - Actions: chrome
+
+  func setLeftPanel(showing: Bool, floating: Bool)
+  /// Split screen on/off.
+  func toggleSplitScreen()
+  /// Show a side view in the right panel, or hide the panel if that view is already showing.
+  func toggleSideView(_ kind: SideViewKind)
+  func setFocusMode(_ on: Bool)
+  func setTopBarShowing(_ showing: Bool)
+  /// Make the web view of `area` first responder. Returns whether focus is now on `area`.
+  @discardableResult func setKeyboardFocus(_ area: FocusArea) -> Bool
+  func toggleFullScreen()
+  /// Pop a tab out into / back from a mini-window.
+  func setPoppedOut(_ tabID: UUID, _ poppedOut: Bool)
+  /// App-level undo stack (reopen closed tabs, undo moves…).
+  func undo()
+  func showToast(_ toast: ToastRequest)
+  func terminateApp()
+
+  // MARK: - Preferences owned by the app
+
+  func boolPreference(_ key: AppPreference) -> Bool
+  func setBoolPreference(_ key: AppPreference, _ value: Bool)
+  var colorScheme: ColorSchemePreference { get set }
+  var notificationSetting: WebNotificationSetting { get set }
+
+  // MARK: - Optional (defaults provided)
+
+  /// Favicon image for a favicon/image URL (cached by the app). `nil` → the row shows its fallback glyph.
+  func image(for url: URL) async -> NSImage?
+  /// Called when a modal is presented or dismissed: the app should make the window first responder while a modal is
+  /// up and return focus to the page afterwards, and ignore page mouse-moves.
+  func modalPresentationDidChange(isPresented: Bool)
+  /// Websites with stored data for a profile (`nil` = default profile).
+  func websiteDataRecords(workspaceID: UUID?) async -> [WebsiteDataRecord]
+  func clearWebsiteData(domains: [String]?, workspaceID: UUID?) async
+  func clearAllCookies()
+  func clearHistory()
+  func toggleExtensionPopup(_ extensionID: String)
+  func importUnpackedExtension()
+  func copyToPasteboard(_ string: String)
+  /// Opens the system share sheet / Mail etc. for pages (backend-free part of sharing).
+  func openURLExternally(_ url: URL)
+  /// Summarize / reword / translate / Dew Agent (Dew backend features).
+  func performAIAction(_ action: AIAction, tabID: UUID?)
+  /// Features that need the Dew backend (account, sync, sharing, upgrade…).
+  func performBackendAction(_ action: BackendAction)
+  func startWalkthrough()
+  func endWalkthrough()
+  /// A `window.open` popup shown in the `.popup` modal: close it, or adopt it as a split-screen tab / mini-window.
+  func handlePopup(_ popupID: UUID, action: PopupAction)
+}
+
+public enum PopupAction: Sendable { case close, sendToSplitScreen, sendToMiniWindow }
+
+public enum ZoomAction: Sendable { case zoomIn, zoomOut, textIn, textOut, reset }
+
+public enum AIAction: String, Sendable {
+  case summarize, reword, translate, toggleAssistant, toggleVoiceRecording
+}
+
+public enum BackendAction: String, Sendable {
+  case checkForUpdates, logOut, resetAccount, resetNudges
+}
+
+public extension CommandContext {
+  func image(for url: URL) async -> NSImage? { nil }
+  func modalPresentationDidChange(isPresented: Bool) {}
+  func websiteDataRecords(workspaceID: UUID?) async -> [WebsiteDataRecord] { [] }
+  func clearWebsiteData(domains: [String]?, workspaceID: UUID?) async {}
+  func clearAllCookies() {}
+  func clearHistory() {}
+  func toggleExtensionPopup(_ extensionID: String) {}
+  func importUnpackedExtension() {}
+  func copyToPasteboard(_ string: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(string, forType: .string)
+  }
+  func openURLExternally(_ url: URL) { NSWorkspace.shared.open(url) }
+  func performAIAction(_ action: AIAction, tabID: UUID?) {
+    showToast(ToastRequest(title: "Dew Agent is not available yet", subtitle: "This feature needs the Dew backend.", icon: "sparkles", sentiment: .negative))
+  }
+  func performBackendAction(_ action: BackendAction) {
+    showToast(ToastRequest(title: "Not available yet", subtitle: "This feature needs the Dew backend.", icon: "icloud.slash", sentiment: .negative))
+  }
+  func startWalkthrough() {}
+  func endWalkthrough() {}
+  func handlePopup(_ popupID: UUID, action: PopupAction) {}
+}
+
+public extension CommandContext {
+  var currentWorkspace: WorkspaceSummary? { workspaces.first { $0.id == currentWorkspaceID } }
+  var visibleWorkspaces: [WorkspaceSummary] { workspaces }
+  var primaryTab: TabSummary? { primaryTabID.flatMap(tab) }
+  var secondaryTab: TabSummary? { secondaryTabID.flatMap(tab) }
+  /// The key mini-window's tab, else the tab of the focused area; with native UI
+  /// focused, the main tab (or the split tab when only the split screen shows a page).
+  var activeTabID: UUID? {
+    if let miniWindowTabID { return miniWindowTabID }
+    switch focusedArea {
+    case .primary: return primaryTabID
+    case .secondary: return secondaryTabID
+    case .app: return primaryTabID ?? (chrome.rightPanelShowing && chrome.sideView == nil ? secondaryTabID : nil)
+    }
+  }
+  /// The key mini-window's tab, else the main tab.
+  var miniWindowOrPrimaryTabID: UUID? { miniWindowTabID ?? primaryTabID }
+  var isSelectMode: Bool { !selectedTabIDs.isEmpty }
+  func tabs(inWorkspace workspaceID: UUID) -> [TabSummary] { tabs.filter { $0.workspaceID == workspaceID } }
+}

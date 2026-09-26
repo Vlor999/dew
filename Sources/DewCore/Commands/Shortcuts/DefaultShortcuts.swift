@@ -1,0 +1,257 @@
+import Foundation
+
+/// An ordered command → shortcuts mapping. Order = dispatch priority (first match wins).
+public struct ShortcutMapping: Equatable, Sendable {
+  public struct Entry: Equatable, Sendable {
+    public var id: CommandID
+    public var shortcuts: [Shortcut]
+    /// Synthetic "classic trap" entry (Modern mode teaching alert), with the classic mapping it traps.
+    public var classicTrap: ClassicShortcut?
+    public init(id: CommandID, shortcuts: [Shortcut], classicTrap: ClassicShortcut? = nil) {
+      self.id = id; self.shortcuts = shortcuts; self.classicTrap = classicTrap
+    }
+  }
+
+  public private(set) var entries: [Entry] = []
+  private var index: [CommandID: Int] = [:]
+
+  public init() {}
+  public init(_ pairs: [(CommandID, Shortcut)]) {
+    for (id, shortcut) in pairs { append(shortcut, for: id) }
+  }
+
+  public subscript(id: CommandID) -> [Shortcut]? { index[id].map { entries[$0].shortcuts } }
+  public var count: Int { entries.count }
+  public var ids: [CommandID] { entries.map(\.id) }
+
+  /// Appends to an existing entry, or adds a new entry at the end (OrderedDictionary `default: []` semantics).
+  public mutating func append(_ shortcut: Shortcut, for id: CommandID) {
+    if let i = index[id] { entries[i].shortcuts.append(shortcut) } else { add(Entry(id: id, shortcuts: [shortcut])) }
+  }
+
+  /// Replaces an entry in place (keeps its position), or appends it.
+  public mutating func set(_ shortcuts: [Shortcut], for id: CommandID) {
+    if let i = index[id] { entries[i].shortcuts = shortcuts } else { add(Entry(id: id, shortcuts: shortcuts)) }
+  }
+
+  public mutating func add(_ entry: Entry) {
+    if let i = index[entry.id] { entries[i] = entry; return }
+    index[entry.id] = entries.count
+    entries.append(entry)
+  }
+
+  public mutating func remove(_ id: CommandID) {
+    guard let i = index[id] else { return }
+    entries.remove(at: i)
+    rebuildIndex()
+  }
+
+  public func filter(_ isIncluded: (Entry) -> Bool) -> ShortcutMapping {
+    var mapping = ShortcutMapping()
+    for entry in entries where isIncluded(entry) { mapping.add(entry) }
+    return mapping
+  }
+
+  public func mapShortcuts(_ transform: (Shortcut) -> Shortcut) -> ShortcutMapping {
+    var mapping = self
+    for i in mapping.entries.indices { mapping.entries[i].shortcuts = mapping.entries[i].shortcuts.map(transform) }
+    return mapping
+  }
+
+  /// Flattened `(command, shortcut)` pairs in priority order.
+  public var pairs: [(id: CommandID, shortcut: Shortcut, entry: Entry)] {
+    entries.flatMap { entry in entry.shortcuts.map { (entry.id, $0, entry) } }
+  }
+
+  private mutating func rebuildIndex() {
+    index = [:]
+    for (i, entry) in entries.enumerated() { index[entry.id] = i }
+  }
+
+  public static func == (lhs: Self, rhs: Self) -> Bool { lhs.entries == rhs.entries }
+}
+
+/// A browser-classic shortcut.
+public struct ClassicShortcut: Equatable, Sendable {
+  public let shortcut: Shortcut
+  public let command: CommandID
+  /// Dew command whose shortcut is suggested instead.
+  public let mappedCommand: CommandID?
+  public let prompt: String
+  public let availableInModernMapping: Bool
+
+  /// Synthetic trap id: the shortcut's tokens joined with spaces (e.g. `"shift command t"`).
+  public var trapID: CommandID { CommandID(shortcut.strings.joined(separator: " ")) }
+}
+
+public enum DefaultShortcuts {
+  public static let classic: [ClassicShortcut] = [
+    .init(shortcut: Shortcut("n", .command), command: .createWorkspace, mappedCommand: nil, prompt: "New window?", availableInModernMapping: true),
+    .init(shortcut: Shortcut("n", [.command, .shift]), command: .createPrivateWorkspace, mappedCommand: nil, prompt: "Private browsing?", availableInModernMapping: false),
+    .init(shortcut: Shortcut("t", .command), command: .newPage, mappedCommand: nil, prompt: "New page?", availableInModernMapping: true),
+    .init(shortcut: Shortcut("w", .command), command: .doneActivePage, mappedCommand: nil, prompt: "Done with this page?", availableInModernMapping: true),
+    .init(shortcut: Shortcut("t", [.command, .shift]), command: .undoLastAction, mappedCommand: nil, prompt: "Reopen last closed page?", availableInModernMapping: false),
+    .init(shortcut: Shortcut("l", .command), command: .editActivePageLink, mappedCommand: nil, prompt: "Edit URL?", availableInModernMapping: true),
+    .init(shortcut: Shortcut(.tab, .control), command: .nextPageInActive, mappedCommand: .nextPage, prompt: "Next tab?", availableInModernMapping: false),
+    .init(shortcut: Shortcut("]", [.command, .shift]), command: .nextPageInActive, mappedCommand: .nextPage, prompt: "Next tab?", availableInModernMapping: false),
+    .init(shortcut: Shortcut(.tab, [.control, .shift]), command: .previousPageInActive, mappedCommand: .previousPage, prompt: "Previous tab?", availableInModernMapping: false),
+    .init(shortcut: Shortcut("[", [.command, .shift]), command: .previousPageInActive, mappedCommand: .previousPage, prompt: "Previous tab?", availableInModernMapping: false),
+    .init(shortcut: Shortcut("]", .command), command: .goForwardInActive, mappedCommand: nil, prompt: "Navigate forward?", availableInModernMapping: true),
+    .init(shortcut: Shortcut("[", .command), command: .goBackInActive, mappedCommand: nil, prompt: "Navigate back?", availableInModernMapping: true),
+    .init(shortcut: Shortcut("z", .command), command: .undoLastAction, mappedCommand: nil, prompt: "Undo last action?", availableInModernMapping: true),
+    .init(shortcut: Shortcut(">", .shift), command: .makeSubpage, mappedCommand: nil, prompt: "Make subpage?", availableInModernMapping: true),
+    .init(shortcut: Shortcut("<", .shift), command: .removeSubpage, mappedCommand: nil, prompt: "Remove subpage?", availableInModernMapping: true),
+  ]
+
+  /// Underlying default mapping in dispatch-priority order.
+  public static let underlyingPairs: [(CommandID, Shortcut)] = {
+    var pairs: [(CommandID, Shortcut)] = [
+      (.showInspectorMain, Shortcut("i", [.command, .option])),
+
+      (.lazySearch, Shortcut(.space)),
+      (.lazySearchInSide, Shortcut(.space, .shift)),
+      (.lazySearch, Shortcut("/")),
+      (.lazySearchInSide, Shortcut("/", .shift)),
+      (.editMainPageLink, Shortcut(.space, .option)),
+      (.editSidePageLink, Shortcut(.space, [.option, .shift])),
+
+      (.lazySearchCommands, Shortcut("k", .command)),
+      (.lazySearchHistory, Shortcut("y", .command)),
+      (.toggleLeftPanel, Shortcut(.leftArrow, .command)),
+      (.toggleRightPanel, Shortcut(.rightArrow, .command)),
+      (.toggleCheatSheet, Shortcut("c")),
+      (.toggleExtensionsManager, Shortcut("e", .option)),
+      (.favoriteExtensionsLauncher, Shortcut("e")),
+      (.focusMode, Shortcut("f")),
+      (.undoLastAction, Shortcut("z")),
+      (.openPasswordManager, Shortcut("p")),
+      (.changePasswordManager, Shortcut("p", .option)),
+      // Shelves: ⌘D stays Done; ⌘S goes to the page first (a site that saves on ⌘S keeps it).
+      (.savePage, Shortcut("b")),
+      (.saveSidePage, Shortcut("b", .shift)),
+      (.savePage, Shortcut("s", .command, layerBehind: true)),
+      (.saveSidePage, Shortcut("s", [.command, .shift], layerBehind: true)),
+      (.toggleAssistant, Shortcut("a")),
+      (.toggleRecordingForAssistant, Shortcut("a", .option)),
+      (.printPage, Shortcut("p", .command)),
+
+      (.goForward, Shortcut("]")),
+      (.goBack, Shortcut("[")),
+      (.goForwardInSideView, Shortcut("]", .shift)),
+      (.goBackInSideView, Shortcut("[", .shift)),
+      (.nextLastAccessedPage, Shortcut("]", .option)),
+      (.previousLastAccessedPage, Shortcut("[", .option)),
+      (.findText, Shortcut("f", .command)),
+      (.reloadPage, Shortcut("r", .command)),
+      (.forceReloadPage, Shortcut("r", [.command, .option])),
+      (.zoomIn, Shortcut("=", .command)),
+      (.zoomOut, Shortcut("-", .command)),
+      (.zoomTextIn, Shortcut("=", [.command, .option])),
+      (.zoomTextOut, Shortcut("-", [.command, .option])),
+      (.zoomReset, Shortcut("0", .command)),
+    ]
+    for index in 0..<9 {
+      pairs.append((.goToWorkspace(index), Shortcut(Character("\(index + 1)"), .command)))
+    }
+    pairs += [
+      (.doneMainPage, Shortcut("d")),
+      (.doneSidePage, Shortcut("d", .shift)),
+      (.doneMainSubPages, Shortcut("d", .option)),
+      (.doneSideSubPages, Shortcut("d", [.option, .shift])),
+      (.moveMainPage, Shortcut("m")),
+      (.moveSidePage, Shortcut("m", .shift)),
+      (.sendToSideView, Shortcut(.rightArrow, .shift)),
+      (.sendToMainView, Shortcut(.leftArrow, .shift)),
+      (.summarizeMainPage, Shortcut("s")),
+      (.summarizeSidePage, Shortcut("s", .shift)),
+      (.copyLinkMainPage, Shortcut("l")),
+      (.copyLinkSidePage, Shortcut("l", .shift)),
+      (.editMainPageLink, Shortcut("l", .option)),
+      (.editSidePageLink, Shortcut("l", [.option, .shift])),
+      (.nextPage, Shortcut(.downArrow)),
+      (.nextPage, Shortcut("j")),
+      (.previousPage, Shortcut(.upArrow)),
+      (.previousPage, Shortcut("k")),
+      (.nextPageInSideView, Shortcut(.downArrow, .shift)),
+      (.nextPageInSideView, Shortcut("j", .shift)),
+      (.previousPageInSideView, Shortcut(.upArrow, .shift)),
+      (.previousPageInSideView, Shortcut("k", .shift)),
+      (.moveMainPageDown, Shortcut("j", .option)),
+      (.moveMainPageUp, Shortcut("k", .option)),
+      (.moveSidePageDown, Shortcut("j", [.shift, .option])),
+      (.moveSidePageUp, Shortcut("k", [.shift, .option])),
+      (.selectMainPage, Shortcut("x")),
+      (.selectSidePage, Shortcut("x", .shift)),
+      (.removeSubpage, Shortcut(.leftArrow, .option)),
+      (.makeSubpage, Shortcut(.rightArrow, .option)),
+      (.removeSideSubpage, Shortcut(.leftArrow, [.shift, .option])),
+      (.makeSideSubpage, Shortcut(.rightArrow, [.shift, .option])),
+      (.goBackToMainLockedUrl, Shortcut("r", .control)),
+      (.goBackToSideLockedUrl, Shortcut("r", [.shift, .control])),
+      (.mutePages, Shortcut("m", .control)),
+
+      (.togglePipInMainPage, Shortcut("o")),
+      (.togglePipInSidePage, Shortcut("o", .shift)),
+
+      (.createWorkspace, Shortcut("w")),
+      (.goToQuick, Shortcut("q")),
+      (.editWorkspaceTitle, Shortcut("w", .option)),
+      (.createPrivateWorkspace, Shortcut("w", .control)),
+      (.previousWorkspace, Shortcut(.upArrow, .command)),
+      (.nextWorkspace, Shortcut(.downArrow, .command)),
+      (.moveWorkspaceUp, Shortcut(.upArrow, [.command, .option])),
+      (.moveWorkspaceDown, Shortcut(.downArrow, [.command, .option])),
+      (.accountPreferences, Shortcut(",", .command)),
+      (.toggleMainPagePopOut, Shortcut("o", .option)),
+      (.toggleSidePagePopOut, Shortcut("o", [.option, .shift])),
+
+      (.windowFullscreen, Shortcut("f", [.command, .control])),
+
+      (.doneMainPage, Shortcut("d", .command)),
+      (.doneSidePage, Shortcut("d", [.command, .shift])),
+    ]
+    return pairs
+  }()
+
+  public static let underlying = ShortcutMapping(underlyingPairs)
+
+  /// Modern: underlying + classic aliases available in Modern, as layer-behind shortcuts.
+  public static let modern: ShortcutMapping = {
+    var mapping = underlying
+    for classic in DefaultShortcuts.classic where classic.availableInModernMapping {
+      var shortcut = classic.shortcut
+      shortcut.layerBehind = true
+      mapping.append(shortcut, for: classic.command)
+    }
+    return mapping
+  }()
+
+  /// Traditional: underlying + all classic shortcuts, as layer-behind shortcuts.
+  public static let traditional: ShortcutMapping = {
+    var mapping = underlying
+    for classic in DefaultShortcuts.classic {
+      var shortcut = classic.shortcut
+      shortcut.layerBehind = true
+      mapping.append(shortcut, for: classic.command)
+    }
+    return mapping
+  }()
+
+  public static func defaults(for mode: ShortcutMappingMode) -> ShortcutMapping {
+    mode == .modern ? modern : traditional
+  }
+
+  /// Popup modal: only 3 commands, borrowing other commands' shortcuts.
+  public static let popupBorrowing: [(CommandID, CommandID)] = [
+    (.closePopup, .doneMainPage),
+    (.sendPopupToSideView, .sendToSideView),
+    (.sendPopupToMiniWindow, .toggleMainPagePopOut),
+  ]
+
+  /// Mini-window (pop-out) subset of the standard mapping.
+  public static let miniWindowCommands: Set<CommandID> = [
+    .doneMainPage, .toggleMainPagePopOut, .reloadPage, .findText, .copyLinkMainPage, .favoriteExtensionsLauncher, .openPasswordManager,
+    .assignTag, .printPage, .goForward, .goBack, .forceReloadPage, .zoomIn, .zoomOut, .zoomTextIn, .zoomTextOut, .zoomReset,
+    .goBackToMainLockedUrl, .mutePages, .accountPreferences,
+  ]
+}

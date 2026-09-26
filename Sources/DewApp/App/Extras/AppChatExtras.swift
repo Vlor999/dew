@@ -10,7 +10,8 @@ extension AppExtras {
 /// Without it there are no agents: nothing is asked, held or picked, and other Macs' words are refused.
 @MainActor
 protocol AppChatExtras: AnyObject {
-  /// Rewording a page with a prompt.
+  /// Dew Agent's commands (Ask Dew, Summarize, Translate, Set Up, …), and rewording a page with a prompt.
+  func perform(_ action: AIAction, tabID: UUID?, in app: AppState)
   func reword(_ tabID: UUID?, prompt: String, in app: AppState)
   /// The window's panes were shown (`AppState.start`): one that opens on the hub gets its New chat.
   func windowStarted(_ app: AppState)
@@ -33,6 +34,8 @@ protocol AppChatExtras: AnyObject {
   func startPick(_ tab: BrowserTab, hiding: Bool, in app: AppState)
   /// Send to Agent is picking in this window.
   func isPicking(in app: AppState) -> Bool
+  /// The commands are made (`AppDelegate.installCommandSystem`): Esc, Lazy Search and suggestions learn about agents.
+  func commandsMade(_ env: CommandEnvironment, app: AppState)
   /// A page started loading a new document (Dew Agent's "Always" for the question asked from it).
   func documentLoadStarted(_ id: UUID, url: URL?, in app: AppState)
   /// A page an agent is acting on, or in an agent's session workspace: Hindsight doesn't keep it.
