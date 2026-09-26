@@ -1,0 +1,129 @@
+import Foundation
+
+public enum DewURLs {
+  public static let faq = URL(string: "https://dewbrowser.com")!
+  public static let tutorial = URL(string: "https://dewbrowser.com")!
+  public static let community = URL(string: "https://dewbrowser.com")!
+  public static let bookACall = URL(string: "https://dewbrowser.com")!
+  public static let privacyPolicy = URL(string: "https://dewbrowser.com/privacy")!
+}
+
+extension Commands {
+  static var workspaces: [CommandDefinition] {
+    [
+      CommandDefinition(.createWorkspace, row: { _ in
+        CommandRow(title: "Create workspace", subtitle: "group your pages by project", icon: .symbol("plus.rectangle.on.folder"),
+                   category: .workspaces, keywords: "new workspace group", priority: .high)
+      }) { inv in
+        guard let id = inv.context.createWorkspace(title: "", icon: "", isPrivate: false, switchTo: true) else { return }
+        inv.context.startEditingWorkspace(id, attribute: .title)
+      },
+
+      // Q: Quick with a New Page and the command bar; Esc goes back to where Q was pressed.
+      CommandDefinition(.goToQuick, row: { _ in
+        CommandRow(title: "Quick", subtitle: "pages that don't have a home yet", icon: .symbol("bolt.fill"),
+                   category: .workspaces, keywords: "quick inbox scratchpad new page search", priority: .medium)
+      }) { inv in
+        guard inv.context.openQuick() != nil else { return }
+        inv.env.presentLazySearch()
+      },
+
+      // Quick's name, icon and settings are Dew's.
+      CommandDefinition(.editWorkspaceTitle, row: { env in
+        CommandRow(title: "Rename workspace", subtitle: "change workspace name", icon: .symbol("paintbrush.pointed.fill"),
+                   disabled: env.context.currentWorkspace?.isQuick == true, category: .workspaces, keywords: "edit modify group", priority: .medium)
+      }) { inv in
+        guard let id = inv.context.currentWorkspaceID else { return }
+        inv.context.startEditingWorkspace(id, attribute: .title)
+      },
+
+      CommandDefinition(.editWorkspaceIcon, row: { env in
+        CommandRow(title: "Change workspace icon", subtitle: "pick an emoji, an icon, or even upload your own image", icon: .symbol("face.smiling"),
+                   disabled: env.context.currentWorkspace?.isQuick == true, category: .workspaces, keywords: "edit choose pick rename modify icon image emoji", priority: .medium)
+      }) { inv in
+        guard let id = inv.context.currentWorkspaceID else { return }
+        inv.context.startEditingWorkspace(id, attribute: .icon)
+      },
+
+      CommandDefinition(.editWorkspaceSettings, row: { _ in
+        CommandRow(title: "Edit workspace settings", subtitle: "separate profiles, icognito, collaboration…", icon: .symbol("gearshape.fill"),
+                   category: .workspaces, keywords: "edit preferences cookies anonymous private shared co-browsing", priority: .medium)
+      }) { inv in
+        guard let id = inv.context.currentWorkspaceID else { return }
+        inv.context.startEditingWorkspace(id, attribute: .settings)
+      },
+
+      CommandDefinition(.archiveWorkspace, row: { env in
+        let workspace = env.context.currentWorkspace
+        let archived = workspace?.archivedAt != nil
+        return CommandRow(title: archived ? "Remove from archived workspaces" : "Archive workspace", subtitle: workspace?.title,
+                          subtitleIcon: workspace.map { .symbol($0.icon) }, icon: .symbol("tray.and.arrow.\(archived ? "up" : "down").fill"),
+                          disabled: workspace?.isSpecial != false, category: .workspaces, keywords: "delete remove", priority: .medium)
+      }) { inv in
+        guard let workspace = inv.context.currentWorkspace else { return }
+        if workspace.archivedAt != nil { inv.context.unarchiveWorkspace(workspace.id) } else { inv.context.archiveWorkspace(workspace.id) }
+      },
+
+      CommandDefinition(.deleteWorkspace, row: { env in
+        let workspace = env.context.currentWorkspace
+        let disabled = workspace?.isSpecial != false
+        let subtitle = disabled && workspace != nil ? "⚠️ \(workspace?.title ?? "this") workspace can't be deleted, use clean up instead!" : workspace?.title
+        return CommandRow(title: "Delete workspace", subtitle: subtitle,
+                          subtitleIcon: workspace != nil && !disabled ? .symbol(workspace?.icon ?? "") : nil, icon: .symbol("folder.badge.minus"),
+                          disabled: disabled, category: .workspaces, keywords: "all remove", priority: .medium)
+      }) { inv in
+        guard let id = inv.context.currentWorkspaceID else { return }
+        inv.context.deleteWorkspace(id, undoable: true)
+      },
+
+      CommandDefinition(.deleteAllEmptyWorkspaces, row: { env in
+        let workspaces = env.context.workspaces.filter { $0.tabCount == 0 && !$0.isSpecial }
+        return CommandRow(title: "Delete all empty workspaces",
+                          subtitle: workspaces.isEmpty ? "Nothing to delete" : "– this will delete \(workspaces.count) \("workspace".pluralize(count: workspaces.count)) and can not be undone!",
+                          icon: .symbol("folder.badge.minus"), disabled: workspaces.isEmpty, category: .workspaces, keywords: "all remove", priority: .low)
+      }) { inv in
+        for workspace in inv.context.workspaces where workspace.tabCount == 0 && !workspace.isSpecial { inv.context.deleteWorkspace(workspace.id, undoable: true) }
+      },
+
+      CommandDefinition(.viewArchivedWorkspacesToggle, row: { _ in
+        CommandRow(title: "Show archived workspaces", icon: .symbol("tray.full.fill"), category: .workspaces, keywords: "view deleted removed", priority: .medium)
+      }) { inv in
+        inv.modals.present(.archivedWorkspaces)
+      },
+
+      CommandDefinition(.createPrivateWorkspace, row: { _ in
+        CommandRow(title: "New private workspace", subtitle: "no history saved, separated cookies", icon: .symbol("hand.raised.fill"),
+                   category: .workspaces, keywords: "incognito", priority: .medium)
+      }) { inv in
+        inv.context.createWorkspace(title: "Private", icon: "✋", isPrivate: true, switchTo: true)
+        inv.context.newPage(inSide: false)
+        inv.env.presentLazySearch()
+      },
+
+      CommandDefinition(.clearWorkspace, row: { env in
+        let workspace = env.context.currentWorkspace
+        let clearable = workspace.map { ws in env.context.tabs(inWorkspace: ws.id).contains { !$0.isLocked } } ?? false
+        return CommandRow(title: "Clean up workspace", subtitle: workspace?.title, icon: .symbol("tornado"), disabled: !clearable,
+                          category: .workspaces, keywords: "clear clean delete remove", priority: .medium)
+      }) { inv in
+        guard let workspace = inv.context.currentWorkspace else { return }
+        inv.env.confirmClearWorkspace(workspace)
+      },
+    ]
+  }
+}
+
+public extension CommandEnvironment {
+  /// "sweep sweep" confirmation.
+  func confirmClearWorkspace(_ workspace: WorkspaceSummary) {
+    let count = context.tabs(inWorkspace: workspace.id).filter { !$0.isLocked }.count
+    modals.present(.sensitiveOperation(SensitiveOperation(
+      title: "sweep sweep",
+      message: "**\(count.description + " page".pluralize(count: count))** in **\(IconText.titleWithIcon(workspace))** will be marked as done. \nDon't worry, locked pages will be spared.",
+      icon: .symbol("🧹"),
+      buttons: [
+        ModalButton(title: "Clean up", icon: .symbol("tornado"), style: .mainAction) { [weak self] in self?.context.clearWorkspace(workspace.id) },
+        ModalButton(title: "Cancel", style: .cancelAction) { [weak self] in self?.modals.dismiss() },
+      ])))
+  }
+}

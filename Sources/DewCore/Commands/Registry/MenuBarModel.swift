@@ -1,0 +1,110 @@
+import Foundation
+
+/// Menu-bar description the app renders into `NSApp.mainMenu`. Key equivalents come from the current
+/// mapping, so rebuilding after a remap (`ShortcutStore.revision`) keeps menus in sync.
+public struct MenuBarModel: Sendable, Equatable {
+  public struct Item: Sendable, Equatable, Identifiable {
+    public enum Kind: Sendable, Equatable {
+      /// Run a Dew command.
+      case command(CommandID)
+      /// Standard AppKit action sent to the first responder (`undo:`, `copy:`, `performFindPanelAction:`…).
+      case standardAction(String)
+      /// Standard system item the app builds itself (About, Hide, Quit, text-editing groups…).
+      case system(String)
+      case separator
+    }
+    public var id: String
+    public var title: String
+    public var kind: Kind
+    /// Key equivalent (lowercase character or special key) + modifiers; `nil` = none.
+    public var shortcut: Shortcut?
+    /// The keyboard pipeline always consumes this key (⌘Q hold-to-quit): don't install it as a real key equivalent.
+    /// Other items keep real key equivalents: they fire only when the pipeline passed the key (e.g. ⌘K while a native
+    /// text field has focus).
+    public var handledByPipeline: Bool
+
+    public init(id: String, title: String, kind: Kind, shortcut: Shortcut? = nil, handledByPipeline: Bool = false) {
+      self.id = id; self.title = title; self.kind = kind; self.shortcut = shortcut; self.handledByPipeline = handledByPipeline
+    }
+
+    public static func separator(_ id: String) -> Item { Item(id: id, title: "", kind: .separator) }
+  }
+
+  public struct Menu: Sendable, Equatable, Identifiable {
+    public var id: String { title }
+    public var title: String
+    public var items: [Item]
+  }
+
+  public var menus: [Menu]
+}
+
+public extension CommandEnvironment {
+  /// Current menu bar. Text-editing groups (Undo/Redo, Cut/Copy/Paste, Find, Spelling…) are `system` placeholders the
+  /// app expands with the standard AppKit items; File › New/Save/Close are intentionally absent (⌘W never closes the
+  /// main window).
+  func menuBarModel() -> MenuBarModel {
+    func commandItem(_ id: CommandID, _ title: String, handledByPipeline: Bool = false) -> MenuBarModel.Item {
+      MenuBarModel.Item(id: id.rawValue, title: title, kind: .command(id), shortcut: shortcuts.displayShortcut(for: id), handledByPipeline: handledByPipeline)
+    }
+    return MenuBarModel(menus: [
+      .init(title: "Dew", items: [
+        .init(id: "about", title: "About Dew", kind: .system("about")),
+        commandItem(.checkForUpdates, "Check for updates"),
+        .separator("app.sep1"),
+        commandItem(.accountPreferences, "Preferences"),
+        .separator("app.sep2"),
+        .init(id: "services", title: "Services", kind: .system("services")),
+        .separator("app.sep3"),
+        .init(id: "hide", title: "Hide Dew", kind: .system("hide"), shortcut: Shortcut("h", .command)),
+        .init(id: "hideOthers", title: "Hide Others", kind: .system("hideOthers"), shortcut: Shortcut("h", [.command, .option])),
+        .init(id: "showAll", title: "Show All", kind: .system("showAll")),
+        .separator("app.sep4"),
+        // ⌘Q is intercepted by the pipeline (hold / double-tap to quit).
+        .init(id: "quit", title: "Quit Dew", kind: .system("quit"), shortcut: Shortcut("q", .command), handledByPipeline: true),
+      ]),
+      .init(title: "File", items: [
+        commandItem(.printPage, "Print"),
+      ]),
+      .init(title: "Edit", items: [
+        .init(id: "undoRedo", title: "Undo/Redo", kind: .system("undoRedo")),
+        .separator("edit.sep1"),
+        .init(id: "pasteboard", title: "Cut/Copy/Paste", kind: .system("pasteboard")),
+        .init(id: "pasteAndMatchStyle", title: "Paste & Match Style", kind: .command(.pasteAndMatchStyle), shortcut: Shortcut("v", [.command, .option, .shift])),
+        .init(id: "pasteWithoutFormatting", title: "Paste without formatting", kind: .command(.pasteAndMatchStyle), shortcut: Shortcut("v", [.command, .shift])),
+        .init(id: "selectAll", title: "Select All", kind: .standardAction("selectAll:"), shortcut: Shortcut("a", .command)),
+        .separator("edit.sep2"),
+        // Find… → startFind(active tab); Find Next/Previous → start find + next/previous match.
+        .init(id: "find", title: "Find", kind: .system("find")),
+        .init(id: "spelling", title: "Spelling and Grammar", kind: .system("spelling")),
+        .init(id: "substitutions", title: "Substitutions", kind: .system("substitutions")),
+        .init(id: "transformations", title: "Transformations", kind: .system("transformations")),
+        .init(id: "speech", title: "Speech", kind: .system("speech")),
+        .separator("edit.sep3"),
+        .init(id: "emoji", title: "Emoji & Symbols", kind: .command(.showEmojiPicker), shortcut: Shortcut(" ", [.command, .control])),
+      ]),
+      .init(title: "View", items: [
+        .init(id: "fullScreen", title: "Enter Full Screen", kind: .command(.windowFullscreen), shortcut: shortcuts.displayShortcut(for: .windowFullscreen)),
+      ]),
+      .init(title: "Commands", items: [
+        // Ignored in Insert mode so web apps keep their own ⌘K (the pipeline's second pass still runs it if unused).
+        commandItem(.lazySearchCommands, "Command Line"),
+      ]),
+      .init(title: "Window", items: [
+        .init(id: "window", title: "Window", kind: .system("window")),
+      ]),
+      .init(title: "Help", items: [
+        commandItem(.showHelp, "Dew Help"),
+      ]),
+    ])
+  }
+}
+
+public extension CommandEnvironment {
+  /// Run a menu item's command. `keyEvent` is the key-down that triggered it (nil for mouse clicks).
+  /// In Insert mode ⌘K (key code 40) is ignored so web apps keep their own ⌘K.
+  func performMenuCommand(_ id: CommandID, keyEvent: KeyEvent?) {
+    if id == .lazySearchCommands, keyboard.inInsertMode, keyEvent?.keyCode == 40 { return }
+    run(id, keyboardShortcut: keyEvent != nil)
+  }
+}

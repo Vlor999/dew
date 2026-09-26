@@ -1,0 +1,316 @@
+import AppKit
+import Foundation
+
+/// In-memory `CommandContext` for previews, snapshots and unit tests. It keeps a small but coherent model (workspaces,
+/// tabs, history) and records every action in `log`.
+@MainActor
+public final class PreviewCommandContext: CommandContext {
+  public var workspaces: [WorkspaceSummary]
+  public var archivedWorkspaces: [WorkspaceSummary] = []
+  public var currentWorkspaceID: UUID?
+  public var tabs: [TabSummary]
+  public var recentlyClosedTabs: [TabSummary] = []
+  public var primaryTabID: UUID?
+  public var secondaryTabID: UUID?
+  public var miniWindowTabID: UUID?
+  public var selectedTabIDs: [UUID] = []
+  public var hoveredTabID: UUID?
+  public var focusedArea: FocusArea = .primary
+  public var isEditableFocused = false
+  public var focusedPageHost: String?
+  public var chrome = ChromeState()
+  public var history: [HistoryEntry] = [] {
+    didSet { sortedHistory = history.sorted { $0.visitScore > $1.visitScore } }
+  }
+  private var sortedHistory: [HistoryEntry] = []
+  public var visits: [HistoryVisitEntry] = []
+  public var activeExtensions: [ExtensionSummary] = []
+  public var colorScheme: ColorSchemeSetting = .magic
+  public var notificationSetting: WebNotificationSetting = .all
+  public var boolPreferences: [AppPreference: Bool] = [.enableAutoHideTopbar: true, .enableAnimations: true, .enableNudges: true]
+  public var websiteData: [WebsiteDataRecord] = []
+  public var images: [URL: NSImage] = [:]
+
+  /// Every action, e.g. `"closeTab(<id>)"`, `"toast:Link copied"`.
+  public private(set) var log: [String] = []
+  public private(set) var toasts: [ToastRequest] = []
+  public private(set) var scripts: [(tabID: UUID, script: String)] = []
+  public var terminated = false
+  public var modalPresented = false
+
+  public init(workspaces: [WorkspaceSummary] = [], tabs: [TabSummary] = [], currentWorkspaceID: UUID? = nil, primaryTabID: UUID? = nil) {
+    self.workspaces = workspaces
+    self.tabs = tabs
+    self.currentWorkspaceID = currentWorkspaceID ?? workspaces.first?.id
+    self.primaryTabID = primaryTabID
+  }
+
+  /// A populated sample (3 workspaces, a handful of tabs, history) for previews and snapshots.
+  public static func sample() -> PreviewCommandContext {
+    let work = WorkspaceSummary(title: "Work", icon: "💼", tabCount: 3, lastAccessed: Date())
+    let personal = WorkspaceSummary(title: "Personal", icon: "🏠", tabCount: 2, lastAccessed: Date(timeIntervalSinceNow: -3600))
+    let research = WorkspaceSummary(title: "Research", icon: "r.circle.fill", tabCount: 1, lastAccessed: Date(timeIntervalSinceNow: -86400))
+    func tab(_ title: String, _ url: String, _ ws: WorkspaceSummary, accessed: TimeInterval, audio: Bool = false) -> TabSummary {
+      TabSummary(workspaceID: ws.id, title: title, url: URL(string: url), faviconURL: FaviconURL.forPage(URL(string: url)!), isPlayingAudio: audio,
+                 lastAccessed: Date(timeIntervalSinceNow: -accessed))
+    }
+    let tabs = [
+      tab("GitHub", "https://github.com", work, accessed: 10),
+      tab("Linear – Issues", "https://linear.app/team/issues", work, accessed: 600),
+      tab("Figma", "https://figma.com/files", work, accessed: 7200),
+      tab("YouTube – lo-fi beats", "https://youtube.com/watch?v=jfKfPfyJRdk", personal, accessed: 60, audio: true),
+      tab("The Verge", "https://theverge.com", personal, accessed: 5000),
+      tab("arXiv – Attention Is All You Need", "https://arxiv.org/abs/1706.03762", research, accessed: 90000),
+    ]
+    let context = PreviewCommandContext(workspaces: [work, personal, research], tabs: tabs, currentWorkspaceID: work.id, primaryTabID: tabs[0].id)
+    context.history = [
+      HistoryEntry(url: URL(string: "https://github.com")!, lastVisitTitle: "GitHub", visitScore: 4200, lastVisit: Date(), linkedTabIDs: [tabs[0].id]),
+      HistoryEntry(url: URL(string: "https://news.ycombinator.com")!, lastVisitTitle: "Hacker News", visitScore: 3100, lastVisit: Date()),
+      HistoryEntry(url: URL(string: "https://developer.apple.com/documentation/swiftui")!, lastVisitTitle: "SwiftUI | Apple Developer Documentation",
+                   visitScore: 1800, lastVisit: Date()),
+      HistoryEntry(url: URL(string: "https://www.google.com/search?q=swift+concurrency")!, lastVisitTitle: "swift concurrency - Google Search",
+                   visitScore: 300, lastVisit: Date()),
+    ]
+    return context
+  }
+
+  private func record(_ entry: String) { log.append(entry) }
+
+  // MARK: State
+
+  public func tab(_ id: UUID) -> TabSummary? {
+    tabs.first { $0.id == id } ?? recentlyClosedTabs.first { $0.id == id }
+  }
+
+  public func historyEntries() -> [HistoryEntry] { sortedHistory }
+  public func historyVisits() -> [HistoryVisitEntry] { visits.sorted { $0.visitDate > $1.visitDate } }
+  public func workspaceTopHits(_ workspaceID: UUID) -> [HistoryEntry] {
+    let workspaceTabs = tabs(inWorkspace: workspaceID)
+    let ids = Set(workspaceTabs.compactMap(\.historyEntryID))
+    let urls = Set(workspaceTabs.filter { $0.historyEntryID == nil }.compactMap(\.url))
+    return sortedHistory.filter { ids.contains($0.id) || (!urls.isEmpty && urls.contains($0.url)) }
+  }
+
+  // MARK: Pages
+
+  @discardableResult public func createTab(url: URL, options: TabOpenOptions) -> UUID? {
+    let tab = TabSummary(workspaceID: options.workspaceID ?? currentWorkspaceID, title: "", url: url, isInSideView: options.inSide,
+                         parentID: options.parentID, lastAccessed: Date(), isFreshNewPage: url.absoluteString.hasPrefix("dew://newpage"))
+    tabs.append(tab)
+    if options.switchToTab { if options.inSide { secondaryTabID = tab.id } else { primaryTabID = tab.id } }
+    record("createTab(\(url.absoluteString),side:\(options.inSide),last:\(options.createLast))")
+    return tab.id
+  }
+
+  public func navigate(tabID: UUID, to url: URL) {
+    if let i = tabs.firstIndex(where: { $0.id == tabID }) { tabs[i].url = url; tabs[i].isFreshNewPage = false }
+    record("navigate(\(tabID),\(url.absoluteString))")
+  }
+
+  @discardableResult public func newPage(inSide: Bool) -> UUID? {
+    record("newPage(side:\(inSide))")
+    return createTab(url: URL(string: "dew://newpage")!, options: TabOpenOptions(inSide: inSide, createLast: true))
+  }
+
+  public func goToTab(_ tabID: UUID) {
+    guard let tab = tab(tabID) else { return }
+    currentWorkspaceID = tab.workspaceID
+    if tab.isInSideView { secondaryTabID = tabID } else { primaryTabID = tabID }
+    record("goToTab(\(tabID))")
+  }
+
+  public func duplicateTab(_ tabID: UUID, inSide: Bool, switchToTab: Bool) { record("duplicateTab(\(tabID),side:\(inSide))") }
+  public func toggleTabInSideView(_ tabID: UUID) {
+    if let i = tabs.firstIndex(where: { $0.id == tabID }) { tabs[i].isInSideView.toggle() }
+    record("toggleTabInSideView(\(tabID))")
+  }
+
+  public func closeTab(_ tabID: UUID, source: ActionOrigin, stackUndo: Bool, userInitiated: Bool, canUndo: Bool) {
+    if let i = tabs.firstIndex(where: { $0.id == tabID }) {
+      var tab = tabs.remove(at: i)
+      tab.isPendingDeletion = true
+      tab.timeDeleted = Date()
+      recentlyClosedTabs.insert(tab, at: 0)
+    }
+    if primaryTabID == tabID { primaryTabID = nil }
+    if secondaryTabID == tabID { secondaryTabID = nil }
+    record("closeTab(\(tabID))")
+  }
+
+  public func renameTab(_ tabID: UUID, title: String) {
+    if let i = tabs.firstIndex(where: { $0.id == tabID }) { tabs[i].overriddenTitle = title.isEmpty ? nil : title }
+    record("renameTab(\(tabID),\(title))")
+  }
+  public func setTabLocked(_ tabIDs: [UUID], locked: Bool) {
+    for id in tabIDs { if let i = tabs.firstIndex(where: { $0.id == id }) { tabs[i].isLocked = locked } }
+    record("setTabLocked(\(tabIDs.count),\(locked))")
+  }
+  public func editLockedURL(_ tabID: UUID, urlString: String) { record("editLockedURL(\(tabID),\(urlString))") }
+  public func goBackToLockedURL(_ tabIDs: [UUID]) { record("goBackToLockedURL(\(tabIDs.count))") }
+  public func moveTab(_ tabID: UUID, toWorkspace workspaceID: UUID, stackUndo: Bool) {
+    if let i = tabs.firstIndex(where: { $0.id == tabID }) { tabs[i].workspaceID = workspaceID }
+    record("moveTab(\(tabID),\(workspaceID))")
+  }
+  public func moveTabUp(_ tabID: UUID) { record("moveTabUp(\(tabID))") }
+  public func moveTabDown(_ tabID: UUID) { record("moveTabDown(\(tabID))") }
+  public func makeSubtab(_ tabID: UUID) { record("makeSubtab(\(tabID))") }
+  public func removeSubtab(_ tabID: UUID) { record("removeSubtab(\(tabID))") }
+  public func goToNextTab(primary: Bool) { record("goToNextTab(primary:\(primary))") }
+  public func goToPreviousTab(primary: Bool) { record("goToPreviousTab(primary:\(primary))") }
+  public func goToPreviousLastAccessedTab(from tabID: UUID) { record("goToPreviousLastAccessedTab") }
+  public func goToNextLastAccessedTab(from tabID: UUID) { record("goToNextLastAccessedTab") }
+  public func freeTabs(inWorkspaces workspaceIDs: [UUID]) { record("freeTabs(\(workspaceIDs.count))") }
+
+  // MARK: Web content
+
+  public func reload(_ tabID: UUID, ignoringCache: Bool) { record("reload(\(tabID),ignoringCache:\(ignoringCache))") }
+  public func goBack(_ tabID: UUID) { record("goBack(\(tabID))") }
+  public func goForward(_ tabID: UUID) { record("goForward(\(tabID))") }
+  public func startFind(_ tabID: UUID) { record("startFind(\(tabID))") }
+  public func zoom(_ tabID: UUID, _ action: ZoomAction) { record("zoom(\(action))") }
+  public func setAudioMuted(_ tabID: UUID, muted: Bool) {
+    if let i = tabs.firstIndex(where: { $0.id == tabID }) { tabs[i].isAudioMuted = muted }
+    record("setAudioMuted(\(tabID),\(muted))")
+  }
+  public func togglePictureInPicture(_ tabID: UUID) { record("togglePictureInPicture(\(tabID))") }
+  public func showDevTools(_ tabID: UUID) { record("showDevTools(\(tabID))") }
+  public func printPage(_ tabID: UUID) { record("printPage(\(tabID))") }
+  public func evaluatePageScript(_ tabID: UUID, script: String, mainFrameOnly: Bool) {
+    scripts.append((tabID, script))
+    record("evaluatePageScript(\(tabID),mainFrameOnly:\(mainFrameOnly))")
+  }
+
+  // MARK: Workspaces
+
+  @discardableResult public func createWorkspace(title: String, icon: String, isPrivate: Bool, switchTo: Bool) -> UUID? {
+    let workspace = WorkspaceSummary(title: title, icon: icon, isPrivate: isPrivate, closesWhenEmpty: isPrivate, lastAccessed: Date())
+    workspaces.append(workspace)
+    if switchTo { currentWorkspaceID = workspace.id; primaryTabID = nil; secondaryTabID = nil }
+    record("createWorkspace(\(title),private:\(isPrivate))")
+    return workspace.id
+  }
+  @discardableResult public func openQuick() -> UUID? {
+    let quick = workspaces.first(where: \.isQuick) ?? {
+      let ws = WorkspaceSummary(id: Workspace.quickWorkspaceId, title: Workspace.quickTitle, icon: Workspace.quickIcon, isSpecial: true,
+                                lastAccessed: Date(), isQuick: true)
+      workspaces.append(ws)
+      return ws
+    }()
+    currentWorkspaceID = quick.id
+    record("openQuick")
+    return newPage(inSide: false)
+  }
+  public func startEditingWorkspace(_ workspaceID: UUID, attribute: WorkspaceEditAttribute) { record("startEditingWorkspace(\(attribute))") }
+  public func goToWorkspace(_ workspaceID: UUID) { currentWorkspaceID = workspaceID; record("goToWorkspace(\(workspaceID))") }
+  public func goToNextWorkspace() { record("goToNextWorkspace") }
+  public func goToPreviousWorkspace() { record("goToPreviousWorkspace") }
+  public func goToLastAccessedWorkspace() { record("goToLastAccessedWorkspace") }
+  public func moveWorkspaceUp(_ workspaceID: UUID) { record("moveWorkspaceUp") }
+  public func moveWorkspaceDown(_ workspaceID: UUID) { record("moveWorkspaceDown") }
+  public func archiveWorkspace(_ workspaceID: UUID) {
+    if let i = workspaces.firstIndex(where: { $0.id == workspaceID }) {
+      var workspace = workspaces.remove(at: i)
+      workspace.archivedAt = Date()
+      archivedWorkspaces.insert(workspace, at: 0)
+    }
+    record("archiveWorkspace(\(workspaceID))")
+  }
+  public func unarchiveWorkspace(_ workspaceID: UUID) {
+    if let i = archivedWorkspaces.firstIndex(where: { $0.id == workspaceID }) {
+      var workspace = archivedWorkspaces.remove(at: i)
+      workspace.archivedAt = nil
+      workspaces.append(workspace)
+    }
+    record("unarchiveWorkspace(\(workspaceID))")
+  }
+  public func deleteWorkspace(_ workspaceID: UUID, undoable: Bool) {
+    workspaces.removeAll { $0.id == workspaceID }
+    archivedWorkspaces.removeAll { $0.id == workspaceID }
+    record("deleteWorkspace(\(workspaceID))")
+  }
+  public func clearWorkspace(_ workspaceID: UUID) { record("clearWorkspace(\(workspaceID))") }
+
+  // MARK: Chrome
+
+  public func setLeftPanel(showing: Bool, floating: Bool) {
+    chrome.leftPanelShowing = showing
+    chrome.leftPanelFloating = floating
+    record("setLeftPanel(showing:\(showing),floating:\(floating))")
+  }
+  public func toggleSplitScreen() { chrome.rightPanelShowing.toggle(); record("toggleSplitScreen") }
+  public func toggleSideView(_ kind: SideViewKind) {
+    if chrome.sideView == kind && chrome.rightPanelShowing { chrome.rightPanelShowing = false } else { chrome.sideView = kind; chrome.rightPanelShowing = true }
+    record("toggleSideView(\(kind))")
+  }
+  private var focusModeCache: Bool?
+  /// Emulates `AppFocusState.setFocusMode` (sidebar cache/hide/restore, top bar hidden on exit).
+  public func setFocusMode(_ on: Bool) {
+    guard chrome.focusMode != on else { return }
+    chrome.focusMode = on
+    if on {
+      focusModeCache = chrome.leftPanelShowing && !chrome.leftPanelFloating
+      chrome.leftPanelShowing = false
+      chrome.leftPanelFloating = true
+    } else {
+      let cache = focusModeCache ?? false
+      focusModeCache = nil
+      chrome.leftPanelFloating = !cache
+      chrome.leftPanelShowing = cache
+      chrome.topBarShowing = false
+    }
+    record("setFocusMode(\(on))")
+  }
+  public func setTopBarShowing(_ showing: Bool) { chrome.topBarShowing = showing; record("setTopBarShowing(\(showing))") }
+  @discardableResult public func setKeyboardFocus(_ area: FocusArea) -> Bool {
+    focusedArea = area
+    record("setKeyboardFocus(\(area))")
+    return true
+  }
+  public func toggleFullScreen() { record("toggleFullScreen") }
+  public func setPoppedOut(_ tabID: UUID, _ poppedOut: Bool) {
+    if let i = tabs.firstIndex(where: { $0.id == tabID }) { tabs[i].isPoppedOut = poppedOut }
+    record("setPoppedOut(\(tabID),\(poppedOut))")
+  }
+  public func undo() { record("undo") }
+  public func showToast(_ toast: ToastRequest) { toasts.append(toast); record("toast:\(toast.title)") }
+  public func terminateApp() { terminated = true; record("terminateApp") }
+
+  // MARK: Preferences
+
+  public func boolPreference(_ key: AppPreference) -> Bool { boolPreferences[key] ?? false }
+  public func setBoolPreference(_ key: AppPreference, _ value: Bool) { boolPreferences[key] = value; record("setBoolPreference(\(key),\(value))") }
+
+  // MARK: Optional
+
+  public func image(for url: URL) async -> NSImage? { images[url] }
+  public func modalPresentationDidChange(isPresented: Bool) { modalPresented = isPresented; record("modalPresented(\(isPresented))") }
+  public func websiteDataRecords(workspaceID: UUID?) async -> [WebsiteDataRecord] { websiteData }
+  public func clearWebsiteData(domains: [String]?, workspaceID: UUID?) async {
+    if let domains { websiteData.removeAll { domains.contains($0.domain) } } else { websiteData = [] }
+    record("clearWebsiteData(\(domains?.count ?? -1))")
+  }
+  public func clearAllCookies() { record("clearAllCookies") }
+  public func clearHistory() { history = []; visits = []; record("clearHistory") }
+  public func toggleExtensionPopup(_ extensionID: String) { record("toggleExtensionPopup(\(extensionID))") }
+  public func importUnpackedExtension() { record("importUnpackedExtension") }
+  public func copyToPasteboard(_ string: String) { record("copy:\(string)") }
+  public func openURLExternally(_ url: URL) { record("openExternally(\(url.absoluteString))") }
+  public func performAIAction(_ action: AIAction, tabID: UUID?) { record("ai(\(action.rawValue))") }
+  public func performBackendAction(_ action: BackendAction) { record("backend(\(action.rawValue))") }
+  public func rewordPage(_ tabID: UUID?, prompt: String) { record("reword(\(tabID?.uuidString ?? "nil"),\(prompt))") }
+  /// Canned omnibox answers per extension id.
+  public var omniboxResults: [String: OmniboxResult] = [:]
+  public func omniboxSuggestions(extensionID: String, text: String) async -> OmniboxResult { omniboxResults[extensionID] ?? OmniboxResult() }
+  public func omniboxInputEntered(extensionID: String, text: String, currentTab: Bool, inSide: Bool) {
+    record("omnibox(\(extensionID),\(text),current:\(currentTab),side:\(inSide))")
+  }
+  public func startWalkthrough() { record("startWalkthrough") }
+  public func endWalkthrough() { record("endWalkthrough") }
+  public func handlePopup(_ popupID: UUID, action: PopupAction) { record("handlePopup(\(action))") }
+  public func overrideModeDidChange(_ on: Bool) { record("overrideMode(\(on))") }
+  public func insertModeDidChange(_ on: Bool, area: FocusArea) { record("insertMode(\(on),\(area))") }
+  public var isShowingUIModal = false
+  public var popupModalTabID: UUID?
+
+  public func clearLog() { log = []; toasts = []; scripts = [] }
+}

@@ -1,0 +1,201 @@
+import DewCore
+import SwiftUI
+
+/// The command bar card: 60 pt header with the icon, filter /
+/// tag chips, the 18 pt field with ghost completion and the modifier chips; then the sectioned list capped at 430 pt.
+struct LazySearchView: View {
+  @Environment(Palette.self) private var palette: Palette?
+  @Environment(\.commandImageCache) private var imageCache
+  private var theme: CommandTheme { CommandTheme(palette) }
+
+  let model: LazySearchModel
+  @State private var highlight = HighlightState()
+  @State private var contentHeight: CGFloat = 0
+
+  static let maxContentHeight: CGFloat = 430
+
+  // MARK: Colours
+
+  /// Old `computeHighlightColor`: active modifier colour, else the row's (grey for non-colour rows, fig for split-screen
+  /// twins, the favicon accent in Magic, else the palette accent).
+  private func highlightColor(for option: LazySearchOption?) -> Color {
+    let active = model.activeModifiers
+    if active.contains(.side) { return theme.accentAlt }
+    if active.contains(.here) { return theme.accentHereModifier }
+    guard let option else { return .primary }
+    guard option.colorOnHighlight else { return Color.secondary.opacity(0.5) }
+    if option.shiftOption { return .accentSide }
+    if theme.isMagic {
+      return option.icon.imageURL.flatMap { imageCache?.accentColor(for: $0) }?.monoChromeSafe ?? .primary
+    }
+    return theme.accent
+  }
+
+  // MARK: Body
+
+  var body: some View {
+    let options = model.flatOptions
+    let selectedColor = highlightColor(for: model.selectedOption)
+    VStack(alignment: .leading, spacing: 0) {
+      header(selectedColor: selectedColor, optionCount: options.count)
+      list
+        .frame(height: min(contentHeight, Self.maxContentHeight))
+      if model.filter == .history && !model.allMatchingHistoryFound {
+        HStack {
+          Spacer()
+          Button { model.incrementHistoryOptions() } label: { Text("View more…").foregroundColor(.secondary) }
+            .buttonStyle(.plain)
+          Spacer()
+        }
+        .padding(.bottom, 15)
+      }
+    }
+    .background(ModalGlassSurface())
+    .panelOverlay(showOverlay: true, cornerRadius: 14)
+    .onChange(of: model.env.keyboard.modifierLockGestureCount) { _, _ in
+      model.applyLockGesture(model.env.keyboard.lastLockGestureModifiers)
+    }
+    .onChange(of: model.openInSide) { _, _ in model.recompute() }
+    .onChange(of: model.openHere) { _, openHere in
+      model.env.modals.blurBackground = !openHere && model.env.context.primaryTab?.isNewPage == false
+    }
+  }
+
+  // MARK: Header
+
+  private var headerIcon: some View {
+    Group {
+      if model.filter == .history {
+        Image(systemName: "magnifyingglass").foregroundColor(.primary).font(.system(size: 20).weight(.medium))
+      } else if let icon = model.headerIcon {
+        IconGlyph(icon: icon, font: .system(size: 18).weight(.medium), size: 20)
+          .smoothCornerRadius(3)
+          .rotationEffect(.degrees(icon == .symbol("safari") ? -90 : 0))
+      } else {
+        Image(systemName: "magnifyingglass").foregroundColor(.primary).font(.system(size: 20).weight(.medium))
+      }
+    }
+    .frame(width: 25, alignment: .leading)
+    .padding(.leading, 4)
+  }
+
+  @ViewBuilder private var prefixChips: some View {
+    let filter = model.filter
+    let showsFilter = filter != nil && filter != .ai
+    if showsFilter || model.omniboxExtension != nil {
+      HStack(spacing: 10) {
+        if let filter, filter != .ai {
+          FilterChip(name: filter.chipName) { model.filter = nil }
+        }
+        if let ext = model.omniboxExtension {
+          FilterChip(name: ext.name) { model.setOmniboxExtension(nil) }
+        }
+      }
+    }
+  }
+
+  private func header(selectedColor: Color, optionCount: Int) -> some View {
+    let ghost = model.ghostText
+    let hint = model.ghostHint(fullText: ghost.typed + ghost.completion)
+    return HStack(spacing: 12) {
+      headerIcon
+      prefixChips
+      HStack(spacing: 10) {
+        NavigableTextField(
+          isCommandBar: true,
+          placeholder: model.placeholder,
+          text: Binding(get: { model.searchText }, set: { model.searchText = $0 }),
+          fontSize: 18,
+          fontWeight: .regular,
+          insertionColor: selectedColor,
+          options: .init(
+            numberOfOptions: optionCount,
+            highlightedIndex: Binding(get: { model.highlightedIndex }, set: { model.highlightedIndex = $0 }),
+            allowComplete: model.isGoToHighlighted,
+            autoCompleteSuggestions: model.autoCompleteSuggestions,
+            choose: { model.choose(at: $0) }),
+          replaceSearchText: ghost.completion.isEmpty ? nil : { model.acceptGhostCompletion() },
+          onSuggestionChange: { model.setAutocompleteSuggestion($0) },
+          cancel: { model.env.modals.clickOut(keyboardShortcut: true) },
+          disabled: model.disabled,
+          selectTextOnSubmit: true)
+        .background(alignment: .leading) {
+          Text("\(Text(verbatim: ghost.typed).foregroundColor(.clear))\(Text(verbatim: ghost.completion + (hint ?? "")).foregroundColor(Color.secondary.opacity(0.5)))")
+            .font(.system(size: 18))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .allowsHitTesting(false)
+        }
+        .clipped()
+
+        if !model.modifierChips.isEmpty {
+          HStack(spacing: 8) {
+            ForEach(model.modifierChips, id: \.rawValue) { modifier in
+              ModifierChip(modifier: modifier, locked: model.lockedModifiers.contains(modifier),
+                           pressed: model.pressedModifiers.contains(modifier)) { model.toggleLock(modifier) }
+            }
+          }
+          .padding(.trailing, 20)
+        }
+      }
+      .padding(.vertical, 3)
+      .padding(.leading, -5)
+    }
+    .frame(height: 60)
+    .padding(.leading, 20.5)
+  }
+
+  // MARK: List
+
+  private var list: some View {
+    let sections = model.sections
+    let lazy = model.flatOptions.count > 20
+    return ScrollViewReader { proxy in
+      ScrollView(.vertical, showsIndicators: false) {
+        Group {
+          if lazy {
+            LazyVStack(alignment: .leading, spacing: 0) { sectionViews(sections) }
+          } else {
+            VStack(alignment: .leading, spacing: 0) { sectionViews(sections) }
+          }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+      }
+      .onAppear { highlight.blockHoverBriefly() }
+      .onChange(of: model.highlightedIndex) { previous, index in
+        guard !highlight.byMouse else { highlight.byMouse = false; return }
+        let options = model.flatOptions
+        guard !options.isEmpty else { return }
+        let target = index > previous ? min(index + 1, options.count - 1) : max(index - 1, 0)
+        highlight.blockHoverBriefly()
+        proxy.scrollTo(options[target].id)
+      }
+    }
+  }
+
+  @ViewBuilder private func sectionViews(_ sections: [LazySearchSection]) -> some View {
+    let actionText = model.activeModifiers.actionDescription(actionVerb: model.selectedOption?.action.verb)
+    let highlighted = model.highlightedIndex
+    ForEach(Array(sections.enumerated()), id: \.element.id) { sectionIndex, section in
+      if !section.title.isEmpty {
+        LazySearchSectionHeader(title: section.title)
+      }
+      let offset = sections[..<sectionIndex].reduce(0) { $0 + $1.options.count }
+      ForEach(Array(section.options.enumerated()), id: \.element.id) { rowIndex, option in
+        let index = offset + rowIndex
+        let isHighlighted = index == highlighted
+        LazySearchRow(model: model, option: option, highlighted: isHighlighted,
+                      highlightColor: isHighlighted ? highlightColor(for: option) : .clear, actionText: isHighlighted ? actionText : "",
+                      highlight: highlight)
+          .id(option.id)
+          .onTapGesture { if !option.disabled { model.choose(at: index) } }
+          .onHover { hovering in
+            guard hovering, !highlight.blockHover, model.highlightedIndex != index else { return }
+            highlight.byMouse = true
+            model.highlightedIndex = index
+          }
+      }
+    }
+    Spacer().frame(height: sections.isEmpty ? 0 : 8)
+  }
+}

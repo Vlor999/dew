@@ -1,0 +1,377 @@
+import Foundation
+
+/// Builds the command-bar sections.
+@MainActor
+struct LazySearchOptionsBuilder {
+  let model: LazySearchModel
+
+  private var snapshot: LazySearchSnapshot { model.snapshot }
+  private var text: String { model.text }
+  private var openInSide: Bool { model.openInSide }
+
+  func build() -> [LazySearchSection] {
+    if let filter = model.filterValue, filter.hasSeparateStructure {
+      switch filter {
+      case .omnibox, .dataStore: return []
+      case .ai: return rewordSections()
+      case .history: return historySections()
+      case .newDocs: return newDocsSections()
+      case .command, .commandCategory: return paletteSections(filter)
+      }
+    }
+    return defaultSections()
+  }
+
+  // MARK: - Default mode
+
+  private func defaultSections() -> [LazySearchSection] {
+    let lowercased = text.lowercased()
+    let isBlank = lowercased.isEmpty
+    let walkthroughPages = snapshot.walkthroughOnPagesStep
+    var sections: [LazySearchSection] = []
+
+    if let omnibox = omniboxSection() { sections.append(omnibox) }
+
+
+    if !text.isEmpty {
+      if let goTo = goToText() { sections.append(goToSection(goTo)) }
+      sections.append(searchSection())
+    }
+
+    let topHits = self.topHits(isBlank: isBlank)
+    if !topHits.hits.isEmpty, !walkthroughPages {
+      sections.append(section(topHits.title, topHits.hits.map { topHitOption($0, section: topHits.title) }))
+    }
+
+    // Commands: up to 3, enabled first then by priority.
+    let terms = lowercased.split(separator: " ", omittingEmptySubsequences: true)
+    var commands = snapshot.commands.filter { $0.tokens.matches(terms) }
+    if !isBlank, !commands.isEmpty {
+      commands = LazySearchRanking.stableSorted(commands) { a, b in
+        (a.row.disabled ? 0 : 1, a.row.priority?.rawValue ?? 0) > (b.row.disabled ? 0 : 1, b.row.priority?.rawValue ?? 0)
+      }
+      sections.append(section("Commands", commands.prefix(3).map { commandOption($0, section: "Commands") }))
+    }
+
+    if lowercased.isEmpty || "search all dew commands".contains(lowercased) || commands.count > 3 {
+      sections.append(section("", [showAllCommandsOption()]))
+    }
+
+    if lowercased.isEmpty, !walkthroughPages, let media = activeMediaSection() { sections.append(media) }
+
+
+    let workspaces = matchingWorkspaces()
+    if !workspaces.isEmpty, !walkthroughPages {
+      sections.append(section("Workspaces", workspaces.map { workspaceOption($0, section: "Workspaces") }))
+    }
+
+    if isBlank, !walkthroughPages {
+      let others = snapshot.visibleWorkspaces.filter { $0.id != snapshot.currentWorkspaceID && $0.lastAccessed != nil }
+      if !others.isEmpty {
+        let recent = others.sorted { $0.lastAccessed! > $1.lastAccessed! }.prefix(3)
+        sections.append(section("Recent Workspaces", recent.map { workspace in
+          var option = workspaceOption(workspace, section: "Recent Workspaces")
+          option.subtitle = "– \(workspace.lastAccessed.map { RelativeTime.full($0, now: model.env.now()) } ?? "recent")"
+          return option
+        }))
+      }
+      let visibleIDs = Set(snapshot.visibleWorkspaces.map(\.id))
+      let recentTabs = (snapshot.tabs.filter { $0.workspaceID.map(visibleIDs.contains) ?? false } + snapshot.recentlyClosedTabs)
+        .filter { $0.id != snapshot.primaryTabID && $0.id != snapshot.secondaryTabID && $0.lastAccessed != nil }
+      if !recentTabs.isEmpty {
+        let recent = recentTabs.sorted { $0.lastAccessed! > $1.lastAccessed! }.prefix(3)
+        sections.append(section("Recent Pages", recent.map { recentPageOption($0) }))
+      }
+    }
+    return sections
+  }
+
+  private func section(_ title: String, _ options: [LazySearchOption]) -> LazySearchSection {
+    LazySearchSection(title: title, options: options)
+  }
+
+  /// "Go to" text: a known domain offered inline, a website, or a local path ending in "/".
+  private func goToText() -> String? {
+    if let suggestion = model.currentAutocompleteSuggestion, snapshot.domainSet.contains(suggestion) { return suggestion }
+    if URL.isWebsite(text) || (URL(string: text) != nil && text.hasSuffix("/")) { return text }
+    return nil
+  }
+
+  private func goToSection(_ urlString: String) -> LazySearchSection {
+    let websiteURL = urlString.components(separatedBy: "://").count == 1 ? "https://\(urlString)" : urlString
+    let url = URL(string: websiteURL)
+    let icon: IconSpec = url.map { .favicon(page: $0, fallback: "globe") } ?? .symbol("globe")
+    return section("Go to", [LazySearchOption(id: "Go to|\(urlString)", action: .goTo(urlString), title: urlString, icon: icon, url: url)])
+  }
+
+  private func searchSection() -> LazySearchSection {
+    let engine = snapshot.searchEngine
+    let icon: IconSpec
+    if case .custom = engine { icon = .symbol("magnifyingglass") } else { icon = engine.icon }
+    // (While the Search row is highlighted the model swaps in the inline suggestion — `LazySearchModel.recompute`.)
+    let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    var options = [LazySearchOption(
+      id: "Search|query", action: .search(query: query), title: query.isEmpty ? "Start typing" : query,
+      subtitle: "– on \(engine.name)", icon: icon, disabled: query.isEmpty)]
+    if model.omniboxExtension == nil {
+      for ext in snapshot.extensions where ext.omniboxKeyword != nil {
+        options.append(LazySearchOption(
+          id: "Search|omnibox:\(ext.id)", action: .optionFilter(.omnibox(extensionID: ext.id, name: ext.name)), title: query,
+          subtitle: "– on \(ext.name)", icon: ext.iconURL.map { .image($0, fallback: "magnifyingglass") } ?? .symbol("magnifyingglass")))
+      }
+    }
+    return section("Search", options)
+  }
+
+  private func omniboxSection() -> LazySearchSection? {
+    guard let ext = model.omniboxExtension else { return nil }
+    let icon: IconSpec = ext.iconURL.map { .image($0, fallback: "magnifyingglass") } ?? .symbol("magnifyingglass")
+    let result = model.omniboxResult
+    var options: [LazySearchOption] = result.suggestions.enumerated().map { index, suggestion in
+      var title = suggestion.content
+      var subtitle: String?
+      if ext.name == "Bookface" {
+        let components = suggestion.description.strip(prefix: "(").split(separator: ")", maxSplits: 1)
+        if components.count == 2 {
+          title = String(components[1]).trimmingCharacters(in: .whitespaces)
+          subtitle = "– " + String(components[0])
+        }
+      }
+      return LazySearchOption(id: "\(ext.name)|\(index)", action: .omnibox(extensionID: ext.id, name: ext.name, text: suggestion.content),
+                              title: title, subtitle: subtitle, icon: icon)
+    }
+    if let description = result.defaultDescription {
+      options.insert(LazySearchOption(id: "\(ext.name)|default", action: .omnibox(extensionID: ext.id, name: ext.name, text: text),
+                                      title: description, icon: icon), at: 0)
+    }
+    if options.count > 4, !model.showAllOmniboxResults {
+      options = Array(options.prefix(4))
+      options.append(LazySearchOption(id: "\(ext.name)|showAll", action: .optionFilter(.omnibox(extensionID: ext.id, name: ext.name)),
+                                      title: "Show all results", icon: .symbol("ellipsis"), style: .command))
+    }
+    return section(ext.name, options)
+  }
+
+  // MARK: Top hits
+
+  private func topHits(isBlank: Bool) -> (title: String, hits: [LazySearchSnapshot.TopHit]) {
+    let historyText = text.lowercased().trimmingCharacters(in: .whitespaces)
+
+    var hits: [LazySearchSnapshot.TopHit]
+    if historyText.isEmpty {
+      hits = snapshot.history.prefix(3).map { LazySearchSnapshot.TopHit(entry: $0, tab: nil, title: $0.displayTitle, url: $0.url) }
+    } else {
+      let terms = LazySearchRanking.topHitTerms(text)
+      let tabs = snapshot.tabCandidates
+      let history = snapshot.historyCandidates
+      let ranked = LazySearchRanking.rankCandidates(tabs: tabs, saved: [], history: history, searchTerms: terms)
+      hits = ranked.compactMap { snapshot.topHit(forKey: $0.key) }
+    }
+
+    if isBlank, let workspaceHits = workspaceTopHits(), workspaceHits.count > 1 {
+      hits = Array(workspaceHits.prefix(3))
+    }
+    return ("Top Hits", Array(hits.prefix(3)))
+  }
+
+  /// Current workspace's top hits (its visits grouped per item, by summed score) with the item's latest tab.
+  private func workspaceTopHits() -> [LazySearchSnapshot.TopHit]? {
+    guard snapshot.currentWorkspace != nil else { return nil }
+    return snapshot.currentWorkspaceTopHits.map { entry in
+      let tab = snapshot.linkedTab(of: entry)
+      return LazySearchSnapshot.TopHit(entry: entry, tab: tab, title: LazySearchSnapshot.title(tab: tab, entry: entry), url: entry.url)
+    }
+  }
+
+  private func topHitOption(_ hit: LazySearchSnapshot.TopHit, section: String) -> LazySearchOption {
+    var subtitle = ""
+    var subtitleIcon: IconSpec?
+    let tab = hit.tab
+    let pending = tab.map { $0.isPendingDeletion || snapshot.pendingTabIDs.contains($0.id) } ?? false
+    if let tab {
+      if let timeDeleted = tab.timeDeleted {
+        subtitle = "– done \(RelativeTime.full(timeDeleted, now: model.env.now())) "
+      } else if let workspace = tab.workspaceID.flatMap({ snapshot.workspaceByID[$0] }) {
+        if workspace.id == snapshot.currentWorkspaceID {
+          subtitle = "– already open here"
+        } else {
+          subtitle = "– already open in \(workspace.title)"
+          subtitleIcon = workspace.iconSpec
+        }
+      }
+      if tab.isPlayingAudio { subtitleIcon = .symbol(tab.isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill") }
+    }
+    return LazySearchOption(
+      id: "\(section)|\(tab.map { "tab:\($0.id.uuidString)" } ?? hit.url.absoluteString)",
+      action: .historyItem(url: hit.url, openTabID: tab?.id, pendingDeletion: pending),
+      secondaryAction: tab != nil ? .duplicate : nil, title: hit.title, subtitle: subtitle, subtitleIcon: subtitleIcon,
+      icon: Self.pageIcon(favicon: tab?.faviconURL ?? hit.entry?.faviconURL, page: hit.url),
+      url: hit.url)
+  }
+
+  // MARK: Rows
+
+  static func pageIcon(favicon: URL?, page: URL?) -> IconSpec {
+    if let favicon { return .image(favicon, fallback: "globe") }
+    if let page, page.host != nil { return .favicon(page: page, fallback: "globe") }
+    return .symbol("globe")
+  }
+
+  private func matchingWorkspaces() -> [WorkspaceSummary] {
+    let query = text.lowercased()
+    let visible = snapshot.visibleWorkspaces
+    if query.isEmpty { return Array(visible.prefix(3)) }
+    return Array(visible.filter { $0.title.lowercased().contains(query) }.prefix(3))
+  }
+
+  private func workspaceOption(_ workspace: WorkspaceSummary, section: String) -> LazySearchOption {
+    let count = workspace.tabCount
+    return LazySearchOption(
+      id: "\(section)|ws:\(workspace.id.uuidString)", action: .workspace(workspace.id), title: workspace.title,
+      subtitle: "– \(count > 0 ? "\(count) open" : "Zero") page".pluralize(count: count), icon: workspace.iconSpec)
+  }
+
+  private func activeMediaSection() -> LazySearchSection? {
+    let visibleIDs = Set(snapshot.visibleWorkspaces.map(\.id))
+    let playing = snapshot.tabs.filter { $0.isPlayingAudio && ($0.workspaceID.map(visibleIDs.contains) ?? false) }
+    guard !playing.isEmpty,
+          let mute = snapshot.commands.first(where: { $0.row.title == "Mute all pages currently playing audio" }) else { return nil }
+    var options = playing.map { tab in
+      LazySearchOption(
+        id: "Active Media|tab:\(tab.id.uuidString)", action: .tab(id: tab.id, pendingDeletion: tab.isPendingDeletion), secondaryAction: .duplicate,
+        title: tab.rowTitle, subtitle: tab.isAudioMuted ? "– muted" : "– currently playing",
+        subtitleIcon: .symbol(tab.isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"),
+        icon: Self.pageIcon(favicon: tab.faviconURL, page: tab.url), url: tab.url)
+    }
+    if playing.contains(where: { !$0.isAudioMuted }) { options.append(commandOption(mute, section: "Active Media")) }
+    return section("Active Media", options)
+  }
+
+  private func recentPageOption(_ tab: TabSummary) -> LazySearchOption {
+    let now = model.env.now()
+    let subtitle: String
+    var subtitleIcon: IconSpec?
+    let pending = tab.isPendingDeletion || snapshot.pendingTabIDs.contains(tab.id)
+    if let timeDeleted = tab.timeDeleted {
+      subtitle = "– done \(RelativeTime.full(timeDeleted, now: now)) "
+    } else {
+      var workspacePart = ""
+      if !pending {
+        let workspace = tab.workspaceID.flatMap { snapshot.workspaceByID[$0] }
+        workspacePart = "in \(workspace?.title ?? "")"
+        subtitleIcon = workspace?.iconSpec
+      }
+      subtitle = "– \(tab.lastAccessed.map { RelativeTime.full($0, now: now) } ?? "recently") \(workspacePart)"
+    }
+    return LazySearchOption(
+      id: "Recent Pages|tab:\(tab.id.uuidString)", action: .tab(id: tab.id, pendingDeletion: pending), secondaryAction: .duplicate,
+      title: tab.rowTitle, subtitle: subtitle, subtitleIcon: subtitleIcon, icon: Self.pageIcon(favicon: tab.faviconURL, page: tab.url),
+      url: tab.url)
+  }
+
+  private func commandOption(_ command: LazySearchSnapshot.CommandRowSnapshot, section: String) -> LazySearchOption {
+    let row = command.row
+    return LazySearchOption(
+      id: "\(section)|cmd:\(command.id.rawValue)", action: .command(command.id), title: row.title, subtitle: row.subtitle,
+      subtitleIcon: row.subtitleIcon, icon: row.icon, disabled: row.disabled, keycaps: command.keycaps.isEmpty ? nil : command.keycaps,
+      style: .command, newFeature: row.newFeature, shiftOption: row.shiftOption, category: row.category, priority: row.priority,
+      rightText: row.rightText)
+  }
+
+  /// Old `CommandLine.showMoreCommand`.
+  private func showAllCommandsOption() -> LazySearchOption {
+    LazySearchOption(id: "|showAllCommands", action: .optionFilter(.command), title: "Search all Dew Commands", icon: .symbol("ellipsis"),
+                     keycaps: ["command", "k"], style: .command)
+  }
+
+  // MARK: - Filters
+
+  private func paletteSections(_ filter: LazySearchFilter) -> [LazySearchSection] {
+    let lowercased = text.lowercased()
+    let terms = lowercased.split(separator: " ", omittingEmptySubsequences: true)
+    var matched = lowercased.isEmpty ? snapshot.commands : snapshot.commands.filter { $0.tokens.matches(terms) }
+    if case .commandCategory(let category) = filter { matched = matched.filter { $0.row.category == category } }
+    if openInSide { matched = matched.filter(\.row.shiftOption) }
+
+    var sections: [LazySearchSection] = []
+    if filter == .command {
+      let newFeatures = snapshot.commands.filter { $0.row.newFeature && (lowercased.isEmpty || $0.titleTokens.matches(terms)) }
+      if !newFeatures.isEmpty {
+        sections.append(section("New Features", newFeatures.filter { !openInSide || $0.row.shiftOption }
+          .map { commandOption($0, section: "New Features") }))
+      }
+    }
+    for category in CommandCategory.allCases {
+      let title = category.sectionTitle
+      let commands = matched.filter { $0.row.category == category }
+      if model.expandedCategories.contains(category) || filter == .commandCategory(category) {
+        sections.append(section(title, commands.map { commandOption($0, section: title) }))
+      } else if !commands.isEmpty {
+        var options = commands.prefix(commands.count < 5 ? commands.count : 4).map { commandOption($0, section: title) }
+        if commands.count >= 5 {
+          options.append(LazySearchOption(id: "\(title)|showMore", action: .optionFilter(.commandCategory(category)), title: "Show more",
+                                          icon: .symbol("ellipsis"), style: .command, category: category))
+        }
+        sections.append(section(title, options))
+      }
+    }
+    return sections
+  }
+
+  private func newDocsSections() -> [LazySearchSection] {
+    let lowercased = text.lowercased()
+    let terms = lowercased.split(separator: " ", omittingEmptySubsequences: true)
+    let matched = snapshot.commands.filter {
+      $0.row.category == .webAppActions && (lowercased.isEmpty || $0.tokens.matches(terms)) && $0.row.shiftOption == openInSide
+    }
+    var byCategory: [QuickCreateCommand.Category: [LazySearchSnapshot.CommandRowSnapshot]] = [:]
+    for command in matched {
+      let category = QuickCreateCommand.allCases.first { $0.commandTitle == command.row.title }?.category ?? .dew
+      byCategory[category, default: []].append(command)
+    }
+    return QuickCreateCommand.Category.allCases.compactMap { category in
+      guard let commands = byCategory[category], !commands.isEmpty else { return nil }
+      return section(category.title, commands.map { commandOption($0, section: category.title) })
+    }
+  }
+
+  private func historySections() -> [LazySearchSection] {
+    let (groups, allFound) = LazySearchRanking.groupHistoryVisits(model.visitInputList, matching: text, max: model.maxHistoryOptions)
+    model.setHistoryAllFound(allFound)
+    let visits = model.visitList
+    return groups.map { day, inputs in
+      let title = RelativeTime.format(day, omitTime: true)
+      return section(title, inputs.map { input in
+        let visit = visits[input.payload]
+        return LazySearchOption(
+          id: "\(title)|\(input.payload)", action: .historyVisit(url: visit.url), title: visit.title,
+          subtitle: "– \(RelativeTime.format(visit.visitDate, timeOnly: true))", icon: Self.pageIcon(favicon: visit.faviconURL, page: visit.url),
+          url: visit.url)
+      })
+    }
+  }
+
+  private func rewordSections() -> [LazySearchSection] {
+    let secondary = openInSide
+    let tab = secondary ? snapshot.secondaryTabID.flatMap { snapshot.tabByID[$0] } : snapshot.primaryTabID.flatMap { snapshot.tabByID[$0] }
+    let tabTitle = tab.map { $0.overriddenTitle ?? $0.title }
+    func row(_ section: String, _ prompt: String, title: String? = nil, subtitle: String? = nil, icon: IconSpec? = nil) -> LazySearchOption {
+      LazySearchOption(
+        id: "\(section)|\(title ?? "prompt")", action: .reword(prompt: prompt, inSide: secondary), title: title ?? "Reword this webpage: \(prompt)",
+        subtitle: subtitle, icon: icon ?? .custom("dew.sparkle.filled"), iconTint: .dewAgent, disabled: prompt.isEmpty, newFeature: true)
+    }
+    return [
+      section("Reword", [
+        row("Reword", text, title: text.isEmpty ? "Start typing" : nil,
+            subtitle: text.isEmpty ? nil : "– this will edit the content of \(tabTitle ?? "this webpage")"),
+        row("Reword", "shorter and simpler", title: "Make it simpler", icon: .symbol("👌")),
+      ]),
+      section("Translate", [
+        row("Translate", "in English", title: "Translate this page to English", icon: .symbol("🇬🇧")),
+        row("Translate", "in French", title: "Translate this page to French", icon: .symbol("🇫🇷")),
+        row("Translate", "in Spanish", title: "Translate this page to Spanish", icon: .symbol("🇪🇸")),
+        row("Translate", "in Hindi", title: "Translate this page to Hindi", icon: .symbol("🇮🇳")),
+      ]),
+    ]
+  }
+}

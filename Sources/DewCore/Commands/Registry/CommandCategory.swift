@@ -1,0 +1,65 @@
+import Foundation
+
+/// Command-bar category. Case order = section order in the palette and the cheat sheet.
+public enum CommandCategory: String, CaseIterable, Hashable, Sendable {
+  case workspaces, pages, customization, webNavigation, lazySearch, navigation, splitScreen, miniWindow, extensions
+  case shelves, advanced, help, migration, passwordsCredentials, settingsPrivacy
+  case webAppActions
+
+  public var sectionTitle: String {
+    switch self {
+    case .workspaces: return "Workspaces"
+    case .pages: return "Page"
+    case .customization: return "Customization"
+    case .webNavigation: return "Web Navigation"
+    case .lazySearch: return "Lazy Search"
+    case .splitScreen: return "Split Screen"
+    case .navigation: return "Navigation"
+    case .extensions: return "Extensions"
+    case .shelves: return "Shelves"
+    case .advanced: return "Advanced"
+    case .help: return "Help"
+    case .migration: return "Migration"
+    case .passwordsCredentials: return "Password Manager"
+    case .settingsPrivacy: return "Settings & Privacy"
+    case .webAppActions: return "Quick Actions"
+    case .miniWindow: return "Mini-window"
+    }
+  }
+}
+
+/// Command-bar ranking priority (`critical=4, high=3, medium=2, low=1`).
+public enum CommandPriority: Int, Comparable, Sendable {
+  case critical = 4, high = 3, medium = 2, low = 1
+  public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+}
+
+/// Icon description used by command rows, lazy-search options and modal rows.
+public enum IconSpec: Hashable, Sendable {
+  /// SF Symbol name, single emoji or single letter/number.
+  case symbol(String)
+  /// Custom asset symbol (e.g. `dew.sparkle.filled`).
+  case custom(String)
+  /// Favicon of a page (resolved with `FaviconURL.forPage`), falling back to an SF symbol.
+  case favicon(page: URL, fallback: String)
+  /// A remote image (favicon URL, extension icon…), falling back to an SF symbol.
+  case image(URL, fallback: String)
+  /// Keycaps, optionally "old → new" (About Shortcuts alert).
+  case shortcuts([String], changedTo: [String]?)
+
+  public var name: String {
+    switch self {
+    case .symbol(let s), .custom(let s): return s
+    case .favicon(let url, _), .image(let url, _): return url.absoluteString
+    case let .shortcuts(keys, changedTo): return keys.joined(separator: "+") + (changedTo.map { " -> " + $0.joined(separator: "+") } ?? "")
+    }
+  }
+
+  /// Symbol-like icons are drawn as glyphs (no corner radius), images get radius 3.
+  public var isIconLike: Bool {
+    switch self {
+    case .symbol, .custom, .shortcuts: return true
+    case .favicon, .image: return false
+    }
+  }
+}

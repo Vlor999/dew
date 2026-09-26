@@ -1,0 +1,394 @@
+import Foundation
+
+/// What to do with a key event.
+public enum KeyDispatch: Equatable, Sendable {
+  /// Deliver the event to the responder (web page / text field).
+  case passThrough
+  /// Swallow it (a Dew shortcut ran). The matching keyUp is swallowed too.
+  case consume
+  /// Swallow it and close the key window (⌘W in a non-main window: DevTools, sheets…).
+  case consumeAndCloseKeyWindow
+  /// Deliver a modified event instead (override-key pass-through in prefer-website mode).
+  case replace(KeyEvent)
+}
+
+/// The ordered keyboard pipeline (key down, key up, flags changed).
+///
+/// Two entry points see key-downs:
+/// - `handleKeyDown(_:snapshot:)` — **pre-dispatch**, from the NSEvent local monitor (before the web page).
+///   Layer-behind shortcuts are skipped here unless native UI has focus.
+/// - `handleUnconsumedKeyDown(_:snapshot:)` — **post-dispatch**, from the engine
+///   (`BrowserHandleDelegate.browser(_:handleKeyEvent:isPreDispatch: false)`) when the page did not consume the key.
+///   Runs the "second pass": any ⌘ shortcut and every layer-behind shortcut (old same-timestamp re-dispatch).
+@MainActor
+public final class KeyEventPipeline {
+  public let env: CommandEnvironment
+  public let translator: any KeyTranslating
+
+  private var context: any CommandContext { env.context }
+  private var keyboard: KeyboardModeState { env.keyboard }
+
+  private var lastKeyDownTimestamp: TimeInterval?
+  private var clearEventOnKeyUp: (keyCode: UInt16, modifiers: ShortcutModifiers)?
+  private var processShortcutOnKeyUp: (keyCode: UInt16, modifiers: ShortcutModifiers)?
+  private var storedBlockedPress: (keyCode: UInt16, modifiers: ShortcutModifiers, timestamp: TimeInterval)?
+  private var holdingQuit = false
+  private let quitTimer = DelayedAction()
+  private let longPressTimer = DelayedAction()
+  private let escapeUnfocus = DelayedAction()
+
+  /// Day formatter for the once-a-day "Shortcuts disabled" toast.
+  public var today: () -> String = {
+    let formatter = DateFormatter()
+    formatter.dateFormat = "yyyy-MM-dd"
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    return formatter.string(from: Date())
+  }
+
+  public init(env: CommandEnvironment, translator: any KeyTranslating) {
+    self.env = env
+    self.translator = translator
+  }
+
+  // MARK: - Key down (pre-dispatch)
+
+  public func handleKeyDown(_ event: KeyEvent, snapshot: KeyboardFocusSnapshot) -> KeyDispatch {
+    let keyCharacter = baseCharacter(event)
+    let flags = event.relevantModifiers
+
+    // 1. Non-app windows: ⌘W closes them; the HTML-fullscreen video window keeps the PiP shortcut.
+    if case .other(let fullscreenTabID) = snapshot.window {
+      if flags.contains(.command) && keyCharacter == "w" { return consumed(event, .consumeAndCloseKeyWindow) }
+      if let fullscreenTabID, let pip = env.shortcuts.displayShortcut(for: .togglePipInMainPage),
+         flags == pip.modifiers, keyCharacter == pip.key.character {
+        context.togglePictureInPicture(fullscreenTabID)
+        return consumed(event)
+      }
+      return .passThrough
+    }
+    if case .none = snapshot.window { return .passThrough }
+
+    // 2. Same event seen again (re-dispatched because the page didn't handle it): second pass.
+    if event.timestamp == lastKeyDownTimestamp {
+      return secondPass(event, snapshot: snapshot)
+    }
+    // 3.
+    lastKeyDownTimestamp = event.timestamp
+
+    // 4. Shortcut recording (remap UI): any key but Esc becomes the new shortcut.
+    if let recording = keyboard.recording {
+      if event.keyCode != KeyCode.escape {
+        let key = ShortcutKey.fromTranslated(keyCharacter ?? "_")
+        let modifiers = flags.subtracting(env.overrideFlag)
+        env.shortcuts.update(Shortcut(key, modifiers), replacing: recording.shortcut, for: recording.id)
+      }
+      keyboard.recording = nil
+      return consumed(event)
+    }
+
+    // 5. A key press ends a modifier long-press.
+    longPressTimer.cancel()
+
+    // 6. No shortcuts while typing in DevTools.
+    if snapshot.responder == .devTools { return .passThrough }
+
+    // 7. ⌘Q: hold (1 s) or double-tap to quit; auto-repeat swallowed.
+    if flags.subtracting(.option) == .command && keyCharacter == "q" {
+      return handleQuit(event)
+    }
+
+    // 8. Esc.
+    if event.keyCode == KeyCode.escape {
+      if let modal = env.modals.modal, !modal.isPopup {
+        env.modals.clickOut(keyboardShortcut: true)
+        return consumed(event)
+      }
+      if context.isSelectMode, env.shortcutMode(ignoreTextField: keyboard.inInsertMode, includePanelOverride: true, snapshot: snapshot) == .preferDew {
+        context.selectedTabIDs = []
+        return consumed(event)
+      }
+      if flags.contains(.command) {
+        if context.chrome.focusMode {
+          env.run(.focusMode, keyboardShortcut: true)
+        } else if keyboard.inInsertMode {
+          env.run(.exitInsertMode, keyboardShortcut: true)
+        }
+      } else if case .webContent(let area) = snapshot.responder, snapshot.editableFocused,
+                env.shortcutMode(ignoreTextField: true, snapshot: snapshot) == .preferDew {
+        // Esc leaves the page's text field (focus moves to the hidden focus sink) so single keys work again;
+        // the key still reaches the page.
+        scheduleEscapeUnfocus(area: area, snapshot: snapshot)
+      }
+      return .passThrough
+    }
+
+    // 9. Lazy Search field: only ⌥A (voice) and Space on an empty field (closes it) are shortcuts.
+    var overrideMapping: ShortcutMappingState?
+    if case .textField(true, let isEmpty) = snapshot.responder {
+      let eventShortcut = Shortcut(ShortcutKey.fromTranslated(keyCharacter ?? "_"), flags)
+      let voice = env.shortcuts.shortcuts(for: .toggleRecordingForAssistant).filter { !env.shortcuts.isDisabled($0) }
+      let space = env.shortcuts.shortcuts(for: .lazySearch).filter { !env.shortcuts.isDisabled($0) && $0 == Shortcut(.space) }
+      guard voice.contains(eventShortcut) || (isEmpty && space.contains(eventShortcut)) else { return .passThrough }
+      overrideMapping = env.guaranteedMappingState(snapshot)
+    }
+
+    // 10. ⌃H/J/K/L: move focus to main (⇧: split) web area first; the page's smooth scroller does the scrolling.
+    if flags.contains(.control), let character = keyCharacter, "jhkl".contains(character) {
+      guard env.strictMappingState(snapshot) == .app else { return .passThrough }
+      let target: FocusArea = flags.contains(.shift) ? .secondary : .primary
+      if context.focusedArea == target { return .passThrough }
+      context.setKeyboardFocus(target)
+      return context.focusedArea == target ? .passThrough : consumed(event)
+    }
+
+    // 11. ⌘; toggles focus main ↔ split (works regardless of the page, unless websites are preferred).
+    if keyCharacter == ";" && flags.contains(.command), env.currentShortcutMode != .preferWebsite {
+      env.run(.toggleFocus, keyboardShortcut: true)
+      return consumed(event)
+    }
+
+    // 12. ⌘A selects all pages in multi-select mode.
+    if env.strictMappingState(snapshot) == .app, flags.contains(.command), keyCharacter == "a" {
+      guard context.isSelectMode else { return .passThrough }
+      env.run(.selectAllPages, keyboardShortcut: true)
+      return consumed(event)
+    }
+
+    // 14. Main dispatch.
+    if let dispatch = mainDispatch(event, keyCharacter: keyCharacter, snapshot: snapshot, overrideMapping: overrideMapping) {
+      return dispatch
+    }
+
+    // 15. Extension `chrome.commands` shortcuts are dispatched by Chromium itself once the key reaches the page.
+
+    // 16. Override pass-through: holding the override key in prefer-website mode delivers the plain key to the page.
+    if env.currentShortcutMode == .preferWebsite, keyboard.overrideMode, let replacement = overridePassThrough(event), replacement != event {
+      return .replace(replacement)
+    }
+    return .passThrough
+  }
+
+  // MARK: - Key down (post-dispatch, engine)
+
+  /// The page didn't consume the key: run layer-behind / ⌘ shortcuts. Returns whether the app handled it.
+  public func handleUnconsumedKeyDown(_ event: KeyEvent, snapshot: KeyboardFocusSnapshot) -> Bool {
+    if case .other = snapshot.window { return false }
+    return secondPass(event, snapshot: snapshot) != .passThrough
+  }
+
+  private func secondPass(_ event: KeyEvent, snapshot: KeyboardFocusSnapshot) -> KeyDispatch {
+    let flags = event.relevantModifiers
+    let state = env.guaranteedMappingState(snapshot)
+    let mapping = env.shortcuts.mapping(for: state)
+    let pairs = mapping.pairs
+    let preferDew = env.currentShortcutMode == .preferDew
+    for character in [baseCharacter(event), event.characters?.first].compactMap({ $0 }) {
+      for pair in pairs {
+        let shortcut = pair.shortcut
+        // A page ignoring ⌘Z doesn't trigger Dew undo while the website is preferred.
+        guard preferDew || shortcut != Shortcut("z", .command) else { continue }
+        let shortcutFlags = shortcut.matchingModifiers(overrideFlag: env.overrideFlag)
+        guard shortcutFlags.contains(.command) || env.isLayerBehind(pair.id) || shortcut.layerBehind else { continue }
+        guard shortcutFlags == flags, character == shortcut.key.character else { continue }
+        env.run(pair.id, keyboardShortcut: true, eventCharacters: event.characters)
+        env.classicShortcutNudgeIfNeeded(for: shortcut)
+        return consumed(event)
+      }
+    }
+    return .passThrough
+  }
+
+  // MARK: - Main dispatch (step 14)
+
+  private func mainDispatch(_ event: KeyEvent, keyCharacter: Character?, snapshot: KeyboardFocusSnapshot,
+                            overrideMapping: ShortcutMappingState?) -> KeyDispatch? {
+    guard var eventCharacter = keyCharacter else { return nil }
+    let override = keyboard.overrideMode
+    if override {
+      // fn+↑/↓ arrive as PageUp/PageDown: match them as arrows.
+      if eventCharacter == "\u{0B}" { eventCharacter = "\u{1E}" } else if eventCharacter == "\u{0C}" { eventCharacter = "\u{1F}" }
+    }
+    let baseEventCharacter: Character? = event.characters?.first.map { character in
+      guard override else { return character }
+      if character == ShortcutKey.pageUp.character { return ShortcutKey.upArrow.character }
+      if character == ShortcutKey.pageDown.character { return ShortcutKey.downArrow.character }
+      return character
+    }
+    let eventFlags = event.relevantModifiers.subtracting(env.overrideFlag)
+    let isSingleKey = eventFlags.subtracting(.shift).isEmpty
+    guard let state = overrideMapping ?? env.strictMappingState(snapshot),
+          !isSingleKey || env.settings.settings.enableSingleKeyShortcuts else { return nil }
+
+    let shortcutsBlocked = env.shortcutMode(ignoreTextField: keyboard.inInsertMode, includePanelOverride: true, snapshot: snapshot) == .preferWebsite
+    let appChromeFocused = context.focusedArea == .app && snapshot.miniWindowTabID == nil
+    let pairs = env.shortcuts.mapping(for: state).pairs
+    for character in [eventCharacter, baseEventCharacter].compactMap({ $0 }) {
+      for pair in pairs {
+        let shortcut = pair.shortcut
+        guard shortcut.matchingModifiers(overrideFlag: env.overrideFlag) == eventFlags, character == shortcut.key.character else { continue }
+        let layerBehind = env.isLayerBehind(pair.id) || shortcut.layerBehind
+        guard overrideMapping != nil || !layerBehind || appChromeFocused else { continue }
+        if shortcutsBlocked && !env.isGlobal(pair.id) {
+          // Blocked: the key goes to the page; a quick second press shows "Shortcuts disabled" (on keyUp).
+          if !override { processShortcutOnKeyUp = (event.keyCode, event.modifiers) }
+          return nil
+        }
+        env.run(pair.id, keyboardShortcut: true, eventCharacters: event.characters)
+        env.classicShortcutNudgeIfNeeded(for: shortcut)
+        return consumed(event)
+      }
+    }
+    return nil
+  }
+
+  // MARK: - Key up
+
+  public func handleKeyUp(_ event: KeyEvent, snapshot: KeyboardFocusSnapshot) -> KeyDispatch {
+    if baseCharacter(event) == "q" { holdingQuit = false }
+
+    if let previous = clearEventOnKeyUp {
+      clearEventOnKeyUp = nil
+      if previous.keyCode == event.keyCode && previous.modifiers == event.modifiers { return .consume }
+    }
+
+    let isArrowKey = KeyCode.arrows.contains(event.keyCode) && event.modifiers.isDisjoint(with: ShortcutModifiers.flagsThatMatter.subtracting(.function))
+    if let blocked = processShortcutOnKeyUp, blocked.keyCode == event.keyCode, blocked.modifiers == event.modifiers, !isArrowKey {
+      if let stored = storedBlockedPress, stored.keyCode == event.keyCode, stored.modifiers == event.modifiers,
+         event.timestamp - stored.timestamp <= env.timing.blockedShortcutDoublePress {
+        showShortcutsDisabledToast()
+        storedBlockedPress = nil
+      } else {
+        storedBlockedPress = (event.keyCode, event.modifiers, event.timestamp)
+      }
+    } else {
+      storedBlockedPress = nil
+    }
+    processShortcutOnKeyUp = nil
+    return .passThrough
+  }
+
+  private func showShortcutsDisabledToast() {
+    let day = today()
+    guard env.settings.settings.shortcutsDisabledToastDay != day else { return }
+    env.settings.settings.shortcutsDisabledToastDay = day
+    context.showToast(ToastRequest(
+      id: "shortcutsDisabled-\(day)", title: "Shortcuts disabled",
+      subtitle: "Currently, \(env.currentShortcutMode == .preferDew ? "Dew" : "website") shortcuts are preferred.",
+      icon: "keyboard.fill", importance: .critical, sentiment: .negative, decaying: true,
+      shortcut: Shortcut(fake: "", env.overrideFlag), shortcutText: "Hold"))
+  }
+
+  // MARK: - Modifier flags
+
+  /// `flagsChanged`: override mode, modifier double-tap (0.3 s) and long-press (0.8 s) tracking.
+  public func handleFlagsChanged(_ rawModifiers: ShortcutModifiers, timestamp: TimeInterval) {
+    let flags = rawModifiers.intersection(.flagsThatMatter)
+    longPressTimer.cancel()
+    if keyboard.modifiersLongPressed { keyboard.modifiersLongPressed = false }
+
+    if !keyboard.inInsertMode {
+      env.setOverrideMode(flags.contains(env.overrideFlag))
+    }
+
+    var doubleTapped = false
+    if !flags.isEmpty, let last = keyboard.lastNonEmptyModifiers {
+      doubleTapped = last.flags == flags && abs(last.timestamp - timestamp) < env.timing.modifierDoubleTap
+    }
+    if !keyboard.currentModifiers.isEmpty {
+      keyboard.lastNonEmptyModifiers = (keyboard.currentModifiers, keyboard.currentModifiersTimestamp)
+    }
+    keyboard.currentModifiers = flags
+    keyboard.currentModifiersTimestamp = timestamp
+    keyboard.modifiersDoubleTapped = doubleTapped
+    updateLockGesture()
+
+    if !flags.isEmpty {
+      longPressTimer.schedule(after: env.timing.modifierLongPress) { [weak self] in
+        guard let self else { return }
+        self.keyboard.modifiersLongPressed = true
+        self.updateLockGesture()
+      }
+    }
+  }
+
+  /// Lazy Search modifier locking: evaluated on every
+  /// flags change and on the long-press edge; a double-tap *or* a long-press (not both) toggles the held modifiers' lock.
+  private func updateLockGesture() {
+    guard keyboard.modifiersDoubleTapped != keyboard.modifiersLongPressed else { return }
+    keyboard.lastLockGestureModifiers = keyboard.currentModifiers
+    keyboard.modifierLockGestureCount += 1
+  }
+
+  // MARK: - Helpers
+
+  private func baseCharacter(_ event: KeyEvent) -> Character? {
+    translator.baseCharacter(forKeyCode: event.keyCode, useABCLayout: env.shortcuts.layoutTable == nil)
+  }
+
+  /// Swallow the event and remember it so the matching keyUp is swallowed too (e.g. Space opening Lazy Search must not
+  /// let YouTube see the keyup and pause).
+  private func consumed(_ event: KeyEvent, _ dispatch: KeyDispatch = .consume) -> KeyDispatch {
+    clearEventOnKeyUp = (event.keyCode, event.modifiers)
+    return dispatch
+  }
+
+  private func handleQuit(_ event: KeyEvent) -> KeyDispatch {
+    guard !holdingQuit else { return .consume }
+    if env.modals.modal == .quitting || env.settings.settings.blockAccidentalQuitProtection {
+      quit()
+      return consumed(event)
+    }
+    env.modals.present(.quitting)
+    holdingQuit = true
+    quitTimer.schedule(after: env.timing.quitHold) { [weak self] in
+      guard let self else { return }
+      if self.holdingQuit { self.quit() }
+      if self.env.modals.modal == .quitting { self.env.modals.dismiss() }
+    }
+    return consumed(event)
+  }
+
+  private func quit() {
+    quitTimer.cancel()
+    (env.terminate ?? { [context] in context.terminateApp() })()
+  }
+
+  private func scheduleEscapeUnfocus(area: FocusArea, snapshot: KeyboardFocusSnapshot) {
+    let tabID = snapshot.miniWindowTabID ?? (area == .secondary ? context.secondaryTabID : context.primaryTabID)
+    guard let tabID else { return }
+    let isGoogleDocs = PageFocusScripts.isGoogleDocs(host: context.focusedPageHost)
+    escapeUnfocus.schedule(after: isGoogleDocs ? env.timing.escapeUnfocusGoogleDocsDelay : env.timing.escapeUnfocusDelay) { [weak self] in
+      self?.context.evaluatePageScript(tabID, script: PageFocusScripts.unfocus, mainFrameOnly: isGoogleDocs)
+    }
+  }
+
+  /// Old step 16: strip the override flag (fn: PageUp/PageDown/Home/End → arrows).
+  private func overridePassThrough(_ event: KeyEvent) -> KeyEvent? {
+    guard var characters = event.characters, var ignoring = event.charactersIgnoringModifiers else { return nil }
+    var modifiers = event.modifiers
+    var keyCode = event.keyCode
+    if env.settings.settings.overrideModifier == .function {
+      switch characters.first {
+      case ShortcutKey.pageDown.character?:
+        characters = String(ShortcutKey.downArrow.character); ignoring = characters; keyCode = KeyCode.downArrow
+      case ShortcutKey.pageUp.character?:
+        characters = String(ShortcutKey.upArrow.character); ignoring = characters; keyCode = KeyCode.upArrow
+      case ShortcutKey.home.character?:
+        characters = String(ShortcutKey.leftArrow.character); ignoring = characters; keyCode = KeyCode.leftArrow
+      case ShortcutKey.end.character?:
+        // Old code mapped "→" to "↑" with keyCode 124 (a typo); End → → is the evident intent.
+        characters = String(ShortcutKey.rightArrow.character); ignoring = characters; keyCode = KeyCode.rightArrow
+      default:
+        modifiers = modifiers.subtracting(.function)
+      }
+    } else {
+      modifiers = modifiers.subtracting(env.overrideFlag)
+    }
+    var replacement = event
+    replacement.characters = characters
+    replacement.charactersIgnoringModifiers = ignoring
+    replacement.modifiers = modifiers
+    replacement.keyCode = keyCode
+    return replacement
+  }
+}

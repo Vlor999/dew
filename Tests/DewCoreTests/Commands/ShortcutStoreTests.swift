@@ -1,0 +1,184 @@
+import XCTest
+@testable import DewCore
+
+@MainActor
+final class ShortcutStoreTests: XCTestCase {
+  private func makeStore(_ settings: CommandSettings = CommandSettings(), layoutID: String? = nil) -> (ShortcutStore, InMemorySettingsPersistence) {
+    let persistence = InMemorySettingsPersistence(settings)
+    let store = ShortcutStore(settings: CommandSettingsStore(persistence: persistence), remappableOrder: CommandRegistry.standard.remappableOrder,
+                              layoutID: layoutID)
+    return (store, persistence)
+  }
+
+  // MARK: Defaults
+
+  func testModernDefaultsTableSpotChecks() {
+    let (store, _) = makeStore()
+    XCTAssertEqual(store.shortcuts(for: .lazySearch), [Shortcut(.space), Shortcut("/")])
+    XCTAssertEqual(store.shortcuts(for: .doneMainPage), [Shortcut("d"), Shortcut("d", .command)])
+    XCTAssertEqual(store.shortcuts(for: .lazySearchCommands), [Shortcut("k", .command)])
+    XCTAssertEqual(store.shortcuts(for: .nextPage), [Shortcut(.downArrow), Shortcut("j")])
+    XCTAssertEqual(store.shortcuts(for: .goToWorkspace(0)), [Shortcut("1", .command)])
+    XCTAssertEqual(store.shortcuts(for: .goToWorkspace(8)), [Shortcut("9", .command)])
+    XCTAssertEqual(store.shortcuts(for: .reloadPage), [Shortcut("r", .command)])
+    XCTAssertEqual(store.shortcuts(for: .toggleLeftPanel), [Shortcut(.leftArrow, .command)])
+    XCTAssertEqual(store.shortcuts(for: .windowFullscreen), [Shortcut("f", [.command, .control])])
+    // Priority order: first entry is the inspector.
+    XCTAssertEqual(store.standardMapping.entries.first?.id, .showInspectorMain)
+  }
+
+  func testModernKeepsOnlyModernClassicAliasesAsLayerBehind() {
+    let (store, _) = makeStore()
+    let newPage = store.shortcuts(for: .newPage)
+    XCTAssertEqual(newPage, [Shortcut("t", .command)])
+    XCTAssertTrue(newPage[0].layerBehind)
+    XCTAssertEqual(store.shortcuts(for: .undoLastAction), [Shortcut("z"), Shortcut("z", .command)])
+    XCTAssertNil(store.standardMapping[.nextPageInActive], "⌃⇥ is Traditional-only")
+    XCTAssertEqual(store.shortcuts(for: .createPrivateWorkspace), [Shortcut("w", .control)])
+    XCTAssertEqual(store.shortcuts(for: .makeSubpage), [Shortcut(.rightArrow, .option), Shortcut(">", .shift)])
+  }
+
+  func testTraditionalAddsAllClassicShortcuts() {
+    var settings = CommandSettings()
+    settings.shortcutMappingMode = .traditional
+    let (store, _) = makeStore(settings)
+    XCTAssertEqual(store.shortcuts(for: .undoLastAction), [Shortcut("z"), Shortcut("t", [.command, .shift]), Shortcut("z", .command)])
+    XCTAssertEqual(store.shortcuts(for: .nextPageInActive), [Shortcut(.tab, .control), Shortcut("]", [.command, .shift])])
+    XCTAssertEqual(store.shortcuts(for: .createPrivateWorkspace), [Shortcut("w", .control), Shortcut("n", [.command, .shift])])
+  }
+
+  func testClassicTrapsAreAppendedToAppMappingOnly() {
+    let (store, _) = makeStore()
+    let trap = store.appMapping.entries.first { $0.id == CommandID("shift command t") }
+    XCTAssertNotNil(trap)
+    XCTAssertEqual(trap?.classicTrap?.command, .undoLastAction)
+    XCTAssertNil(store.standardMapping[CommandID("shift command t")])
+    // Traps come after every real command (first match wins).
+    let firstTrapIndex = store.appMapping.entries.firstIndex { $0.classicTrap != nil }!
+    XCTAssertTrue(store.appMapping.entries[..<firstTrapIndex].allSatisfy { $0.classicTrap == nil })
+    XCTAssertEqual(store.appMapping.entries[firstTrapIndex...].count, DefaultShortcuts.classic.count)
+  }
+
+  // MARK: Remapping
+
+  func testRemapPersistsAndMovesCommandToEnd() {
+    let (store, persistence) = makeStore()
+    store.update(Shortcut("u"), replacing: Shortcut("z"), for: .undoLastAction)
+    XCTAssertEqual(store.shortcuts(for: .undoLastAction), [Shortcut("u"), Shortcut("z", .command)])
+    XCTAssertEqual(store.standardMapping.entries.last?.id, .undoLastAction, "remapped commands move to the end of the priority order")
+    XCTAssertEqual(persistence.load()?.remappedCommands["undoLastAction"], [Shortcut("u"), Shortcut("z", .command)])
+    XCTAssertFalse(store.isDefault(.undoLastAction))
+    XCTAssertFalse(store.isDefaultMapping)
+    XCTAssertEqual(store.remappedCount, 1)
+
+    // A fresh store over the same persistence restores the remap.
+    let reloaded = ShortcutStore(settings: CommandSettingsStore(persistence: persistence), remappableOrder: CommandRegistry.standard.remappableOrder)
+    XCTAssertEqual(reloaded.shortcuts(for: .undoLastAction), [Shortcut("u"), Shortcut("z", .command)])
+  }
+
+  func testMultipleShortcutsAddClearAndReset() {
+    let (store, _) = makeStore()
+    store.update(Shortcut("n", [.command, .option]), replacing: nil, for: .renameMainPage)
+    store.update(Shortcut("e", [.command, .option]), replacing: nil, for: .renameMainPage)
+    XCTAssertEqual(store.shortcuts(for: .renameMainPage), [Shortcut("n", [.command, .option]), Shortcut("e", [.command, .option])])
+    XCTAssertEqual(store.displayShortcut(for: .renameMainPage), Shortcut("n", [.command, .option]))
+    store.clear(Shortcut("n", [.command, .option]), for: .renameMainPage)
+    XCTAssertEqual(store.shortcuts(for: .renameMainPage), [Shortcut("e", [.command, .option])])
+    store.resetToDefault(.renameMainPage)
+    XCTAssertEqual(store.shortcuts(for: .renameMainPage), [])
+    XCTAssertTrue(store.isDefaultMapping)
+  }
+
+  func testResetAll() {
+    let (store, persistence) = makeStore()
+    store.setShortcuts([Shortcut("q", .control)], for: .doneMainPage)
+    store.setShortcuts([], for: .lazySearch)
+    XCTAssertEqual(store.remappedCount, 2)
+    store.resetAll()
+    XCTAssertTrue(store.isDefaultMapping)
+    XCTAssertEqual(persistence.load()?.remappedCommands, [:])
+  }
+
+  func testNonRemappableCommandsIgnored() {
+    let (store, _) = makeStore()
+    store.setShortcuts([Shortcut("x", .command)], for: .newPage)
+    store.setShortcuts([Shortcut("x", .command)], for: .goToWorkspace(0))
+    XCTAssertEqual(store.shortcuts(for: .newPage), [Shortcut("t", .command)])
+    XCTAssertEqual(store.shortcuts(for: .goToWorkspace(0)), [Shortcut("1", .command)])
+    XCTAssertEqual(store.remappedCount, 0)
+  }
+
+  func testConflictDetection() {
+    let (store, _) = makeStore()
+    XCTAssertTrue(store.conflictingShortcuts.isEmpty, "defaults have no conflicts")
+    store.update(Shortcut("d"), replacing: Shortcut("w"), for: .createWorkspace)
+    XCTAssertEqual(store.conflictingShortcuts, [Shortcut("d"), Shortcut("d")])
+    XCTAssertEqual(store.conflictingCommandIDs, [.doneMainPage, .createWorkspace])
+    store.resetToDefault(.createWorkspace)
+    XCTAssertTrue(store.conflictingShortcuts.isEmpty)
+  }
+
+  func testSingleKeyShortcutsDisabledSkipsThemForDisplay() {
+    var settings = CommandSettings()
+    settings.shortcutMappingMode = .traditional
+    settings.enableSingleKeyShortcuts = false
+    let (store, _) = makeStore(settings)
+    XCTAssertTrue(store.isDisabled(Shortcut("d")))
+    XCTAssertTrue(store.isDisabled(Shortcut("d", .shift)))
+    XCTAssertFalse(store.isDisabled(Shortcut("d", .command)))
+    XCTAssertEqual(store.displayShortcut(for: .doneMainPage), Shortcut("d", .command))
+  }
+
+  // MARK: Derived mappings
+
+  func testPopupMappingBorrowsShortcuts() {
+    let (store, _) = makeStore()
+    XCTAssertEqual(store.popupMapping[.closePopup], [Shortcut("d"), Shortcut("d", .command)])
+    XCTAssertEqual(store.popupMapping[.sendPopupToSideView], [Shortcut(.rightArrow, .shift)])
+    XCTAssertEqual(store.popupMapping[.sendPopupToMiniWindow], [Shortcut("o", .option)])
+    XCTAssertEqual(store.popupMapping.count, 3)
+  }
+
+  func testMiniWindowMappingIsSubset() {
+    let (store, _) = makeStore()
+    let ids = Set(store.miniWindowMapping.ids)
+    XCTAssertTrue(ids.isSubset(of: DefaultShortcuts.miniWindowCommands))
+    XCTAssertTrue(ids.contains(.doneMainPage))
+    XCTAssertFalse(ids.contains(.lazySearch))
+  }
+
+  // MARK: Keyboard layouts
+
+  func testFrenchLayoutConvertsShortcutCharacters() {
+    let (store, _) = makeStore(layoutID: "com.apple.keylayout.French")
+    XCTAssertEqual(store.layoutTable?.layoutKeys, "french,belgian,azerty")
+    XCTAssertEqual(store.appMapping[.goToWorkspace(0)], [Shortcut("&", .command)])
+    XCTAssertEqual(store.appMapping[.lazySearch], [Shortcut(.space), Shortcut(":")])
+    XCTAssertEqual(store.appMapping[.goBack], [Shortcut("(")])
+    // The standard (display) mapping is unchanged.
+    XCTAssertEqual(store.standardMapping[.goToWorkspace(0)], [Shortcut("1", .command)])
+  }
+
+  func testNoTableForUSLayoutAndLayoutChangeRebuilds() {
+    let (store, _) = makeStore(layoutID: "com.apple.keylayout.US")
+    XCTAssertNil(store.layoutTable)
+    let revision = store.revision
+    store.setKeyboardLayout("com.apple.keylayout.German")
+    XCTAssertEqual(store.appMapping[.goBack], [Shortcut("5")])
+    XCTAssertGreaterThan(store.revision, revision)
+  }
+
+  func testCustomAlwaysTableOverrides() {
+    let custom = KeyboardLayouts.parseCustom(Data(#"{"always": {"d": "x"}}"#.utf8))
+    XCTAssertEqual(KeyboardLayouts.table(forLayoutID: "com.apple.keylayout.French", custom: custom)?.layoutKeys, "always")
+    XCTAssertEqual(KeyboardLayouts.table(forLayoutID: "com.apple.keylayout.Hangul-2Set")?.layoutKeys, "hangul")
+    XCTAssertNil(KeyboardLayouts.table(forLayoutID: "com.apple.keylayout.ABC"))
+  }
+
+  func testUSKeyLayoutTable() {
+    XCTAssertEqual(USKeyLayout.characters[2], "d")
+    XCTAssertEqual(USKeyLayout.keyCode(for: "d"), 2)
+    XCTAssertEqual(USKeyLayout.characters[49], " ")
+    XCTAssertEqual(USKeyLayout.eventCharacters(forKeyCode: 126), "\u{F700}")
+  }
+}

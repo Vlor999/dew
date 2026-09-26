@@ -1,0 +1,132 @@
+import Foundation
+
+/// What choosing a Lazy Search row does.
+public enum LazySearchAction: Equatable, Sendable {
+  case historyVisit(url: URL)
+  case historyItem(url: URL, openTabID: UUID?, pendingDeletion: Bool)
+  case tab(id: UUID, pendingDeletion: Bool)
+  case workspace(UUID)
+  case goTo(String)
+  case search(query: String)
+  case command(CommandID)
+  case optionFilter(LazySearchFilter)
+  /// Reword filter rows, targeting the split tab when ⇧ was active.
+  case reword(prompt: String, inSide: Bool)
+  /// `chrome.omnibox` suggestion of an extension.
+  case omnibox(extensionID: String, name: String, text: String)
+
+  /// Action text on the highlighted row.
+  public var verb: String {
+    switch self {
+    case .historyVisit: return "Go"
+    case .historyItem(_, let tabID, let pending): return tabID == nil ? "Go" : pending ? "Open" : "Jump"
+    case .tab: return "Jump"
+    case .workspace: return "Jump"
+    case .goTo: return "Go"
+    case .search: return "Search"
+    case .command, .reword: return "Run"
+    case .optionFilter: return "Filter"
+    case .omnibox(_, let name, _): return name
+    }
+  }
+
+  /// Analytics-style name.
+  public var name: String {
+    switch self {
+    case .historyVisit: return "historyVisit"
+    case .historyItem: return "historyItem"
+    case .tab: return "tab"
+    case .workspace: return "workspace"
+    case .goTo: return "goTo"
+    case .search: return "search"
+    case .command: return "command"
+    case .optionFilter: return "optionFilter"
+    case .reword: return "command"
+    case .omnibox: return "omnibox"
+    }
+  }
+}
+
+/// Icon colour override of a row.
+public enum IconTint: Sendable, Hashable {
+  /// Dew Agent purple.
+  case dewAgent
+}
+
+/// A row of the command bar.
+public struct LazySearchOption: Identifiable, Equatable, Sendable {
+  public enum Style: Sendable, Equatable {
+    /// Result rows: 15 pt keycaps, action text + secondary-action pill when highlighted.
+    case standard
+    /// Command rows: subtitle prefixed "– ", 18 pt keycaps, no action text.
+    case command
+    public var keycapSize: Double { self == .standard ? 15 : 18 }
+  }
+
+  /// Stable within a query (section + payload), so highlight and scrolling survive recomputation.
+  public var id: String
+  public var action: LazySearchAction
+  public var secondaryAction: LazySearchSecondaryAction?
+  public var title: String
+  public var subtitle: String?
+  public var subtitleIcon: IconSpec?
+  public var icon: IconSpec
+  public var iconTint: IconTint?
+  public var url: URL?
+  public var disabled: Bool
+  public var keycaps: [String]?
+  public var style: Style
+  public var newFeature: Bool
+  public var shiftOption: Bool
+  /// Command-palette category (command rows).
+  public var category: CommandCategory?
+  /// Highlight uses the accent colour (else `secondary 0.5`).
+  public var colorOnHighlight: Bool
+  public var priority: CommandPriority?
+  public var rightText: String?
+
+  public init(id: String, action: LazySearchAction, secondaryAction: LazySearchSecondaryAction? = nil, title: String, subtitle: String? = nil,
+              subtitleIcon: IconSpec? = nil, icon: IconSpec, iconTint: IconTint? = nil, url: URL? = nil,
+              disabled: Bool = false, keycaps: [String]? = nil, style: Style = .standard, newFeature: Bool = false, shiftOption: Bool = false,
+              category: CommandCategory? = nil, colorOnHighlight: Bool = true, priority: CommandPriority? = nil, rightText: String? = nil) {
+    self.id = id; self.action = action; self.secondaryAction = secondaryAction; self.title = title; self.subtitle = subtitle
+    self.subtitleIcon = subtitleIcon; self.icon = icon; self.iconTint = iconTint; self.url = url; self.disabled = disabled
+    self.keycaps = keycaps; self.style = style; self.newFeature = newFeature; self.shiftOption = shiftOption; self.category = category
+    self.colorOnHighlight = colorOnHighlight; self.priority = priority; self.rightText = rightText
+  }
+
+
+  /// Modifiers a row accepts.
+  public func allowedModifiers(hasTargetTab: Bool) -> LazySearchModifiers {
+    switch action {
+    case .historyVisit: return hasTargetTab ? [.side, .here] : [.side]
+    case .historyItem, .tab, .search, .goTo, .omnibox: return .all
+    case .workspace: return []
+    case .command, .reword: return [.side]
+    case .optionFilter(let filter): return filter == .ai ? [] : [.side]
+    }
+  }
+}
+
+public struct LazySearchSection: Identifiable, Equatable, Sendable {
+  public var id: String { title.isEmpty ? "untitled-\(options.first?.id ?? "")" : title }
+  public var title: String
+  public var options: [LazySearchOption]
+  public init(title: String, options: [LazySearchOption]) { self.title = title; self.options = options }
+}
+
+/// Text → URL for "Go to" / "Search".
+public enum SearchNavigation {
+  public static func url(for text: String, engine: SearchEngine, forceSearch: Bool) -> URL? {
+    var search = text
+    if URL.isWebsite(search) && !forceSearch {
+      let scheme = URL(string: search)?.scheme
+      if scheme == nil || scheme == "localhost" { search = "http://\(search)" }
+    } else if URL(string: search) != nil, search.hasSuffix("/") {
+      // Local path, used as is.
+    } else {
+      return engine.searchURL(for: search)
+    }
+    return URL(string: search)
+  }
+}

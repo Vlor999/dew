@@ -1,0 +1,137 @@
+import Foundation
+import Observation
+
+/// Hooks the modal state machine needs from the rest of the command system.
+@MainActor
+public protocol ModalCenterDelegate: AnyObject {
+  /// Lazy Search dismissal cleanup (fresh new pages, hidden special workspaces).
+  func modalCenterLazySearchClickOut(keyboardShortcut: Bool)
+  /// "Yes, close pop-up".
+  func modalCenterClosePopup()
+  /// Toggle an extension popup closed.
+  func modalCenterToggleExtensionPopup(_ extensionID: String)
+  /// Blur behind Lazy Search: only when not in Replace mode and the main page isn't a new page.
+  func modalCenterShouldBlur(for request: LazySearchRequest) -> Bool
+  func modalCenterDidChange(from oldValue: Modal?, to newValue: Modal?)
+}
+
+/// The single modal state: one `Modal?`, a fresh `modalID` per presentation (views use it as their
+/// identity so every presentation starts with fresh state) and the click-out/Esc rules.
+@MainActor
+@Observable
+public final class ModalCenter {
+  public private(set) var modal: Modal?
+  public private(set) var modalID = UUID()
+  public var blurBackground = false
+  public var showingInMiniWindow = false
+  /// Modal was opened with a keyboard shortcut (analytics / nudges only).
+  @ObservationIgnored public var keyboardShortcutModal: Bool?
+  @ObservationIgnored public weak var delegate: (any ModalCenterDelegate)?
+  @ObservationIgnored public var miniWindowTabID: () -> UUID? = { nil }
+
+  public init() {}
+
+  public var isPresented: Bool { modal != nil }
+
+  /// Present (replacing any current modal) or dismiss with `nil`.
+  public func present(_ newValue: Modal?, keyboardShortcut: Bool? = nil) {
+    let oldValue = modal
+    modalID = UUID()
+    modal = newValue
+    blurBackground = false
+    if case .lazySearch(let request) = newValue { blurBackground = delegate?.modalCenterShouldBlur(for: request) ?? false }
+    showingInMiniWindow = newValue?.canShowInMiniWindow(miniWindowTabID: miniWindowTabID()) ?? false
+    keyboardShortcutModal = nil
+    delegate?.modalCenterDidChange(from: oldValue, to: newValue)
+  }
+
+  public func dismiss() { present(nil) }
+
+  /// Presents immediately (replacing the current modal).
+  public func enqueue(_ modal: Modal) { present(modal) }
+
+  /// Toggle helper used by many commands: dismiss when `isSame(current)`, else present.
+  public func toggle(_ newValue: Modal, keyboardShortcut: Bool = false, isSame: (Modal) -> Bool) {
+    if let modal, isSame(modal) { dismiss() } else { present(newValue, keyboardShortcut: keyboardShortcut) }
+  }
+
+  /// Esc (`keyboardShortcut: true`) or backdrop click (`false`).
+  public func clickOut(keyboardShortcut: Bool) {
+    switch modal {
+    case .extensionPopup(let extensionID):
+      delegate?.modalCenterToggleExtensionPopup(extensionID)
+    case .popup(let tabID):
+      present(.sensitiveOperation(SensitiveOperation(
+        title: "Close pop-up?",
+        message: "Are you sure you want to close this pop-up?",
+        icon: nil,
+        buttons: [
+          ModalButton(title: "Yes, close pop-up", style: .mainAction) { [weak self] in self?.delegate?.modalCenterClosePopup() },
+          ModalButton(title: "Cancel", style: .cancelAction) { [weak self] in self?.present(.popup(tabID: tabID)) },
+        ])))
+    case .sensitiveOperation(let operation):
+      // Clicks do nothing; Esc runs the last enabled cancel action, else dismisses.
+      guard keyboardShortcut else { return }
+      if let cancel = operation.buttons.last(where: { $0.style == .cancelAction && $0.shortcutEnabled }) {
+        cancel.action()
+      } else {
+        dismiss()
+      }
+    case .modalAlert(let content, _):
+      guard keyboardShortcut else { dismiss(); return }
+      if let cancel = content.buttons.last(where: { $0.style == .cancelAction && $0.shortcutEnabled }) {
+        cancel.action()
+      } else {
+        dismiss()
+      }
+    case .displayCapturePermissionPrompt(_, _, let deny):
+      deny.action()
+      dismiss()
+    case .lazySearch:
+      delegate?.modalCenterLazySearchClickOut(keyboardShortcut: keyboardShortcut)
+      dismiss()
+    case .none:
+      break
+    default:
+      dismiss()
+    }
+  }
+}
+
+/// Modal widths and top offsets.
+public enum ModalLayout {
+  /// (width, height); `nil` = intrinsic. Widths are clamped to the window width by the host.
+  public static func dimensions(for modal: Modal?) -> (width: CGFloat?, height: CGFloat?) {
+    switch modal {
+    case .popup, .autoSyncPreferences: return (548, 548)
+    case .openOtherApp, .savePassword, .saveCardDetails, .addNewCreditCard, .installExtensionPrompt: return (350, nil)
+    case .displayCapturePermissionPrompt, .askForName: return (350, 350)
+    case .lazySearch: return (822, nil)
+    case .none, .extensionPopup, .spinner, .accountPreferences, .sensitiveOperation, .modalAlert: return (nil, nil)
+    case .archivedWorkspaces: return (840, nil)
+    case .proFallbackModal, .planUpdated, .workspaceInvite: return (432, nil)
+    default: return (548, nil)
+    }
+  }
+
+  /// Distance from the top of the window content (before adding the top-bar height).
+  public static func topOffset(for modal: Modal?, windowHeight height: CGFloat) -> CGFloat {
+    switch modal {
+    case .spinner: return 0
+    case .sensitiveOperation: return height * 0.5 - 350 / 2 - 40
+    case .popup, .autoSyncPreferences: return (height - 548) / 2
+    case .syncBrowserView, .preferencesList: return height * 0.2
+    case .lazySearch: return height * 0.26
+    case .accountPreferences: return height * 0.15
+    case .archivedWorkspaces: return max(0, height - 700) / 2
+    case .none, .extensionPopup: return 0
+    default: return height * 0.30
+    }
+  }
+
+  /// Every modal except the spinner is pushed down by the top-bar height.
+  public static func addsTopBarHeight(_ modal: Modal?) -> Bool {
+    if case .spinner = modal { return false }
+    return true
+  }
+}

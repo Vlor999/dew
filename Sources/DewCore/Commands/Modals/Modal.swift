@@ -1,0 +1,345 @@
+import Foundation
+
+/// Tabs a modal acts on: one tab, or the multi-select selection.
+public enum ModalTarget: Equatable, Hashable, Sendable {
+  case tab(UUID)
+  case selection([UUID])
+
+  public var tabIDs: [UUID] {
+    switch self {
+    case .tab(let id): return [id]
+    case .selection(let ids): return ids
+    }
+  }
+}
+
+/// Modal dialog button.
+public struct ModalButton: Identifiable {
+  /// Button roles/colours come from the design system (`ActionButtonStyle.Role`).
+  public typealias Style = ActionButtonStyle.Role
+
+  public var id = UUID()
+  public var title: String
+  public var icon: IconSpec?
+  /// Custom keycap hint (defaults: "return" for main, "esc" for cancel).
+  public var keyboardShortcuts: [String]
+  public var style: Style
+  /// ⏎/⎋ trigger this button (and it is the Esc target for click-out).
+  public var shortcutEnabled: Bool
+  public var action: @MainActor () -> Void
+
+  public init(title: String, icon: IconSpec? = nil, keyboardShortcuts: [String] = [], style: Style, shortcutEnabled: Bool = true,
+              action: @escaping @MainActor () -> Void) {
+    self.title = title; self.icon = icon; self.keyboardShortcuts = keyboardShortcuts; self.style = style
+    self.shortcutEnabled = shortcutEnabled; self.action = action
+  }
+
+  /// Runs the action, then `injected`.
+  public func injecting(_ injected: @escaping @MainActor () -> Void) -> ModalButton {
+    var copy = self
+    let original = action
+    copy.action = { original(); injected() }
+    return copy
+  }
+}
+
+/// Content of a `modalAlert` (equality by title).
+public struct ModalContent: Equatable {
+  public var title: String
+  public var icon: IconSpec?
+  public var text: String?
+  public var horizontalFlipIcon: Bool
+  public var buttons: [ModalButton]
+  public init(title: String, icon: IconSpec? = nil, text: String?, horizontalFlipIcon: Bool = false, buttons: [ModalButton] = []) {
+    self.title = title; self.icon = icon; self.text = text; self.horizontalFlipIcon = horizontalFlipIcon; self.buttons = buttons
+  }
+  public static func == (lhs: Self, rhs: Self) -> Bool { lhs.title == rhs.title }
+}
+
+/// A `sensitiveOperation` confirmation.
+public struct SensitiveOperation: Equatable {
+  public var title: String?
+  public var message: String
+  public var icon: IconSpec?
+  public var buttons: [ModalButton]
+  public var large: Bool
+  public init(title: String?, message: String, icon: IconSpec?, buttons: [ModalButton] = [], large: Bool = false) {
+    self.title = title; self.message = message; self.icon = icon; self.buttons = buttons; self.large = large
+  }
+  public static func == (lhs: Self, rhs: Self) -> Bool { lhs.title == rhs.title && lhs.message == rhs.message }
+}
+
+/// Parameters of a Lazy Search presentation.
+public struct LazySearchRequest: Equatable, Sendable {
+  public var text: String?
+  public var filter: LazySearchFilter?
+  public var modifiers: LazySearchModifiers?
+  public var createLastTab: Bool
+  public init(text: String? = nil, filter: LazySearchFilter? = nil, modifiers: LazySearchModifiers? = nil, createLastTab: Bool = false) {
+    self.text = text; self.filter = filter; self.modifiers = modifiers; self.createLastTab = createLastTab
+  }
+}
+
+public enum SpinnerReason: String, Sendable {
+  case syncing, migration, resetting, migratingLockedPages
+  public var text: String {
+    switch self {
+    case .syncing: return "Syncing Dew"
+    case .migration: return "Importing"
+    case .resetting: return "Freshening up"
+    case .migratingLockedPages: return "Organizing"
+    }
+  }
+  public var emoji: String {
+    switch self {
+    case .syncing: return "☁️"
+    case .migration: return "⏬"
+    case .resetting: return "🫧"
+    case .migratingLockedPages: return "🔓"
+    }
+  }
+}
+
+public enum DeleteWorkspaceSelection: Equatable, Sendable {
+  case single(workspaceID: UUID)
+  case multiple(workspacesCount: Int)
+}
+
+public enum CredentialsAction: String, Sendable { case copy = "Copy", fillPrimary = "Fill main page", fillSecondary = "Fill secondary page" }
+public enum ImportKind: Equatable, Sendable { case passwords }
+public enum MigrationImportType: String, Sendable { case bookmarks, cookies, history, extensions, session, passwords }
+
+/// Preferences modal tabs.
+/// The Settings window's tabs (settings redesign, 2026-10-30: 9 tabs, each family of settings in one place; Syncing
+/// became part of Account, Customize became General).
+public enum PreferencesCategory: Hashable, Sendable, CaseIterable {
+  case general, dewAgent, pagesAndLinks
+  case websiteSettings(WebsiteSection)
+  case passwordManager, profiles, shortcuts, account, advanced
+
+  public enum WebsiteSection: Hashable, Sendable { case settings, manageWebsiteData }
+
+  public static var allCases: [PreferencesCategory] {
+    [.general, .dewAgent, .pagesAndLinks, .websiteSettings(.settings), .passwordManager, .profiles, .shortcuts, .account, .advanced]
+  }
+
+  /// The tab Agent access is a sub-page of, with "Let agents control Dew": AI, or Advanced in a build without AI (which
+  /// has no AI tab).
+  public static var agentAccessHost: PreferencesCategory { DewExtras.hasPrivateFeatures ? .dewAgent : .advanced }
+
+  /// The tab Hindsight's group is on: AI, or Advanced in a build without AI.
+  public static var hindsightHost: PreferencesCategory { DewExtras.hasPrivateFeatures ? .dewAgent : .advanced }
+
+  public var name: String {
+    switch self {
+    case .general: return "General"
+    case .dewAgent: return "Dew Agent"
+    case .pagesAndLinks: return "Pages & Links"
+    case .websiteSettings: return "Websites"
+    case .passwordManager: return "Passwords"
+    case .profiles: return "Profiles"
+    case .shortcuts: return "Shortcuts"
+    case .account: return "Account"
+    case .advanced: return "Advanced"
+    }
+  }
+
+  public var icon: IconSpec {
+    switch self {
+    case .general: return .symbol("gearshape")
+    case .dewAgent: return .custom("dew.sparkle.filled")
+    case .pagesAndLinks: return .symbol("link")
+    case .websiteSettings: return .symbol("globe")
+    case .passwordManager: return .symbol("key")
+    case .profiles: return .symbol("person.2")
+    case .shortcuts: return .symbol("keyboard")
+    case .account: return .symbol("person.circle")
+    case .advanced: return .symbol("slider.horizontal.3")
+    }
+  }
+
+  /// Same tab regardless of the website sub-section (old quirk: Websites › Data doesn't highlight the tab is fixed here).
+  public func isSameTab(as other: PreferencesCategory) -> Bool {
+    switch (self, other) {
+    case (.websiteSettings, .websiteSettings): return true
+    default: return self == other
+    }
+  }
+}
+
+/// What Help's send sheet opens with: a problem or an idea, and where it came from. From the crash note ("Report it"),
+/// `crashReportPath` is that crash's report and it's ticked to go; from Help, Dew's last crash report from the past week
+/// is offered, unticked.
+public struct ReportRequest: Equatable, Sendable {
+  public var kind: DewReportKind
+  public var crashReportPath: String?
+  public var fromCrashNote: Bool
+
+  public init(kind: DewReportKind, crashReportPath: String? = nil, fromCrashNote: Bool = false) {
+    self.kind = kind; self.crashReportPath = crashReportPath; self.fromCrashNote = fromCrashNote
+  }
+}
+
+/// The page the shelf picker places (`Modal.shelfPicker`): the one a second ⌘S was pressed on.
+public struct ShelfPickerRequest: Equatable, Sendable {
+  public var url: URL
+  public var title: String
+  public init(url: URL, title: String) { self.url = url; self.title = title }
+}
+
+/// The single modal state. Tabs/workspaces are referenced by id.
+public enum Modal: Equatable {
+  case preferencesList
+  case lazySearch(LazySearchRequest)
+  case workspaceMoveView(ModalTarget)
+  case workspaceInvite(workspaceID: UUID)
+  case todoField(todoID: UUID?, url: URL?)
+  case modalAlert(ModalContent, large: Bool)
+  case downloadingUpdateModal(build: String)
+  case changePreferredColorScheme
+  case changeNotificationSetting
+  case autoSyncPreferences
+  case syncBrowserView(importTypes: [MigrationImportType]?)
+  case importView(ImportKind)
+  case chooseDefaultAdBlocker(source: ActionOrigin)
+  case chooseDefaultPasswordManager(source: ActionOrigin)
+  case help
+  case popup(tabID: UUID)
+  case openOtherApp(tabID: UUID?, url: URL, appName: String)
+  case spinner(SpinnerReason)
+  case changeSearchEngine
+  case editCustomSearchEngine
+  case planUpdated(plan: String)
+  case proFallbackModal
+  case clearTabs
+  case viewCredentials(host: String, username: String?, action: CredentialsAction)
+  case savePassword(host: String, username: String, password: String, editing: Bool)
+  case viewCardCredentials(action: CredentialsAction)
+  case addNewCreditCard
+  case saveCardDetails(cardNumber: String, expMonth: String, expYear: String, editing: Bool)
+  case sensitiveOperation(SensitiveOperation)
+  case extensionPopup(extensionID: String)
+  case extensionLauncher
+  case installExtensionPrompt(extensionName: String, icon: IconSpec, isTest: Bool)
+  case profileView
+  case renameTab(tabID: UUID)
+  case setSearchEngine(SearchEngine)
+  case displayCapturePermissionPrompt(host: String, share: ModalButton, deny: ModalButton)
+  case accountPreferences(PreferencesCategory?)
+  case editLockedUrl(tabID: UUID)
+  case askForName
+  case quitting
+  case archivedWorkspaces
+  case deleteWorkspace(DeleteWorkspaceSelection)
+  /// Help's send sheet: a problem or an idea, and what goes with it.
+  case report(ReportRequest)
+  /// Help › Your reports: the list, or one report and its thread.
+  case reports(number: Int?)
+
+  public static func == (lhs: Modal, rhs: Modal) -> Bool {
+    switch (lhs, rhs) {
+    case (.preferencesList, .preferencesList), (.changePreferredColorScheme, .changePreferredColorScheme),
+         (.changeNotificationSetting, .changeNotificationSetting), (.autoSyncPreferences, .autoSyncPreferences), (.help, .help),
+         (.changeSearchEngine, .changeSearchEngine), (.editCustomSearchEngine, .editCustomSearchEngine), (.proFallbackModal, .proFallbackModal),
+         (.clearTabs, .clearTabs), (.addNewCreditCard, .addNewCreditCard), (.extensionLauncher, .extensionLauncher), (.profileView, .profileView),
+         (.askForName, .askForName), (.quitting, .quitting), (.archivedWorkspaces, .archivedWorkspaces):
+      return true
+    case let (.lazySearch(a), .lazySearch(b)): return a == b
+    case let (.workspaceMoveView(a), .workspaceMoveView(b)): return a == b
+    case let (.workspaceInvite(a), .workspaceInvite(b)): return a == b
+    case let (.todoField(a1, a2), .todoField(b1, b2)): return a1 == b1 && a2 == b2
+    case let (.modalAlert(a, al), .modalAlert(b, bl)): return a == b && al == bl
+    case let (.downloadingUpdateModal(a), .downloadingUpdateModal(b)): return a == b
+    case let (.syncBrowserView(a), .syncBrowserView(b)): return a == b
+    case let (.importView(a), .importView(b)): return a == b
+    case let (.chooseDefaultAdBlocker(a), .chooseDefaultAdBlocker(b)), let (.chooseDefaultPasswordManager(a), .chooseDefaultPasswordManager(b)): return a == b
+    case let (.popup(a), .popup(b)): return a == b
+    case let (.openOtherApp(a1, a2, a3), .openOtherApp(b1, b2, b3)): return a1 == b1 && a2 == b2 && a3 == b3
+    case let (.spinner(a), .spinner(b)): return a == b
+    case let (.planUpdated(a), .planUpdated(b)): return a == b
+    case let (.viewCredentials(a1, a2, a3), .viewCredentials(b1, b2, b3)): return a1 == b1 && a2 == b2 && a3 == b3
+    case let (.savePassword(a1, a2, _, a4), .savePassword(b1, b2, _, b4)): return a1 == b1 && a2 == b2 && a4 == b4
+    case let (.viewCardCredentials(a), .viewCardCredentials(b)): return a == b
+    case let (.saveCardDetails(a1, _, _, a4), .saveCardDetails(b1, _, _, b4)): return a1 == b1 && a4 == b4
+    case let (.sensitiveOperation(a), .sensitiveOperation(b)): return a == b
+    case let (.extensionPopup(a), .extensionPopup(b)): return a == b
+    case let (.installExtensionPrompt(a, _, _), .installExtensionPrompt(b, _, _)): return a == b
+    case let (.renameTab(a), .renameTab(b)): return a == b
+    case let (.setSearchEngine(a), .setSearchEngine(b)): return a == b
+    case let (.displayCapturePermissionPrompt(a, _, _), .displayCapturePermissionPrompt(b, _, _)): return a == b
+    case let (.accountPreferences(a), .accountPreferences(b)): return a == b
+    case let (.editLockedUrl(a), .editLockedUrl(b)): return a == b
+    case let (.deleteWorkspace(a), .deleteWorkspace(b)): return a == b
+    case let (.report(a), .report(b)): return a == b
+    case let (.reports(a), .reports(b)): return a == b
+    default: return false
+    }
+  }
+
+  /// Screen name used by analytics / debugging.
+  public var screenName: String {
+    switch self {
+    case .preferencesList: return "Preferences List"
+    case .lazySearch: return "Lazy search"
+    case .workspaceMoveView: return "Workspace move"
+    case .workspaceInvite: return "Workspace invite"
+    case .todoField: return "Todo field"
+    case .modalAlert: return "Modal alert"
+    case .downloadingUpdateModal: return "Downloading update"
+    case .changePreferredColorScheme: return "Change preferred color scheme"
+    case .changeNotificationSetting: return "Notification settings"
+    case .autoSyncPreferences: return "Auto-sync preferences"
+    case .syncBrowserView: return "Sync browser"
+    case .importView: return "Import"
+    case .chooseDefaultAdBlocker: return "Choose default ad blocker"
+    case .chooseDefaultPasswordManager: return "Choose default password manager"
+    case .help: return "Help"
+    case .popup: return "Popup"
+    case .openOtherApp: return "Open other app"
+    case .spinner: return "Spinner"
+    case .changeSearchEngine: return "Search engine"
+    case .editCustomSearchEngine: return "Edit custom search engine"
+    case .planUpdated: return "Plan updated"
+    case .proFallbackModal: return "Pro fallback"
+    case .clearTabs: return "Clear tabs"
+    case .viewCredentials: return "View credentials"
+    case .savePassword: return "Save password to keychain"
+    case .viewCardCredentials: return "View card credentials"
+    case .addNewCreditCard: return "Add new credit card"
+    case .saveCardDetails: return "Save card to keychain"
+    case .sensitiveOperation: return "Sensitive operation"
+    case .extensionPopup: return "Extension popup"
+    case .extensionLauncher: return "Extension launcher"
+    case .installExtensionPrompt: return "Install extension prompt"
+    case .profileView: return "View profile"
+    case .renameTab: return "Rename tab"
+    case .setSearchEngine: return "Set search engine"
+    case .displayCapturePermissionPrompt: return "Request display capture permission"
+    case .accountPreferences: return "Account preferences"
+    case .editLockedUrl: return "Edit locked URL"
+    case .askForName: return "Ask for name"
+    case .quitting: return "Quitting"
+    case .archivedWorkspaces: return "Archived workspaces"
+    case .deleteWorkspace: return "Delete workspace"
+    case .report(let request): return request.kind == .idea ? "Suggest an idea" : "Report a problem"
+    case .reports: return "Your reports"
+    }
+  }
+
+  /// Cases that may render inside a pop-out mini-window (minus the per-target checks the caller performs
+  /// with `miniWindowTabID`).
+  public func canShowInMiniWindow(miniWindowTabID: UUID?) -> Bool {
+    guard let tabID = miniWindowTabID else { return false }
+    switch self {
+    case .modalAlert(let content, _):
+      return content.icon == .symbol("pip.exit") || content.icon == .symbol("mappin.and.ellipse")
+    case .popup, .openOtherApp, .viewCredentials, .savePassword, .saveCardDetails, .sensitiveOperation, .extensionPopup, .extensionLauncher,
+         .displayCapturePermissionPrompt, .quitting, .installExtensionPrompt, .spinner:
+      return true
+    default: return false
+    }
+  }
+
+  public var isLazySearch: Bool { if case .lazySearch = self { return true }; return false }
+  public var isPopup: Bool { if case .popup = self { return true }; return false }
+}

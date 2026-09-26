@@ -1,0 +1,182 @@
+import Foundation
+import Observation
+
+/// Shortcut mappings: defaults (Modern/Traditional), per-command remaps (persisted by command id), keyboard-layout
+/// conversion and the classic-shortcut traps. Old `Shortcuts` enum, minus globals.
+@MainActor
+@Observable
+public final class ShortcutStore {
+  @ObservationIgnored public let settings: CommandSettingsStore
+  /// Remappable command ids in registry order (commands with a persisted id and a command-bar row).
+  @ObservationIgnored public let remappableOrder: [CommandID]
+  @ObservationIgnored public let remappableIDs: Set<CommandID>
+
+  /// Default mapping with remaps applied; remapped commands are removed and re-appended (they move to the end).
+  public private(set) var standardMapping: ShortcutMapping = ShortcutMapping()
+  /// Standard mapping converted through the keyboard-layout table, plus the classic traps. What the dispatcher uses.
+  public private(set) var appMapping: ShortcutMapping = ShortcutMapping()
+  /// Layout table in effect (`nil` → physical US/ABC positions are matched).
+  public private(set) var layoutTable: KeyboardLayoutTable?
+  public private(set) var layoutID: String?
+  @ObservationIgnored public var customLayoutTables: [KeyboardLayoutTable] = []
+
+  /// Bumped on every mapping change (menus rebuild their key equivalents).
+  public private(set) var revision = 0
+
+  public init(settings: CommandSettingsStore, remappableOrder: [CommandID], layoutID: String? = nil) {
+    self.settings = settings
+    self.remappableOrder = remappableOrder
+    self.remappableIDs = Set(remappableOrder)
+    self.layoutID = layoutID
+    rebuild()
+  }
+
+  public var mappingMode: ShortcutMappingMode { settings.settings.shortcutMappingMode }
+
+  public var defaultStandardMapping: ShortcutMapping { DefaultShortcuts.defaults(for: mappingMode) }
+
+  // MARK: Queries
+
+  public func shortcuts(for id: CommandID) -> [Shortcut] { standardMapping[id] ?? [] }
+
+  /// Single-key shortcuts are disabled when "Allow single key shortcuts" is off.
+  public func isDisabled(_ shortcut: Shortcut) -> Bool {
+    !settings.settings.enableSingleKeyShortcuts && shortcut.isSingleKey
+  }
+
+  /// The shortcut shown in tooltips, rows and menus: first non-disabled one.
+  public func displayShortcut(for id: CommandID) -> Shortcut? {
+    shortcuts(for: id).first { !isDisabled($0) }
+  }
+
+  public func isDefault(_ id: CommandID) -> Bool {
+    (defaultStandardMapping[id] ?? []) == (standardMapping[id] ?? [])
+  }
+
+  public var isDefaultMapping: Bool { standardMapping == defaultStandardMapping }
+
+  public var remappedCount: Int { settings.settings.remappedCommands.count }
+
+  /// Shortcuts appearing more than once across the standard mapping (each occurrence listed).
+  public var conflictingShortcuts: [Shortcut] {
+    let all = standardMapping.entries.flatMap(\.shortcuts)
+    var seen = Set<Shortcut>()
+    var conflicting = Set<Shortcut>()
+    for shortcut in all where !seen.insert(shortcut).inserted { conflicting.insert(shortcut) }
+    return all.filter { conflicting.contains($0) }
+  }
+
+  /// Commands whose shortcuts conflict with another command's.
+  public var conflictingCommandIDs: Set<CommandID> {
+    let conflicting = Set(conflictingShortcuts)
+    return Set(standardMapping.entries.filter { $0.shortcuts.contains { conflicting.contains($0) } }.map(\.id))
+  }
+
+  /// Popup-modal mapping: 3 commands borrowing other commands' shortcuts.
+  public var popupMapping: ShortcutMapping {
+    var mapping = ShortcutMapping()
+    for (popupCommand, source) in DefaultShortcuts.popupBorrowing {
+      if let shortcuts = standardMapping[source] { mapping.set(shortcuts, for: popupCommand) }
+    }
+    return mapping
+  }
+
+  /// Pop-out mini-window mapping (subset of the standard mapping).
+  public var miniWindowMapping: ShortcutMapping {
+    standardMapping.filter { DefaultShortcuts.miniWindowCommands.contains($0.id) }
+  }
+
+  public func mapping(for state: ShortcutMappingState) -> ShortcutMapping {
+    switch state {
+    case .app: return appMapping
+    case .popup: return popupMapping
+    case .popout: return miniWindowMapping
+    }
+  }
+
+  /// The Modern-mode classic alias entry matching a shortcut (for the "Next time, try the Dew way!" nudge).
+  public func modernClassicAlias(for shortcut: Shortcut) -> ClassicShortcut? {
+    guard mappingMode == .modern else { return nil }
+    return DefaultShortcuts.classic.first { $0.shortcut == shortcut && $0.availableInModernMapping }
+  }
+
+  // MARK: Remapping
+
+  /// Replace `oldShortcut` (or append when nil / not found) — recording a shortcut in the remap UI.
+  public func update(_ shortcut: Shortcut, replacing oldShortcut: Shortcut?, for id: CommandID) {
+    guard remappableIDs.contains(id) else { return }
+    var shortcuts = standardMapping[id] ?? []
+    if let oldShortcut, let index = shortcuts.firstIndex(of: oldShortcut) {
+      shortcuts[index] = shortcut
+    } else {
+      shortcuts.append(shortcut)
+    }
+    persistRemap(shortcuts, for: id)
+  }
+
+  /// Replace all shortcuts of a command.
+  public func setShortcuts(_ shortcuts: [Shortcut], for id: CommandID) {
+    guard remappableIDs.contains(id) else { return }
+    persistRemap(shortcuts, for: id)
+  }
+
+  public func clear(_ shortcut: Shortcut, for id: CommandID) {
+    guard remappableIDs.contains(id), var shortcuts = standardMapping[id], let index = shortcuts.firstIndex(of: shortcut) else { return }
+    shortcuts.remove(at: index)
+    persistRemap(shortcuts, for: id)
+  }
+
+  public func resetToDefault(_ id: CommandID) {
+    settings.settings.remappedCommands.removeValue(forKey: id.rawValue)
+    rebuild()
+  }
+
+  public func resetAll() {
+    settings.settings.remappedCommands = [:]
+    rebuild()
+  }
+
+  private func persistRemap(_ shortcuts: [Shortcut], for id: CommandID) {
+    settings.settings.remappedCommands[id.rawValue] = shortcuts
+    rebuild()
+  }
+
+  // MARK: Layout
+
+  /// Call when the keyboard input source changes.
+  public func setKeyboardLayout(_ layoutID: String?) {
+    guard layoutID != self.layoutID else { return }
+    self.layoutID = layoutID
+    rebuild()
+  }
+
+  // MARK: Build
+
+  /// Recompute standard + app mappings (after pref/remap/layout changes).
+  public func rebuild() {
+    var mapping = defaultStandardMapping
+    // Remaps in registry order: remove and re-append (moves remapped commands to the end of the priority order).
+    let remaps = settings.settings.remappedCommands
+    for id in remappableOrder {
+      guard let shortcuts = remaps[id.rawValue] else { continue }
+      mapping.remove(id)
+      mapping.set(shortcuts, for: id)
+    }
+    standardMapping = mapping
+    layoutTable = KeyboardLayouts.table(forLayoutID: layoutID, custom: customLayoutTables)
+
+    var app = standardMapping
+    if let table = layoutTable {
+      app = app.mapShortcuts { shortcut in
+        let converted = table.convert(shortcut.key)
+        guard converted != shortcut.key else { return shortcut }
+        return Shortcut(converted, shortcut.modifiers, layerBehind: shortcut.layerBehind)
+      }
+    }
+    for classic in DefaultShortcuts.classic {
+      app.add(ShortcutMapping.Entry(id: classic.trapID, shortcuts: [classic.shortcut], classicTrap: classic))
+    }
+    appMapping = app
+    revision += 1
+  }
+}

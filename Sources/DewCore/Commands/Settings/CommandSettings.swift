@@ -1,0 +1,100 @@
+import Foundation
+import Observation
+
+/// Preferences owned by the command/keyboard/search subsystem. Persisted as one JSON file (in the user data
+/// directory, so `--user-data-dir` isolates test runs). Missing keys decode to the defaults.
+public struct CommandSettings: Codable, Equatable, Sendable {
+  public var shortcutMappingMode: ShortcutMappingMode = .modern
+  public var enableSingleKeyShortcuts = true
+  public var mergeEnterAndExitFocusMode = true
+  public var shortcutPreference: ShortcutModePreference = .preferWebsiteInFocusMode
+  public var overrideModifier: OverrideModifier = .function
+  /// Old name kept: `true` = quit protection OFF.
+  public var blockAccidentalQuitProtection = false
+  public var preferredSearchEngine: SearchEngine = .google
+  /// "Blur Background behind the Lazy Search" (feature flag, default off).
+  public var allowBlurBehindModals = false
+  /// Cheat sheet "Expert Mode".
+  public var expertMode = false
+  /// Remaps keyed by persisted command id.
+  public var remappedCommands: [String: [Shortcut]] = [:]
+  /// Day (yyyy-MM-dd) the "Shortcuts disabled" toast was last shown (at most once per day).
+  public var shortcutsDisabledToastDay: String?
+
+  public init() {}
+
+  enum CodingKeys: String, CodingKey {
+    case shortcutMappingMode, enableSingleKeyShortcuts, mergeEnterAndExitFocusMode, shortcutPreference, overrideModifier
+    case blockAccidentalQuitProtection, preferredSearchEngine, allowBlurBehindModals, expertMode
+    case remappedCommands, shortcutsDisabledToastDay
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let d = CommandSettings()
+    shortcutMappingMode = (try? c.decodeIfPresent(ShortcutMappingMode.self, forKey: .shortcutMappingMode)) ?? d.shortcutMappingMode
+    enableSingleKeyShortcuts = (try? c.decodeIfPresent(Bool.self, forKey: .enableSingleKeyShortcuts)) ?? d.enableSingleKeyShortcuts
+    mergeEnterAndExitFocusMode = (try? c.decodeIfPresent(Bool.self, forKey: .mergeEnterAndExitFocusMode)) ?? d.mergeEnterAndExitFocusMode
+    shortcutPreference = (try? c.decodeIfPresent(ShortcutModePreference.self, forKey: .shortcutPreference)) ?? d.shortcutPreference
+    overrideModifier = (try? c.decodeIfPresent(OverrideModifier.self, forKey: .overrideModifier)) ?? d.overrideModifier
+    blockAccidentalQuitProtection = (try? c.decodeIfPresent(Bool.self, forKey: .blockAccidentalQuitProtection)) ?? d.blockAccidentalQuitProtection
+    preferredSearchEngine = (try? c.decodeIfPresent(SearchEngine.self, forKey: .preferredSearchEngine)) ?? d.preferredSearchEngine
+    allowBlurBehindModals = (try? c.decodeIfPresent(Bool.self, forKey: .allowBlurBehindModals)) ?? d.allowBlurBehindModals
+    expertMode = (try? c.decodeIfPresent(Bool.self, forKey: .expertMode)) ?? d.expertMode
+    remappedCommands = (try? c.decodeIfPresent([String: [Shortcut]].self, forKey: .remappedCommands)) ?? d.remappedCommands
+    shortcutsDisabledToastDay = try? c.decodeIfPresent(String.self, forKey: .shortcutsDisabledToastDay)
+  }
+}
+
+/// Where `CommandSettings` are loaded from / saved to.
+public protocol CommandSettingsPersistence: AnyObject, Sendable {
+  func load() -> CommandSettings?
+  func save(_ settings: CommandSettings)
+}
+
+/// JSON file persistence (atomic writes).
+public final class JSONFileSettingsPersistence: CommandSettingsPersistence, @unchecked Sendable {
+  public let url: URL
+  private let lock = NSLock()
+  public init(url: URL) { self.url = url }
+
+  public func load() -> CommandSettings? {
+    lock.lock(); defer { lock.unlock() }
+    guard let data = try? Data(contentsOf: url) else { return nil }
+    return try? JSONDecoder().decode(CommandSettings.self, from: data)
+  }
+
+  public func save(_ settings: CommandSettings) {
+    lock.lock(); defer { lock.unlock() }
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    guard let data = try? encoder.encode(settings) else { return }
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? data.write(to: url, options: .atomic)
+  }
+}
+
+/// In-memory persistence (tests, previews).
+public final class InMemorySettingsPersistence: CommandSettingsPersistence, @unchecked Sendable {
+  private let lock = NSLock()
+  private var stored: CommandSettings?
+  public private(set) var saveCount = 0
+  public init(_ settings: CommandSettings? = nil) { stored = settings }
+  public func load() -> CommandSettings? { lock.lock(); defer { lock.unlock() }; return stored }
+  public func save(_ settings: CommandSettings) { lock.lock(); defer { lock.unlock() }; stored = settings; saveCount += 1 }
+}
+
+/// Observable owner of `CommandSettings`; every mutation is persisted.
+@MainActor
+@Observable
+public final class CommandSettingsStore {
+  public var settings: CommandSettings {
+    didSet { if settings != oldValue { persistence.save(settings) } }
+  }
+  @ObservationIgnored public let persistence: any CommandSettingsPersistence
+
+  public init(persistence: any CommandSettingsPersistence) {
+    self.persistence = persistence
+    self.settings = persistence.load() ?? CommandSettings()
+  }
+}
