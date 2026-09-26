@@ -139,8 +139,10 @@ enum DemoContent {
     home.title = "Home"
     home.icon = "🏠"
     func add(_ ws: Workspace, _ url: String, title: String, parent: BrowserTab? = nil, side: Bool = false) -> BrowserTab {
-      let tab = CreateTabUseCase().execute(.init(workspace: ws, url: URL(string: url)!, title: title, displayInSideView: side, parent: parent,
-                                                 createLastTab: true))
+      let tab = BrowserTab(url: URL(string: url)!, title: title)
+      tab.displayInSideView = side
+      ws.addToTabs(tab)
+      tab.parent = parent
       return tab
     }
     let gh = add(home, "https://github.com/dewbrowser", title: "dewbrowser · GitHub")
