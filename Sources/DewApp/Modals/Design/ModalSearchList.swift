@@ -77,6 +77,8 @@ struct ModalSearchList<SettingsView: View>: View {
   var initialText: String?
   var style: ModalSearchStyle = .standard
   var iconName: String?
+  /// Header icon colour for the highlighted option.
+  var iconColorOverride: ((ModalOption?) -> Color?)?
   var celebratingCompletion = false
   var primary = true
   var maxContentHeight: CGFloat = 250
@@ -94,12 +96,13 @@ struct ModalSearchList<SettingsView: View>: View {
   @State private var showSettings = false
 
   init(fixedPlaceholder: String? = nil, placeholder: String = "", initialText: String? = nil, style: ModalSearchStyle = .standard,
-       iconName: String? = nil, celebratingCompletion: Bool = false, primary: Bool = true, maxContentHeight: CGFloat = 250,
+       iconName: String? = nil, iconColorOverride: ((ModalOption?) -> Color?)? = nil, celebratingCompletion: Bool = false, primary: Bool = true,
+       maxContentHeight: CGFloat = 250,
        options: [ModalOption], searchOptionsOverride: ((String) -> [ModalOption])? = nil, hint: ModalHintPill? = nil,
        cancel: (() -> Void)? = nil, showSettingsOnOpen: Bool = false, showSettingsOverride: ((ModalOption?) -> Bool?)? = nil,
        settingsView: (() -> SettingsView)?) {
     self.fixedPlaceholder = fixedPlaceholder; self.placeholder = placeholder; self.initialText = initialText; self.style = style
-    self.iconName = iconName; self.celebratingCompletion = celebratingCompletion; self.primary = primary; self.maxContentHeight = maxContentHeight
+    self.iconName = iconName; self.iconColorOverride = iconColorOverride; self.celebratingCompletion = celebratingCompletion; self.primary = primary; self.maxContentHeight = maxContentHeight
     self.options = options; self.searchOptionsOverride = searchOptionsOverride; self.hint = hint; self.cancel = cancel
     self.showSettingsOverride = showSettingsOverride; self.settingsView = settingsView
     self._text = State(initialValue: initialText ?? "")
@@ -162,7 +165,7 @@ struct ModalSearchList<SettingsView: View>: View {
                 IconGlyph(icon: option.icon, color: option.iconColor, font: .system(size: 20 * style.scale).weight(.medium), size: 20 * style.scale)
               } else if let iconName {
                 Image(systemName: iconName)
-                  .foregroundColor(.primary)
+                  .foregroundColor(iconColorOverride?(searched[cmdSafe: highlight.index]) ?? .primary)
                   .font(.system(size: 20 * style.scale).weight(.medium))
               }
             }

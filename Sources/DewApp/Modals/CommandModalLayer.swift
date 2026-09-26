@@ -91,9 +91,15 @@ struct CommandModalContent: View {
       LazySearchView(model: system.lazySearchModel(modalID: modalID, request: request))
 
     case .sensitiveOperation(let operation):
-      ModalDialogView(title: operation.title ?? "Are you sure?", icon: operation.icon ?? .symbol("key.fill"), text: operation.message,
-                      buttons: Self.sensitiveButtons(operation.buttons, dismiss: { [env] in env.modals.dismiss() }),
+      ModalDialogView(title: operation.presentedTitle, icon: operation.presentedIcon, text: operation.message,
+                      buttons: operation.presentedButtons { [env] in env.modals.dismiss() },
                       style: operation.large ? .wide : .skinny)
+
+    case .accountPreferences(let category):
+      PreferencesModalView(env: env, selected: category)
+
+    case .archivedWorkspaces:
+      ArchivedWorkspacesModalView(env: env)
 
     case .modalAlert(let content, let large):
       ModalDialogView(title: content.title, icon: content.icon, text: content.text, horizontalFlipIcon: content.horizontalFlipIcon,
@@ -128,23 +134,103 @@ struct CommandModalContent: View {
         ModalButton(title: "Cancel", style: .cancelAction) { [env] in env.modals.present(.archivedWorkspaces) },
       ])
 
+    // MARK: - Ported list/dialog modals
+
+    case .renameTab(let tabID):
+      RenameTabModalView(tabID: tabID, initialText: env.context.tab(tabID)?.overriddenTitle ?? "")
+
+    case .editLockedUrl(let tabID):
+      EditLockedUrlModalView(tabID: tabID)
+
+    case .clearTabs:
+      ClearTabsModalView()
+
+    case .changeSearchEngine:
+      ChooseSearchEngineModalView()
+
+    case .editCustomSearchEngine:
+      EditCustomSearchEngineModalView()
+
+    case .changePreferredColorScheme:
+      ChangePreferredColorSchemeModalView()
+
+    case .changeNotificationSetting:
+      ChangeNotificationSettingModalView()
+
+    case .help:
+      HelpModalView()
+
+    case .workspaceMoveView(let target):
+      WorkspaceMoveModalView(target: target)
+
+    case .extensionLauncher:
+      ExtensionLauncherModalView()
+
+    case .spinner(let reason):
+      SpinnerModalView(reason: reason)
+
+    // MARK: - Backend/extension-runtime stubs (clearly labelled; no network, no real feature)
+
+    case .workspaceInvite:
+      BackendStubModalView(title: "Share workspace", icon: .symbol("person.2.fill"))
+
+    case .profileView:
+      BackendStubModalView(title: "Account information", icon: .symbol("person.crop.square.filled.and.at.rectangle.fill"))
+
+    case .askForName:
+      BackendStubModalView(title: "How should we call you?", icon: .symbol("❓"))
+
+    case .planUpdated:
+      BackendStubModalView(title: "You're in!", icon: .symbol("🎉"))
+
+    case .proFallbackModal:
+      BackendStubModalView(title: "You found a Pro feature! 🧡", icon: .symbol("star.fill"))
+
+    case .autoSyncPreferences:
+      BackendStubModalView(title: "Auto-sync preferences", icon: .symbol("arrow.clockwise.icloud.fill"))
+
+    case .syncBrowserView:
+      BackendStubModalView(title: "Migrate browser", icon: .symbol("arrow.triangle.2.circlepath.circle.fill"))
+
+    case .importView(let kind):
+      switch kind {
+      case .passwords:
+        BackendStubModalView(title: "Import your passwords into Dew!", icon: .symbol("key.fill"))
+      }
+
+    case .viewCredentials:
+      BackendStubModalView(title: "Search credentials", icon: .symbol("key.fill"))
+
+    case .viewCardCredentials:
+      BackendStubModalView(title: "View card credentials", icon: .symbol("creditcard.fill"))
+
+    case .savePassword:
+      BackendStubModalView(title: "Save password?", icon: .symbol("key.fill"))
+
+    case .saveCardDetails:
+      BackendStubModalView(title: "Save card details?", icon: .symbol("key.fill"))
+
+    case .addNewCreditCard:
+      BackendStubModalView(title: "Add new credit card", icon: .symbol("creditcard.fill"))
+
+    case .downloadingUpdateModal:
+      BackendStubModalView(title: "An update was found!", icon: .symbol("🙌"))
+
+    case .chooseDefaultAdBlocker:
+      BackendStubModalView(title: "Choose an ad blocker", icon: .symbol("shield.checkerboard"), reason: .extensionRuntime)
+
+    case .chooseDefaultPasswordManager:
+      BackendStubModalView(title: "Choose a password manager", icon: .symbol("key.fill"), reason: .extensionRuntime)
+
+    case .openOtherApp(_, _, let appName):
+      BackendStubModalView(title: "Opening \(appName)", icon: .symbol("arrow.up.forward.app.fill"), reason: .notPorted)
+
+    case .installExtensionPrompt(let extensionName, let icon, _):
+      BackendStubModalView(title: "Install \(extensionName)", icon: icon, reason: .extensionRuntime)
+
     default:
       ModalStubView(title: modal.screenName)
     }
-  }
-
-  /// Old `sensitiveOperation` wrapper: every button dismisses after acting, empty titles become "Yes, continue", and a
-  /// "Cancel" button is appended when none exists.
-  static func sensitiveButtons(_ buttons: [ModalButton], dismiss: @escaping @MainActor () -> Void) -> [ModalButton] {
-    var result = buttons.map { button -> ModalButton in
-      var copy = button.injecting(dismiss)
-      if copy.title.isEmpty { copy.title = "Yes, continue" }
-      return copy
-    }
-    if !result.contains(where: { $0.style == .cancelAction }) {
-      result.append(ModalButton(title: "Cancel", style: .cancelAction, action: dismiss))
-    }
-    return result
   }
 
   static func deleteWorkspaces(_ selection: DeleteWorkspaceSelection, env: CommandEnvironment) {
