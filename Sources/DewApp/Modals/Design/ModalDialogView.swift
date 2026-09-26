@@ -11,7 +11,8 @@ enum ModalDialogStyle: Equatable {
 struct ModalDialogView<Content: View>: View {
   typealias Style = ModalDialogStyle
 
-  @Environment(\.commandTheme) private var theme
+  @Environment(Palette.self) private var palette: Palette?
+  private var theme: CommandTheme { CommandTheme(palette) }
 
   var title: String?
   var icon: IconSpec?
@@ -74,13 +75,14 @@ private struct OptionalPanelOverlay: ViewModifier {
   let show: Bool
   let cornerRadius: CGFloat
   func body(content: Content) -> some View {
-    if show { content.cmdPanelOverlay(cornerRadius: cornerRadius) } else { content }
+    if show { content.panelOverlay(showOverlay: true, cornerRadius: cornerRadius) } else { content }
   }
 }
 
 /// Icon + title + keycaps + markdown text.
 struct ModalDialogPageContent: View {
-  @Environment(\.commandTheme) private var theme
+  @Environment(Palette.self) private var palette: Palette?
+  private var theme: CommandTheme { CommandTheme(palette) }
   let icon: IconSpec?
   var iconColor: Color?
   let title: String?

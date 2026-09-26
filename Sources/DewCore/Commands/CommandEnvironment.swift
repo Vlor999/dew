@@ -35,7 +35,6 @@ public final class DelayedAction {
 public final class CommandEnvironment {
   public struct Timing: Sendable {
     public var quitHold: TimeInterval = 1
-    public var overridePeekDelay: TimeInterval = 0.08
     public var escapeUnfocusDelay: TimeInterval = 0.01
     public var escapeUnfocusGoogleDocsDelay: TimeInterval = 0.1
     public var blockedShortcutDoublePress: TimeInterval = 0.5
@@ -59,9 +58,6 @@ public final class CommandEnvironment {
   /// Called when the app should quit (defaults to `context.terminateApp()`).
   public var terminate: (() -> Void)?
 
-  private let overridePeek = DelayedAction()
-  private var overridePeekCache: Bool?
-  private var focusModeCache: Bool?
 
   public init(context: any CommandContext, settingsPersistence: any CommandSettingsPersistence, keyboardLayoutID: String? = nil) {
     self.context = context
@@ -133,18 +129,18 @@ public final class CommandEnvironment {
       let modalInMiniWindow = modals.modal?.canShowInMiniWindow(miniWindowTabID: tabID) == true
       return (!webViewFocused || override) && !appFieldFocused && !modalInMiniWindow ? .popout : nil
     }
-    if modals.modal?.isPopup == true {
+    if modals.modal?.isPopup == true || context.popupModalTabID != nil {
       return (!webViewFocused || override) && !appFieldFocused ? .popup : nil
     }
     let extensionPopupFocused = snapshot.responder == .extensionPopup
-    let noBlockingModal = modals.modal == nil || modals.showingInMiniWindow
+    let noBlockingModal = (modals.modal == nil || modals.showingInMiniWindow) && !context.isShowingUIModal
     if (!webViewFocused || override) && (extensionPopupFocused || !appFieldFocused) && noBlockingModal { return .app }
     return nil
   }
 
   public func guaranteedMappingState(_ snapshot: KeyboardFocusSnapshot) -> ShortcutMappingState {
     if case .miniWindow = snapshot.window { return .popout }
-    if modals.modal?.isPopup == true { return .popup }
+    if modals.modal?.isPopup == true || context.popupModalTabID != nil { return .popup }
     return .app
   }
 
@@ -171,24 +167,12 @@ public final class CommandEnvironment {
 
   // MARK: Override & insert mode
 
-  /// Override mode side effect: when it turns on and Dew shortcuts are (now) preferred, peek the left panel after
-  /// 0.08 s; restore it on release.
+  /// Override key held (or Insert mode): inverts the shortcut preference. The app mirrors it into its focus state
+  /// (sidebar peek after 0.08 s when Dew shortcuts become preferred, restored on release).
   public func setOverrideMode(_ on: Bool) {
     guard keyboard.overrideMode != on else { return }
     keyboard.overrideMode = on
-    overridePeek.cancel()
-    if on {
-      guard currentShortcutMode == .preferDew else { return }
-      overridePeek.schedule(after: timing.overridePeekDelay) { [weak self] in
-        guard let self else { return }
-        let chrome = self.context.chrome
-        self.overridePeekCache = self.overridePeekCache ?? chrome.leftPanelShowing
-        self.context.setLeftPanel(showing: true, floating: chrome.leftPanelFloating)
-      }
-    } else if let cached = overridePeekCache {
-      context.setLeftPanel(showing: cached, floating: context.chrome.leftPanelFloating)
-      overridePeekCache = nil
-    }
+    context.overrideModeDidChange(on)
   }
 
   public func enterInsertMode(area: FocusArea, tabID: UUID) {
@@ -199,6 +183,7 @@ public final class CommandEnvironment {
     // Blur the hidden focus sink so the page's own key handling works.
     context.evaluatePageScript(tabID, script: PageFocusScripts.blurFocusSink, mainFrameOnly: false)
     setOverrideMode(true)
+    context.insertModeDidChange(true, area: area)
   }
 
   /// Exit Insert mode (⌘⎋, tapping the dim overlay, or automatically on tab switch / new tab).
@@ -209,6 +194,7 @@ public final class CommandEnvironment {
       context.evaluatePageScript(tabID, script: PageFocusScripts.unfocus, mainFrameOnly: PageFocusScripts.isGoogleDocs(host: context.focusedPageHost))
     }
     setOverrideMode(false)
+    context.insertModeDidChange(false, area: keyboard.insertModeArea)
   }
 
   /// The app calls this when the active tab changes (tab switch, new tab): Insert mode ends.
@@ -218,26 +204,15 @@ public final class CommandEnvironment {
 
   public func toggleFocusMode() {
     guard context.chrome.walkthroughComplete else { return }
-    let chrome = context.chrome
-    let turningOn = !chrome.focusMode
+    let turningOn = !context.chrome.focusMode
+    context.setFocusMode(turningOn)
+    let preferred = currentShortcutMode == .preferDew ? "Dew" : "Website"
     if turningOn {
-      focusModeCache = chrome.leftPanelShowing && !chrome.leftPanelFloating
-      context.setFocusMode(true)
-      context.setLeftPanel(showing: false, floating: true)
-      context.showToast(ToastRequest(
-        title: "Focus mode activated",
-        subtitle: "\(currentShortcutMode == .preferDew ? "Dew" : "Website") shortcuts are now preferred.",
-        icon: "target", importance: .critical, sentiment: .default, showDismiss: false, primary: true))
+      context.showToast(ToastRequest(title: "Focus mode activated", subtitle: "\(preferred) shortcuts are now preferred.", icon: "target",
+                                     importance: .critical, sentiment: .default, showDismiss: false, primary: true))
     } else {
-      let cache = focusModeCache ?? false
-      focusModeCache = nil
-      context.setFocusMode(false)
-      context.setLeftPanel(showing: cache, floating: !cache)
-      context.setTopBarShowing(false)
-      context.showToast(ToastRequest(
-        title: "Left Focus mode",
-        subtitle: "\(currentShortcutMode == .preferDew ? "Dew" : "Website") shortcuts are now preferred.",
-        icon: "circle.slash", importance: .critical, sentiment: .negative, showDismiss: false, primary: true))
+      context.showToast(ToastRequest(title: "Left Focus mode", subtitle: "\(preferred) shortcuts are now preferred.", icon: "circle.slash",
+                                     importance: .critical, sentiment: .negative, showDismiss: false, primary: true))
     }
   }
 

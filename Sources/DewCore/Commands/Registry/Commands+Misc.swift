@@ -377,19 +377,19 @@ extension Commands {
         if case .sensitiveOperation(let operation) = inv.modals.modal, operation.title == "Close pop-up?" {
           operation.buttons.last?.action()
         }
-        guard case .popup(let tabID) = inv.modals.modal else { return }
-        inv.modals.dismiss()
-        inv.context.handlePopup(tabID, action: .close)
+        guard let popupID = inv.env.presentedPopupID else { return }
+        if inv.modals.modal?.isPopup == true { inv.modals.dismiss() }
+        inv.context.handlePopup(popupID, action: .close)
       },
       CommandDefinition(.sendPopupToSideView) { inv in
-        guard case .popup(let tabID) = inv.modals.modal else { return }
-        inv.modals.dismiss()
-        inv.context.handlePopup(tabID, action: .sendToSplitScreen)
+        guard let popupID = inv.env.presentedPopupID else { return }
+        if inv.modals.modal?.isPopup == true { inv.modals.dismiss() }
+        inv.context.handlePopup(popupID, action: .sendToSplitScreen)
       },
       CommandDefinition(.sendPopupToMiniWindow) { inv in
-        guard case .popup(let tabID) = inv.modals.modal else { return }
-        inv.modals.dismiss()
-        inv.context.handlePopup(tabID, action: .sendToMiniWindow)
+        guard let popupID = inv.env.presentedPopupID else { return }
+        if inv.modals.modal?.isPopup == true { inv.modals.dismiss() }
+        inv.context.handlePopup(popupID, action: .sendToMiniWindow)
       },
     ]
     return list
@@ -397,6 +397,12 @@ extension Commands {
 }
 
 public extension CommandEnvironment {
+  /// The popup shown in the popup modal (ours or the UI track's).
+  var presentedPopupID: UUID? {
+    if case .popup(let id) = modals.modal { return id }
+    return context.popupModalTabID
+  }
+
   /// ⌘; cycles keyboard focus main ↔ split.
   func toggleFocus() {
     let ctx = context

@@ -39,7 +39,7 @@ public struct HPLuvColor: Hashable, Sendable {
 /// RGB channels are gamma-encoded sRGB in 0...1. Conversions *to* RGB are not clamped (like the
 /// original), so callers building out-of-range lightness values get extended-range channels.
 public enum HSLuv {
-  public typealias Channels = (red: Double, green: Double, blue: Double)
+  public typealias RGB = (red: Double, green: Double, blue: Double)
 
   // MARK: Constants (HSLuvSwift `Constant.swift`)
 
@@ -70,11 +70,11 @@ public enum HSLuv {
     return lchToHpluv(lch)
   }
 
-  public static func rgb(_ hsluv: HSLuvColor) -> Channels {
+  public static func rgb(_ hsluv: HSLuvColor) -> RGB {
     xyzToRgb(luvToXyz(lchToLuv(hsluvToLch(hsluv))))
   }
 
-  public static func rgb(_ hpluv: HPLuvColor) -> Channels {
+  public static func rgb(_ hpluv: HPLuvColor) -> RGB {
     xyzToRgb(luvToXyz(lchToLuv(hpluvToLch(hpluv))))
   }
 
@@ -144,7 +144,7 @@ public enum HSLuv {
     a.0 * b.0 + a.1 * b.1 + a.2 * b.2
   }
 
-  static func xyzToRgb(_ xyz: (Double, Double, Double)) -> Channels {
+  static func xyzToRgb(_ xyz: (Double, Double, Double)) -> RGB {
     (fromLinear(dot(m[0], xyz)), fromLinear(dot(m[1], xyz)), fromLinear(dot(m[2], xyz)))
   }
 

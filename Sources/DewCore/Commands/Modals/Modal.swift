@@ -15,7 +15,8 @@ public enum ModalTarget: Equatable, Hashable, Sendable {
 
 /// Modal dialog button.
 public struct ModalButton: Identifiable {
-  public enum Style: Sendable, Hashable { case mainAction, secondaryAction, cancelAction, touchIdAction, slackAction, mildDanger, surpriseDanger }
+  /// Button roles/colours come from the design system (`ActionButtonStyle.Role`).
+  public typealias Style = ActionButtonStyle.Role
 
   public var id = UUID()
   public var title: String

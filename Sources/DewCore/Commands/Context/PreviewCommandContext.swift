@@ -22,7 +22,7 @@ public final class PreviewCommandContext: CommandContext {
   public var history: [HistoryEntry] = []
   public var visits: [HistoryVisitEntry] = []
   public var activeExtensions: [ExtensionSummary] = []
-  public var colorScheme: ColorSchemePreference = .magic
+  public var colorScheme: ColorSchemeSetting = .magic
   public var notificationSetting: WebNotificationSetting = .all
   public var boolPreferences: [AppPreference: Bool] = [.enableAutoHideTopbar: true, .enableAnimations: true, .enableNudges: true]
   public var websiteData: [WebsiteDataRecord] = []
@@ -237,7 +237,24 @@ public final class PreviewCommandContext: CommandContext {
     if chrome.sideView == kind && chrome.rightPanelShowing { chrome.rightPanelShowing = false } else { chrome.sideView = kind; chrome.rightPanelShowing = true }
     record("toggleSideView(\(kind))")
   }
-  public func setFocusMode(_ on: Bool) { chrome.focusMode = on; record("setFocusMode(\(on))") }
+  private var focusModeCache: Bool?
+  /// Emulates `AppFocusState.setFocusMode` (sidebar cache/hide/restore, top bar hidden on exit).
+  public func setFocusMode(_ on: Bool) {
+    guard chrome.focusMode != on else { return }
+    chrome.focusMode = on
+    if on {
+      focusModeCache = chrome.leftPanelShowing && !chrome.leftPanelFloating
+      chrome.leftPanelShowing = false
+      chrome.leftPanelFloating = true
+    } else {
+      let cache = focusModeCache ?? false
+      focusModeCache = nil
+      chrome.leftPanelFloating = !cache
+      chrome.leftPanelShowing = cache
+      chrome.topBarShowing = false
+    }
+    record("setFocusMode(\(on))")
+  }
   public func setTopBarShowing(_ showing: Bool) { chrome.topBarShowing = showing; record("setTopBarShowing(\(showing))") }
   @discardableResult public func setKeyboardFocus(_ area: FocusArea) -> Bool {
     focusedArea = area
@@ -278,6 +295,10 @@ public final class PreviewCommandContext: CommandContext {
   public func startWalkthrough() { record("startWalkthrough") }
   public func endWalkthrough() { record("endWalkthrough") }
   public func handlePopup(_ popupID: UUID, action: PopupAction) { record("handlePopup(\(action))") }
+  public func overrideModeDidChange(_ on: Bool) { record("overrideMode(\(on))") }
+  public func insertModeDidChange(_ on: Bool, area: FocusArea) { record("insertMode(\(on),\(area))") }
+  public var isShowingUIModal = false
+  public var popupModalTabID: UUID?
 
   public func clearLog() { log = []; toasts = []; scripts = [] }
 }

@@ -68,7 +68,8 @@ extension EnvironmentValues {
 
 /// Generic "icon + field + list" modal chrome.
 struct ModalSearchList<SettingsView: View>: View {
-  @Environment(\.commandTheme) private var theme
+  @Environment(Palette.self) private var palette: Palette?
+  private var theme: CommandTheme { CommandTheme(palette) }
   @Environment(\.commandEnvironment) private var env
 
   var fixedPlaceholder: String?
@@ -183,7 +184,7 @@ struct ModalSearchList<SettingsView: View>: View {
             }
             .padding(.leading, -5)
           }
-          .animation(.cmdFastSnap, value: taskComplete != nil)
+          .animation(.fastSnap, value: taskComplete != nil)
         } settings: {
           if let settingsView { settingsView() }
         }
@@ -225,14 +226,15 @@ private struct ModalCardBackground: ViewModifier {
     if style == .popover {
       content.shadow(color: Color(white: 0.1).opacity(0.03), radius: 3, y: 1)
     } else {
-      content.background(ModalGlassSurface()).cmdPanelOverlay(cornerRadius: 14)
+      content.background(ModalGlassSurface()).panelOverlay(showOverlay: true, cornerRadius: 14)
     }
   }
 }
 
 /// 60 pt field row with "Done 🎉" / settings gear.
 struct ModalTextFieldHeader<Content: View, Settings: View>: View {
-  @Environment(\.commandTheme) private var theme
+  @Environment(Palette.self) private var palette: Palette?
+  private var theme: CommandTheme { CommandTheme(palette) }
   var celebratingCompletion: Bool
   var taskComplete: Bool
   var contentLeadingPadding: CGFloat = 20.5
@@ -322,7 +324,8 @@ struct ModalOptionList: View {
 
 /// Row of a list modal.
 struct ModalOptionRow: View {
-  @Environment(\.commandTheme) private var theme
+  @Environment(Palette.self) private var palette: Palette?
+  private var theme: CommandTheme { CommandTheme(palette) }
   let option: ModalOption
   let highlighted: Bool
   var primary = true
@@ -387,7 +390,7 @@ struct ModalOptionRow: View {
     )
     .contentShape(Rectangle())
     .scaleEffect(pulsed ? 1.008 : 1)
-    .animation(.cmdFastSnap, value: pulsed)
+    .animation(.fastSnap, value: pulsed)
     .onChange(of: highlighted) { _, isHighlighted in
       guard isHighlighted else { return }
       pulsed = true
@@ -401,7 +404,8 @@ struct ModalOptionRow: View {
 
 /// Hint pill shown above a list modal after a delay.
 struct ModalHintPill: View {
-  @Environment(\.commandTheme) private var theme
+  @Environment(Palette.self) private var palette: Palette?
+  private var theme: CommandTheme { CommandTheme(palette) }
   let title: String
   var icon = "💡"
   var shortcutText: String?
@@ -437,7 +441,7 @@ struct ModalHintPill: View {
     .padding(.vertical, 5)
     .background(theme.background)
     .opacity(showing ? 1 : 0)
-    .cmdPanelOverlay(cornerRadius: 8)
+    .panelOverlay(showOverlay: true, cornerRadius: 8)
     .offset(y: showing ? 0 : 50)
     .animation(.easeInOut(duration: fadeInDuration), value: showing)
     .task {

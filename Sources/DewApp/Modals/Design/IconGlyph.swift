@@ -87,13 +87,11 @@ struct IconGlyph: View {
       case .symbol(let name):
         textIcon(name)
       case .custom(let name):
-        if let image = NSImage(named: name) {
-          Image(nsImage: image).renderingMode(.template).resizable().aspectRatio(contentMode: .fit)
-            .foregroundColor(color).frame(width: size, height: overrideHeight ?? size)
-        } else {
-          // Custom asset symbol not bundled (e.g. `dew.sparkle.filled`): closest SF Symbol.
-          textIcon(name == "dew.sparkle.filled" || name == "dew.sparkle" ? "sparkles" : "circle.dashed")
-        }
+        // Custom symbol assets (`dew.sparkle`, `dew.sparkle.filled`, `dew.logo.fill`) from the design-system catalog.
+        DewImage.symbol(name)
+          .font(font ?? .system(size: 30))
+          .foregroundColor(color)
+          .frame(width: size, height: overrideHeight ?? size, alignment: .center)
       case .favicon(let page, let fallback):
         remote(FaviconURL.forPage(page), fallback: fallback)
       case .image(let url, let fallback):

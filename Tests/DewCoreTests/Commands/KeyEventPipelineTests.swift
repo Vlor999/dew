@@ -488,15 +488,20 @@ final class KeyEventPipelineTests: XCTestCase {
     XCTAssertFalse(ran)
   }
 
-  func testOverridePeekShowsLeftPanelInFocusMode() async throws {
-    context.chrome.focusMode = true
-    context.chrome.leftPanelShowing = false
-    context.chrome.topBarShowing = false
-    env.timing.overridePeekDelay = 0.01
+  func testOverrideAndInsertModeAreMirroredToTheApp() {
     flags(.function)
-    try await Task.sleep(nanoseconds: 80_000_000)
-    XCTAssertTrue(context.chrome.leftPanelShowing, "peeks while fn is held and Dew shortcuts become preferred")
     flags([])
-    XCTAssertFalse(context.chrome.leftPanelShowing, "restored on release")
+    XCTAssertEqual(context.log.filter { $0.hasPrefix("overrideMode") }, ["overrideMode(true)", "overrideMode(false)"])
+    _ = pipeline.handleKeyDown(down("i"), snapshot: page)
+    XCTAssertTrue(context.log.contains("insertMode(true,primary)"))
+  }
+
+  func testUITrackModalsBlockShortcutsAndPopupMappingApplies() {
+    context.isShowingUIModal = true
+    XCTAssertEqual(pipeline.handleKeyDown(down("d"), snapshot: page), .passThrough)
+    context.isShowingUIModal = false
+    context.popupModalTabID = UUID()
+    XCTAssertEqual(pipeline.handleKeyDown(down("d"), snapshot: page), .consume)
+    XCTAssertTrue(context.log.contains("handlePopup(close)"))
   }
 }

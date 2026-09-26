@@ -9,7 +9,8 @@ struct KeycapView: View {
     case actionButton(ModalButton.Style)
   }
 
-  @Environment(\.commandTheme) private var theme
+  @Environment(Palette.self) private var palette: Palette?
+  private var theme: CommandTheme { CommandTheme(palette) }
 
   let token: String
   var highlighted = false
@@ -70,8 +71,8 @@ struct KeycapView: View {
   private var backgroundColor: Color {
     if poppedOut { return theme.background }
     switch style {
-    case .primary: return theme.accent.cmdHighlighted(highlighted ? .mild : nil)
-    case .secondary: return theme.accentAlt.cmdHighlighted(highlighted ? .mild : nil)
+    case .primary: return theme.accent.highlighted(highlighted ? .mild : nil)
+    case .secondary: return theme.accentAlt.highlighted(highlighted ? .mild : nil)
     case .plain: return Color.secondary.opacity(0.7)
     case .text, .actionButton: return .clear
     }
@@ -82,15 +83,15 @@ struct KeycapView: View {
     case .primary, .secondary:
       if poppedOut {
         switch style {
-        case .primary: return theme.accent.cmdHighlighted(highlighted ? .mild : nil)
-        default: return theme.accentAlt.cmdHighlighted(highlighted ? .mild : nil)
+        case .primary: return theme.accent.highlighted(highlighted ? .mild : nil)
+        default: return theme.accentAlt.highlighted(highlighted ? .mild : nil)
         }
       }
-      return theme.background.cmdHighlighted(highlighted ? .low : nil)
+      return theme.background.highlighted(highlighted ? .low : nil)
     case .text, .plain:
       return highlighted ? .primary : .secondary
     case .actionButton(let buttonStyle):
-      return ModalActionButtonColors.foreground(buttonStyle, theme: theme).opacity(highlighted ? 1 : 0.5)
+      return ActionButtonStyle.colors(for: buttonStyle, background: theme.background, accent: theme.accent).foreground.opacity(highlighted ? 1 : 0.5)
     }
   }
 

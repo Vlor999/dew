@@ -5,7 +5,8 @@ import SwiftUI
 /// web area by the shell. Fades to 0.2 two seconds after appearing (or after the pointer leaves); hover restores it;
 /// dismissing collapses it to a 7 pt dot (accent for main, accentAlt for split) that re-expands on hover.
 struct InsertModeToastView: View {
-  @Environment(\.commandTheme) private var theme
+  @Environment(Palette.self) private var palette: Palette?
+  private var theme: CommandTheme { CommandTheme(palette) }
   let primary: Bool
   var onExit: (() -> Void)?
 
@@ -110,7 +111,7 @@ struct OverrideDimView: View {
     if dimmed {
       Color.black.opacity(0.4)
         .onTapGesture { env.exitInsertMode() }
-        .transition(.asymmetric(insertion: .identity, removal: .opacity.animation(.cmdFastSnap)))
+        .transition(.asymmetric(insertion: .identity, removal: .opacity.animation(.fastSnap)))
     }
   }
 }

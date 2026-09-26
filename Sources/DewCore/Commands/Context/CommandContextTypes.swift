@@ -245,35 +245,6 @@ public enum AppPreference: String, Sendable, CaseIterable {
   case enableAnimations, reduceHints, orderedLockedTabList, showUrlInTitleBar, prefer60FPS, enableNudges
 }
 
-/// Theme preference.
-public enum ColorSchemePreference: String, Sendable, CaseIterable, Codable {
-  case light, dark, system, magic
-
-  public var icon: String {
-    switch self {
-    case .light: return "☀️"
-    case .dark: return "🌙"
-    case .system: return "💻"
-    case .magic: return "🔮"
-    }
-  }
-  public var title: String {
-    switch self {
-    case .light: return "Light"
-    case .dark: return "Dark"
-    case .system: return "System"
-    case .magic: return "Magic"
-    }
-  }
-  public var text: String {
-    switch self {
-    case .light, .dark: return ""
-    case .system: return "Automatically switch between *Light* and *Dark* to match your system theme."
-    case .magic: return "Magically matches the active webpage. It was custom built by the Dew team to help you focus!"
-    }
-  }
-}
-
 /// Web notification preference.
 public enum WebNotificationSetting: String, Sendable, CaseIterable, Codable {
   case all, currentWorkspace, none

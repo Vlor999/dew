@@ -127,6 +127,9 @@ public protocol CommandContext: AnyObject {
   func toggleSplitScreen()
   /// Show a side view in the right panel, or hide the panel if that view is already showing.
   func toggleSideView(_ kind: SideViewKind)
+  /// Apply the focus-mode layout change (old focus-mode command body: entering caches whether the sidebar was docked,
+  /// hides it and makes it floating; leaving restores it and hides the top bar) — `AppFocusState.setFocusMode`.
+  /// Don't post a toast: the command posts "Focus mode activated" / "Left Focus mode".
   func setFocusMode(_ on: Bool)
   func setTopBarShowing(_ showing: Bool)
   /// Make the web view of `area` first responder. Returns whether focus is now on `area`.
@@ -143,7 +146,7 @@ public protocol CommandContext: AnyObject {
 
   func boolPreference(_ key: AppPreference) -> Bool
   func setBoolPreference(_ key: AppPreference, _ value: Bool)
-  var colorScheme: ColorSchemePreference { get set }
+  var colorScheme: ColorSchemeSetting { get set }
   var notificationSetting: WebNotificationSetting { get set }
 
   // MARK: - Optional (defaults provided)
@@ -171,6 +174,15 @@ public protocol CommandContext: AnyObject {
   func endWalkthrough()
   /// A `window.open` popup shown in the `.popup` modal: close it, or adopt it as a split-screen tab / mini-window.
   func handlePopup(_ popupID: UUID, action: PopupAction)
+  /// The override key (fn/⌃) was pressed/released, or Insert mode forced it: mirror into `AppFocusState.overrideMode`
+  /// (whose sidebar peek asks `CommandEnvironment.currentShortcutMode`) and the dim overlay.
+  func overrideModeDidChange(_ on: Bool)
+  /// Insert mode toggled (toast + dim overlay live in the shell).
+  func insertModeDidChange(_ on: Bool, area: FocusArea)
+  /// A UI-track modal (page prompt, confirmation, popup) is showing: app shortcuts are off like for any modal.
+  var isShowingUIModal: Bool { get }
+  /// The `window.open` popup shown in the UI-track popup modal, if any (the popup mapping applies: D / ⇧→ / ⌥O).
+  var popupModalTabID: UUID? { get }
 }
 
 public enum PopupAction: Sendable { case close, sendToSplitScreen, sendToMiniWindow }
@@ -208,6 +220,10 @@ public extension CommandContext {
   func startWalkthrough() {}
   func endWalkthrough() {}
   func handlePopup(_ popupID: UUID, action: PopupAction) {}
+  func overrideModeDidChange(_ on: Bool) {}
+  func insertModeDidChange(_ on: Bool, area: FocusArea) {}
+  var isShowingUIModal: Bool { false }
+  var popupModalTabID: UUID? { nil }
 }
 
 public extension CommandContext {
