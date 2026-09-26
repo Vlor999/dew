@@ -120,8 +120,7 @@ struct LazySearchView: View {
           disabled: model.disabled,
           selectTextOnSubmit: true)
         .background(alignment: .leading) {
-          (Text(verbatim: ghost.typed).foregroundColor(.clear)
-            + Text(verbatim: ghost.completion + (hint ?? "")).foregroundColor(Color.secondary.opacity(0.5)))
+          Text("\(Text(verbatim: ghost.typed).foregroundColor(.clear))\(Text(verbatim: ghost.completion + (hint ?? "")).foregroundColor(Color.secondary.opacity(0.5)))")
             .font(.system(size: 18))
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)

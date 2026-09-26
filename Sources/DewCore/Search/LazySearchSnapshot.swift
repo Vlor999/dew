@@ -51,8 +51,8 @@ public struct LazySearchSnapshot: Sendable {
   public private(set) var pendingTabIDs: Set<UUID> = []
   public private(set) var tabCandidates: [LazySearchRanking.SearchCandidate] = []
   public private(set) var historyCandidates: [LazySearchRanking.SearchCandidate] = []
-  /// Candidate key → the page it stands for.
-  public private(set) var topHitByKey: [String: TopHit] = [:]
+  /// Index into `history` of each tab's history item.
+  public private(set) var tabEntryIndex: [Int?] = []
   /// Ranked domains for inline autocompletion.
   public private(set) var domains: [String] = []
   public private(set) var domainSet: Set<String> = []
@@ -61,13 +61,15 @@ public struct LazySearchSnapshot: Sendable {
               primaryTabID: UUID? = nil, secondaryTabID: UUID? = nil, history: [HistoryEntry] = [],
               currentWorkspaceTopHits: [HistoryEntry] = [], commands: [CommandRowSnapshot] = [], extensions: [ExtensionSummary] = [],
               searchEngine: SearchEngine = .google, walkthroughOnPagesStep: Bool = false,
-              now: Date = Date()) {
+              now: Date = Date(), historyTokens: [UUID: LazySearchIndexCache.Cached] = [:], domains: [String]? = nil) {
     self.workspaces = workspaces; self.currentWorkspaceID = currentWorkspaceID; self.tabs = tabs; self.recentlyClosedTabs = recentlyClosedTabs
     self.primaryTabID = primaryTabID; self.secondaryTabID = secondaryTabID
-    self.history = LazySearchRanking.stableSorted(history) { $0.visitScore > $1.visitScore }
+    // `historyEntries()` is expected sorted by score already; only sort when it isn't.
+    let sorted = zip(history, history.dropFirst()).allSatisfy { $0.visitScore >= $1.visitScore }
+    self.history = sorted ? history : LazySearchRanking.stableSorted(history) { $0.visitScore > $1.visitScore }
     self.currentWorkspaceTopHits = currentWorkspaceTopHits; self.commands = commands; self.extensions = extensions
     self.searchEngine = searchEngine; self.walkthroughOnPagesStep = walkthroughOnPagesStep
-    buildIndexes(now: now)
+    buildIndexes(now: now, historyTokens: historyTokens, domains: domains)
   }
 
   /// Captures the app state for a new Lazy Search presentation.
@@ -75,13 +77,15 @@ public struct LazySearchSnapshot: Sendable {
   public static func capture(_ env: CommandEnvironment) -> LazySearchSnapshot {
     let ctx = env.context
     let commands = env.paletteCommands().map { CommandRowSnapshot(id: $0.id, row: $0.row, keycaps: $0.shortcutStrings) }
+    let history = ctx.historyEntries()
+    env.lazySearchCache.update(history)
     return LazySearchSnapshot(
       workspaces: ctx.workspaces, currentWorkspaceID: ctx.currentWorkspaceID, tabs: ctx.tabs, recentlyClosedTabs: ctx.recentlyClosedTabs,
-      primaryTabID: ctx.primaryTabID, secondaryTabID: ctx.secondaryTabID, history: ctx.historyEntries(),
+      primaryTabID: ctx.primaryTabID, secondaryTabID: ctx.secondaryTabID, history: history,
       currentWorkspaceTopHits: ctx.currentWorkspaceID.map { ctx.workspaceTopHits($0) } ?? [], commands: commands,
       extensions: ctx.activeExtensions, searchEngine: env.settings.settings.preferredSearchEngine,
       walkthroughOnPagesStep: ctx.chrome.walkthroughOnPagesStep,
-      now: env.now())
+      now: env.now(), historyTokens: env.lazySearchCache.table, domains: env.lazySearchCache.rankedDomains(history, now: env.now()))
   }
 
   public var currentWorkspace: WorkspaceSummary? { currentWorkspaceID.flatMap { workspaceByID[$0] } }
@@ -107,46 +111,66 @@ public struct LazySearchSnapshot: Sendable {
     entry.linkedTabIDs.reversed().lazy.compactMap { tabByID[$0] }.first
   }
 
-  private mutating func buildIndexes(now: Date) {
+  /// The page a ranked candidate stands for (`t<i>` = `tabs[i]`, `h<i>` = `history[i]`).
+  public func topHit(forKey key: String) -> TopHit? {
+    guard let index = Int(key.dropFirst()) else { return nil }
+    switch key.first {
+    case "t":
+      guard tabs.indices.contains(index) else { return nil }
+      let tab = tabs[index]
+      let entry = tabEntryIndex[index].map { history[$0] }
+      guard let url = entry?.url ?? tab.url else { return nil }
+      return TopHit(entry: entry, tab: tab, title: Self.title(tab: tab, entry: entry), url: url)
+    case "h":
+      guard history.indices.contains(index) else { return nil }
+      let entry = history[index]
+      return TopHit(entry: entry, tab: nil, title: entry.displayTitle, url: entry.url)
+    default:
+      return nil
+    }
+  }
+
+  private mutating func buildIndexes(now: Date, historyTokens: [UUID: LazySearchIndexCache.Cached], domains precomputedDomains: [String]?) {
     tabByID = Dictionary((tabs + recentlyClosedTabs).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     workspaceByID = Dictionary(workspaces.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     pendingTabIDs = Set(tabs.filter(\.isPendingDeletion).map(\.id)).union(recentlyClosedTabs.map(\.id))
-    var entryByID: [UUID: HistoryEntry] = [:]
-    var entryByURL: [URL: HistoryEntry] = [:]
-    for entry in history {
-      entryByID[entry.id] = entry
-      if entryByURL[entry.url] == nil { entryByURL[entry.url] = entry }
-    }
 
-    var topHitByKey: [String: TopHit] = [:]
-    // Tabs showing a page with a history item (tabs the app didn't link fall back to their URL); new pages never match.
-    tabCandidates = tabs.compactMap { tab in
-      guard !tab.isNewPage else { return nil }
-      let entry = tab.historyEntryID.flatMap { entryByID[$0] } ?? tab.url.flatMap { entryByURL[$0] }
-      guard let url = entry?.url ?? tab.url else { return nil }
-      let key = "tab:\(tab.id.uuidString)"
-      let title = Self.title(tab: tab, entry: entry)
-      topHitByKey[key] = TopHit(entry: entry, tab: tab, title: title, url: url)
-      return LazySearchRanking.SearchCandidate(
-        url: url, title: title, visitCountScore: entry?.visitScore ?? 0,
-        hasOverriddenTitle: tab.overriddenTitle != nil, isInCurrentWorkspace: tab.workspaceID == currentWorkspaceID, isOpenTab: true, key: key)
+    // History item of each tab: its linked entry, else (tabs the app didn't link) the first entry with its URL.
+    let linkedIDs = Set(tabs.compactMap(\.historyEntryID))
+    let unlinkedURLs = Set(tabs.filter { $0.historyEntryID == nil }.compactMap(\.url))
+    var indexByID: [UUID: Int] = [:]
+    var indexByURL: [URL: Int] = [:]
+    for (index, entry) in history.enumerated() {
+      if linkedIDs.contains(entry.id) { indexByID[entry.id] = index }
+      if !unlinkedURLs.isEmpty, indexByURL[entry.url] == nil, unlinkedURLs.contains(entry.url) { indexByURL[entry.url] = index }
     }
-    func candidate(_ entry: HistoryEntry) -> LazySearchRanking.SearchCandidate {
-      let key = "history:\(entry.id.uuidString)"
-      topHitByKey[key] = TopHit(entry: entry, tab: nil, title: entry.displayTitle, url: entry.url)
+    tabEntryIndex = tabs.map { tab in tab.historyEntryID.flatMap { indexByID[$0] } ?? tab.url.flatMap { indexByURL[$0] } }
+
+    // New pages never match.
+    tabCandidates = tabs.indices.compactMap { index in
+      let tab = tabs[index]
+      guard !tab.isNewPage else { return nil }
+      let entry = tabEntryIndex[index].map { history[$0] }
+      guard let url = entry?.url ?? tab.url else { return nil }
       return LazySearchRanking.SearchCandidate(
-        url: entry.url, title: entry.displayTitle, visitCountScore: entry.visitScore,
-        hasOverriddenTitle: entry.overriddenTitle != nil, isInCurrentWorkspace: false, isOpenTab: false, key: key)
+        url: url, title: Self.title(tab: tab, entry: entry), visitCountScore: entry?.visitScore ?? 0,
+        hasOverriddenTitle: tab.overriddenTitle != nil, isInCurrentWorkspace: tab.workspaceID == currentWorkspaceID, isOpenTab: true,
+        key: "t\(index)")
     }
     var pages: [LazySearchRanking.SearchCandidate] = []
-    for entry in history where !isOpen(entry) {
-      pages.append(candidate(entry))
+    pages.reserveCapacity(history.count)
+    for (index, entry) in history.enumerated() where !isOpen(entry) {
+      let title = entry.displayTitle
+      let cached = historyTokens[entry.id].flatMap { $0.title == title ? $0.tokens : nil }
+      let candidate = LazySearchRanking.SearchCandidate(
+        url: entry.url, title: title, visitCountScore: entry.visitScore,
+        hasOverriddenTitle: entry.overriddenTitle != nil, isInCurrentWorkspace: false, isOpenTab: false, key: "h\(index)", tokens: cached)
+      pages.append(candidate)
     }
     historyCandidates = pages
-    self.topHitByKey = topHitByKey
 
-    domains = LazySearchRanking.rankDomains(history: LazySearchRanking.domainInputs(from: history), defaults: LazySearchRanking.defaultDomains,
-                                            now: now)
+    domains = precomputedDomains
+      ?? LazySearchRanking.rankDomains(history: LazySearchRanking.domainInputs(from: history), defaults: LazySearchRanking.defaultDomains, now: now)
     domainSet = Set(domains)
   }
 }

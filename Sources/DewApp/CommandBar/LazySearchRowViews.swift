@@ -94,11 +94,12 @@ struct LazySearchRow: View {
     .frame(height: 45)
     .frame(maxWidth: .infinity, alignment: .leading)
     .padding(.horizontal, 16)
-    .background(
-      HoveredSurface(tint: highlighted ? highlightColor : nil)
-        .smoothCornerRadius(8)
-        .opacity(highlighted ? 1 : 0)
-    )
+    .background {
+      // Only the highlighted row builds the (blend-mode heavy) hovered surface.
+      if highlighted {
+        HoveredSurface(tint: highlightColor).smoothCornerRadius(8)
+      }
+    }
     .padding(.horizontal, 8)
     .contentShape(Rectangle())
   }

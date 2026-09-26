@@ -4,8 +4,6 @@ import Foundation
 @MainActor
 struct LazySearchOptionsBuilder {
   let model: LazySearchModel
-  /// Highlighted row before this rebuild (the Search row uses the inline suggestion only while it was highlighted).
-  let previousSelection: LazySearchOption?
 
   private var snapshot: LazySearchSnapshot { model.snapshot }
   private var text: String { model.text }
@@ -110,12 +108,8 @@ struct LazySearchOptionsBuilder {
     let engine = snapshot.searchEngine
     let icon: IconSpec
     if case .custom = engine { icon = .symbol("magnifyingglass") } else { icon = engine.icon }
-    let query: String
-    if let suggestion = model.currentAutocompleteSuggestion, case .search = previousSelection?.action {
-      query = suggestion
-    } else {
-      query = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+    // (While the Search row is highlighted the model swaps in the inline suggestion — `LazySearchModel.recompute`.)
+    let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
     var options = [LazySearchOption(
       id: "Search|query", action: .search(query: query), title: query.isEmpty ? "Start typing" : query,
       subtitle: "– on \(engine.name)", icon: icon, disabled: query.isEmpty)]
@@ -171,7 +165,7 @@ struct LazySearchOptionsBuilder {
       let tabs = snapshot.tabCandidates
       let history = snapshot.historyCandidates
       let ranked = LazySearchRanking.rankCandidates(tabs: tabs, saved: [], history: history, searchTerms: terms)
-      hits = ranked.compactMap { snapshot.topHitByKey[$0.key] }
+      hits = ranked.compactMap { snapshot.topHit(forKey: $0.key) }
     }
 
     if isBlank, let workspaceHits = workspaceTopHits(), workspaceHits.count > 1 {

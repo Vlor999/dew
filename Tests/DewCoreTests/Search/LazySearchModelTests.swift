@@ -94,6 +94,17 @@ final class LazySearchModelTests: XCTestCase {
     XCTAssertNil(model.ghostHint(fullText: "github.com"))
     XCTAssertTrue(model.autoCompleteSuggestions.contains("github.com"))
     XCTAssertEqual(model.autoCompleteSuggestions.first, "github.com", "history domain outranks the defaults")
+    XCTAssertEqual(rows(model, "Search")[0].title, "git", "Search isn't highlighted: it keeps the typed text")
+  }
+
+  func testHighlightedSearchRowSearchesTheInlineSuggestion() {
+    let model = makeModel()
+    model.searchText = "swift c"
+    model.setAutocompleteSuggestion("swift concurrency")
+    XCTAssertEqual(titles(model).first, "Search")
+    XCTAssertEqual(model.flatOptions[0].title, "swift concurrency")
+    model.choose(at: 0)
+    XCTAssertEqual(lastAction, "createTab(https://www.google.com/search?q=swift%20concurrency,side:false,last:false)")
   }
 
   func testGhostCompletionFromHighlightedURLAndTitle() {

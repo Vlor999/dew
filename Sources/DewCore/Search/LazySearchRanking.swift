@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Pure ranking algorithms of the command bar.
@@ -52,12 +53,23 @@ public enum LazySearchRanking {
     public let key: String
 
     public init(url: URL?, title: String, visitCountScore: Double, isSaved: Bool = false, hasOverriddenTitle: Bool, isInCurrentWorkspace: Bool,
-                isOpenTab: Bool, key: String = "") {
+                isOpenTab: Bool, key: String = "", tokens: CandidateTokens? = nil) {
       self.url = url; self.title = title; self.visitCountScore = visitCountScore; self.isSaved = isSaved
       self.hasOverriddenTitle = hasOverriddenTitle; self.isInCurrentWorkspace = isInCurrentWorkspace; self.isOpenTab = isOpenTab
-      self.titleTokens = SearchTokens(title.lowercased())
-      self.hostTokens = SearchTokens(url?.host?.strip(prefix: "www.").lowercased() ?? "")
+      let tokens = tokens ?? CandidateTokens(title: title, url: url)
+      self.titleTokens = tokens.title
+      self.hostTokens = tokens.host
       self.key = key
+    }
+  }
+
+  /// Tokenised title + host of a page (the expensive part of a candidate; cached across presentations).
+  public struct CandidateTokens: Sendable {
+    public let title: SearchTokens
+    public let host: SearchTokens
+    public init(title: String, url: URL?) {
+      self.title = SearchTokens(title.lowercased())
+      self.host = SearchTokens(url?.host?.strip(prefix: "www.").lowercased() ?? "")
     }
   }
 
@@ -65,12 +77,12 @@ public enum LazySearchRanking {
     public let url: URL
     public let title: String
     public let visitDate: Date
-    /// Lowercased once (the history filter scans every visit per keystroke).
-    public let lowercasedTitle: String
+    /// Lowercased UTF-8, prepared once (the history filter scans every visit per keystroke).
+    public let lowercasedTitleUTF8: [UInt8]
     /// Opaque index back into the caller's visit list.
     public let payload: Int
     public init(url: URL, title: String, visitDate: Date, payload: Int = 0) {
-      self.url = url; self.title = title; self.visitDate = visitDate; self.lowercasedTitle = title.lowercased(); self.payload = payload
+      self.url = url; self.title = title; self.visitDate = visitDate; self.lowercasedTitleUTF8 = Array(title.lowercased().utf8); self.payload = payload
     }
   }
 
@@ -144,13 +156,14 @@ public enum LazySearchRanking {
   public static func groupHistoryVisits(_ visits: [HistoryVisitInput], matching searchText: String, max: Int,
                                         calendar: Calendar = .current) -> (groups: [(Date, [HistoryVisitInput])], allFound: Bool) {
     let text = searchText.lowercased().trimmingCharacters(in: .whitespaces)
+    let needle = Array(text.utf8)
     var count = 0
     var groups: [(Date, [HistoryVisitInput])] = []
     var urls = Set<URL>()
     var allFound = true
     for visit in visits {
       guard count < max else { allFound = false; break }
-      if !text.isEmpty, !visit.lowercasedTitle.contains(text) { continue }
+      if !needle.isEmpty, !Self.contains(visit.lowercasedTitleUTF8, needle) { continue }
       let day = calendar.startOfDay(for: visit.visitDate)
       if groups.last?.0 != day {
         groups.append((day, []))
@@ -162,6 +175,13 @@ public enum LazySearchRanking {
       }
     }
     return (groups, allFound)
+  }
+
+  /// Byte-wise substring search (`memmem`) on prepared lowercased UTF-8.
+  static func contains(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
+    guard !needle.isEmpty else { return true }
+    guard haystack.count >= needle.count else { return false }
+    return haystack.withUnsafeBytes { h in needle.withUnsafeBytes { n in memmem(h.baseAddress, h.count, n.baseAddress, n.count) != nil } }
   }
 
   /// Top-hit search terms: lowercased, `http(s)://` / `www.` stripped, split on ` ./:-`.
@@ -182,18 +202,27 @@ public enum LazySearchRanking {
 
 /// Relative times in full ("2 hours ago"), and History's day headers and times.
 public enum RelativeTime {
-  public static func full(_ date: Date, now: Date = Date()) -> String {
-    if abs(date.timeIntervalSince(now)) < 60 { return "a few seconds ago" }
+  // Formatters are expensive to create; formatting is thread-safe.
+  nonisolated(unsafe) private static let relativeFormatter: RelativeDateTimeFormatter = {
     let formatter = RelativeDateTimeFormatter()
     formatter.unitsStyle = .full
-    return formatter.localizedString(for: date, relativeTo: now.addingTimeInterval(1))
+    return formatter
+  }()
+  nonisolated(unsafe) private static let formatters: [String: DateFormatter] = Dictionary(uniqueKeysWithValues:
+    ["E dd MMM", "hh:mm a", "E dd MMM, hh:mm a"].map { format in
+      let formatter = DateFormatter()
+      formatter.dateFormat = format
+      return (format, formatter)
+    })
+
+  public static func full(_ date: Date, now: Date = Date()) -> String {
+    if abs(date.timeIntervalSince(now)) < 60 { return "a few seconds ago" }
+    return relativeFormatter.localizedString(for: date, relativeTo: now.addingTimeInterval(1))
   }
 
   /// "E dd MMM, hh:mm a" (🤷 for distant future), "E dd MMM" (omitTime), "hh:mm a" (timeOnly).
   public static func format(_ date: Date, omitTime: Bool = false, timeOnly: Bool = false) -> String {
     guard date != .distantFuture else { return "🤷" }
-    let formatter = DateFormatter()
-    formatter.dateFormat = omitTime ? "E dd MMM" : timeOnly ? "hh:mm a" : "E dd MMM, hh:mm a"
-    return formatter.string(from: date)
+    return formatters[omitTime ? "E dd MMM" : timeOnly ? "hh:mm a" : "E dd MMM, hh:mm a"]!.string(from: date)
   }
 }

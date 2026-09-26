@@ -41,6 +41,15 @@ final class CommandSystem {
   func install(mainWindow: NSWindow?) {
     resolver.mainWindow = mainWindow
     monitor.install()
+    prewarmLazySearch(after: 1)
+  }
+
+  /// Tokenise history off the main actor so the first Lazy Search opens fast (call again after large history imports).
+  func prewarmLazySearch(after delay: TimeInterval = 0) {
+    Task { @MainActor [env] in
+      try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+      await env.lazySearchCache.prewarm(env.context.historyEntries())
+    }
   }
 
   /// Forward `BrowserHandleDelegate.browser(_:handleKeyEvent:isPreDispatch:)` here.

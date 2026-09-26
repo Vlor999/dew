@@ -51,6 +51,8 @@ public final class CommandEnvironment {
   public let modals: ModalCenter
   public let keyboard: KeyboardModeState
   public let registry: CommandRegistry
+  /// Tokenised history for Lazy Search, kept across presentations.
+  public let lazySearchCache = LazySearchIndexCache()
   public var timing = Timing()
   public var now: () -> Date = Date.init
   /// Current keyboard focus (installed by the AppKit monitor; derived from the context by default).

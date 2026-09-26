@@ -423,17 +423,34 @@ public final class LazySearchModel {
   /// Rebuilds the sections for the current inputs.
   public func recompute() {
     computeCount += 1
-    let built = LazySearchOptionsBuilder(model: self, previousSelection: selectedOption).build()
-    sections = built.filter { !$0.options.isEmpty }
+    var built = LazySearchOptionsBuilder(model: self).build().filter { !$0.options.isEmpty }
+    let count = built.reduce(0) { $0 + $1.options.count }
+    if highlightedIndex >= count { highlightedIndex = max(0, count - 1) }
+    // The highlighted Search row searches the inline suggestion.
+    if let suggestion = currentAutocompleteSuggestion, filterValue?.hasSeparateStructure != true {
+      var offset = 0
+      for s in built.indices {
+        let local = highlightedIndex - offset
+        if built[s].options.indices.contains(local) {
+          if case .search = built[s].options[local].action {
+            built[s].options[local].action = .search(query: suggestion)
+            built[s].options[local].title = suggestion
+            built[s].options[local].disabled = false
+          }
+          break
+        }
+        offset += built[s].options.count
+      }
+    }
+    sections = built
     var flat: [LazySearchOption] = []
     var titles: [String] = []
-    for section in sections {
+    for section in built {
       flat += section.options
       titles += Array(repeating: section.title, count: section.options.count)
     }
     flatOptions = flat
     flatSectionTitles = titles
-    if highlightedIndex >= flat.count { highlightedIndex = max(0, flat.count - 1) }
   }
 
   // Builder accessors.

@@ -19,7 +19,10 @@ public final class PreviewCommandContext: CommandContext {
   public var isEditableFocused = false
   public var focusedPageHost: String?
   public var chrome = ChromeState()
-  public var history: [HistoryEntry] = []
+  public var history: [HistoryEntry] = [] {
+    didSet { sortedHistory = history.sorted { $0.visitScore > $1.visitScore } }
+  }
+  private var sortedHistory: [HistoryEntry] = []
   public var visits: [HistoryVisitEntry] = []
   public var activeExtensions: [ExtensionSummary] = []
   public var colorScheme: ColorSchemeSetting = .magic
@@ -79,11 +82,13 @@ public final class PreviewCommandContext: CommandContext {
     tabs.first { $0.id == id } ?? recentlyClosedTabs.first { $0.id == id }
   }
 
-  public func historyEntries() -> [HistoryEntry] { history.sorted { $0.visitScore > $1.visitScore } }
+  public func historyEntries() -> [HistoryEntry] { sortedHistory }
   public func historyVisits() -> [HistoryVisitEntry] { visits.sorted { $0.visitDate > $1.visitDate } }
   public func workspaceTopHits(_ workspaceID: UUID) -> [HistoryEntry] {
-    let urls = Set(tabs(inWorkspace: workspaceID).compactMap(\.url))
-    return historyEntries().filter { urls.contains($0.url) }
+    let workspaceTabs = tabs(inWorkspace: workspaceID)
+    let ids = Set(workspaceTabs.compactMap(\.historyEntryID))
+    let urls = Set(workspaceTabs.filter { $0.historyEntryID == nil }.compactMap(\.url))
+    return sortedHistory.filter { ids.contains($0.id) || (!urls.isEmpty && urls.contains($0.url)) }
   }
 
   // MARK: Pages
