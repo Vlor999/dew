@@ -1,0 +1,116 @@
+import Foundation
+import GRDB
+
+/// Migration "v5-dew-storage" (2026-11-02): every kind of item in its own table, one row per item.
+///
+/// Before it, the library's settings were JSON in `appState`, and the site settings were rewritten whole on every
+/// change, as the old numbers (pop-outs inverted). It also drops what was kept unused: the pages' shared flag,
+/// sender and receive time, and the "quickSearch" open-in value. History visits get an id that is the same on every Mac
+/// (`HistoryVisitRecord.uuid`). Workspace and page ids are kept.
+///
+/// Reads the old JSON with its own types (the app's have moved on), and skips what it can't read, as loading did.
+enum DewStorageMigration {
+  static func migrate(_ db: Database) throws {
+    try createTables(db)
+    try moveWorkspaces(db)
+    try moveAppState(db)
+    try moveSites(db)
+    try numberVisits(db)
+  }
+
+  // MARK: Tables
+
+  static func createTables(_ db: Database) throws {
+    try db.create(table: "site") { t in
+      t.primaryKey("host", .text)
+      t.column("camera", .text)
+      t.column("microphone", .text)
+      t.column("location", .text)
+      t.column("notifications", .text)
+      t.column("autoPlay", .text)
+      t.column("adBlock", .text)
+      t.column("popOuts", .text)
+      t.column("zoomFactor", .double)
+      t.column("userAgent", .text)
+      t.column("openIn", .text)
+    }
+    try db.create(table: "setting") { t in
+      t.primaryKey("key", .text)
+      t.column("value", .text)
+    }
+  }
+
+  // MARK: Workspaces and pages
+
+  static func moveWorkspaces(_ db: Database) throws {
+    try db.alter(table: "tab") { t in
+      t.drop(column: "isShared")
+      t.drop(column: "senderId")
+      t.drop(column: "receiveTime")
+    }
+  }
+
+  // MARK: appState's JSON
+
+  static let oldKeys = ["globalPinnedExtensionIds"]
+
+  static func moveAppState(_ db: Database) throws {
+    let state = Dictionary(try Row.fetchAll(db, sql: "SELECT key, value FROM appState").map { row -> (String, String?) in
+      (row["key"], row["value"])
+    }, uniquingKeysWith: { a, _ in a })
+    func value(_ key: String) -> String? { state[key] ?? nil }
+
+    if let pinned = value("globalPinnedExtensionIds").flatMap({ decode([String].self, $0) }), !pinned.isEmpty {
+      try SettingRecord(key: SettingKey.globalPinnedExtensionIds, value: encode(pinned)).insert(db)
+    }
+    try db.execute(sql: "DELETE FROM appState WHERE key IN (\(oldKeys.map { _ in "?" }.joined(separator: ",")))",
+                   arguments: StatementArguments(oldKeys))
+  }
+
+  // MARK: Site settings
+
+  /// The stored numbers for a permission (`PagePreference.Permission`'s raw values) by name.
+  static func permission(_ value: Int?) -> String? {
+    value.flatMap(PagePreference.Permission.init(rawValue:))?.storageName
+  }
+
+  static func moveSites(_ db: Database) throws {
+    var hosts = Set<String>()
+    for row in try Row.fetchAll(db, sql: "SELECT * FROM pagePreference ORDER BY rowid") {
+      let host = SiteRecord.key(for: row["host"])
+      guard hosts.insert(host).inserted else { continue }
+      let adBlock: Int? = row["adBlock"]
+      let popOuts: Int? = row["popOuts"]
+      // The open-in value SigmaOS's Quick Search had is "Shared with me".
+      let openIn: String? = (row["openIn"] as String?).map { $0 == "quickSearch" ? PagePreference.OpenInWorkspace.sharedWithMe.stringValue : $0 }
+      try SiteRecord(host: host, camera: permission(row["camera"]), microphone: permission(row["microphone"]),
+                     location: permission(row["location"]), notifications: permission(row["notifications"]),
+                     autoPlay: permission(row["autoPlay"]),
+                     adBlock: adBlock.map { $0 == 1 ? SiteRecord.on : SiteRecord.off },
+                     // Stored inverted: 0 was on.
+                     popOuts: popOuts.map { $0 == 0 ? SiteRecord.on : SiteRecord.off },
+                     zoomFactor: row["zoomFactor"], userAgent: row["userAgent"], openIn: openIn).insert(db)
+    }
+    try db.drop(table: "pagePreference")
+  }
+
+  // MARK: History
+
+  static func numberVisits(_ db: Database) throws {
+    try db.alter(table: "historyVisit") { t in t.add(column: "uuid", .text) }
+    let ids = try Int64.fetchAll(db, sql: "SELECT id FROM historyVisit")
+    let update = try db.makeStatement(sql: "UPDATE historyVisit SET uuid = ? WHERE id = ?")
+    for id in ids { try update.execute(arguments: [UUID().uuidString, id]) }
+    try db.create(index: "historyVisit_on_uuid", on: "historyVisit", columns: ["uuid"], unique: true)
+  }
+
+  // MARK: JSON
+
+  private static func decode<T: Decodable>(_ type: T.Type, _ json: String) -> T? {
+    try? JSONDecoder().decode(type, from: Data(json.utf8))
+  }
+
+  static func encode<T: Encodable>(_ value: T) -> String? {
+    (try? JSONEncoder().encode(value)).map { String(decoding: $0, as: UTF8.self) }
+  }
+}

@@ -1,0 +1,142 @@
+import Foundation
+import GRDB
+
+/// One record's live sync state as stored (`liveRecord`): the server's row as last seen, this Mac's changes not
+/// confirmed yet, the fields an open page kept, and whether the record is one this Mac couldn't make.
+public struct LiveRecordRow: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "liveRecord"
+  /// `LiveRecordKey.string`.
+  public var key: String
+  public var base: String?
+  public var pending: String?
+  public var held: String?
+  public var absent: Bool
+}
+
+/// Live sync's account, epoch and cursor (`liveMeta`).
+public struct LiveMetaRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "liveMeta"
+  public var key: String
+  public var value: String?
+
+  public static let account = "account"
+  public static let epoch = "epoch"
+  public static let cursor = "cursor"
+  public static let joining = "joining"
+}
+
+/// The live sync state a change batch writes, in its transaction (`ChangeBatch.live`).
+public struct LiveStateWrites: Sendable, Equatable {
+  /// Every row goes first (a join, another account).
+  public var replaceAll = false
+  public var rows: [LiveRecordRow] = []
+  public var deleteKeys: [String] = []
+  public var meta: [LiveMetaRecord] = []
+
+  public var isEmpty: Bool { !replaceAll && rows.isEmpty && deleteKeys.isEmpty && meta.isEmpty }
+
+  public func apply(_ db: Database) throws {
+    if replaceAll {
+      _ = try LiveRecordRow.deleteAll(db)
+      _ = try LiveMetaRecord.deleteAll(db)
+    }
+    for key in deleteKeys { _ = try LiveRecordRow.deleteOne(db, key: key) }
+    for row in rows { try row.upsert(db) }
+    for m in meta { try m.upsert(db) }
+  }
+}
+
+/// Live sync's state for the signed-in account (`LiveSyncState`), kept in memory on the main actor, where the model
+/// is, and saved in the database with the change batch that follows each change (`SessionStore`'s write): a record's row
+/// when its state changed, the cursor when it moved. Loaded when live sync starts; another account's state is dropped.
+@MainActor
+public final class LiveSyncLedger {
+  public private(set) var state = LiveSyncState()
+  public let accountID: UUID
+  private var dirty = Set<String>()
+  private var replaceAll = false
+  private var metaDirty = false
+
+  public init(accountID: UUID, state: LiveSyncState = LiveSyncState(), replaceAll: Bool = false) {
+    self.accountID = accountID
+    self.state = state
+    self.replaceAll = replaceAll
+    metaDirty = replaceAll
+  }
+
+  /// The state saved for `accountID` (an empty one, replacing what's there, for another account's or none).
+  public nonisolated static func load(accountID: UUID, from database: AppDatabase) async throws -> (state: LiveSyncState, fresh: Bool) {
+    try await database.writer.read { db in
+      let meta = Dictionary(try LiveMetaRecord.fetchAll(db).map { ($0.key, $0.value) }, uniquingKeysWith: { a, _ in a })
+      guard meta[LiveMetaRecord.account] == accountID.uuidString else { return (LiveSyncState(), true) }
+      var state = LiveSyncState()
+      state.epoch = (meta[LiveMetaRecord.epoch] ?? nil).flatMap { Int($0) }
+      state.cursor = (meta[LiveMetaRecord.cursor] ?? nil).flatMap { Int($0) } ?? 0
+      let joining = meta[LiveMetaRecord.joining] ?? nil
+      state.joining = joining != nil
+      state.joinedFresh = joining == "fresh"
+      let decoder = JSONDecoder()
+      for row in try LiveRecordRow.fetchAll(db) {
+        if let base = row.base.flatMap({ try? decoder.decode(LiveSyncState.Base.self, from: Data($0.utf8)) }) { state.base[row.key] = base }
+        if let pending = row.pending.flatMap({ try? decoder.decode(LiveSyncState.Pending.self, from: Data($0.utf8)) }) {
+          state.pending[row.key] = pending
+        }
+        if let held = row.held.flatMap({ try? decoder.decode(LiveFields.self, from: Data($0.utf8)) }) { state.held[row.key] = held }
+        if row.absent { state.absent.insert(row.key) }
+      }
+      return (state, false)
+    }
+  }
+
+  /// Changes the state; `body` returns the keys whose records' state it changed (the epoch and cursor are compared).
+  @discardableResult
+  public func mutate<T>(_ body: (inout LiveSyncState) -> (keys: Set<String>, result: T)) -> T {
+    let epoch = state.epoch, cursor = state.cursor, joining = (state.joining, state.joinedFresh)
+    let (keys, result) = body(&state)
+    dirty.formUnion(keys)
+    if state.epoch != epoch || state.cursor != cursor || (state.joining, state.joinedFresh) != joining { metaDirty = true }
+    return result
+  }
+
+  public func mutate(_ body: (inout LiveSyncState) -> Set<String>) {
+    mutate { state -> (keys: Set<String>, result: Void) in (body(&state), ()) }
+  }
+
+  /// Starts over from `state` (a join): every row is written again.
+  public func replace(with state: LiveSyncState) {
+    self.state = state
+    replaceAll = true
+    metaDirty = true
+    dirty = Set(state.base.keys).union(state.pending.keys).union(state.held.keys).union(state.absent)
+  }
+
+  public var hasWrites: Bool { replaceAll || metaDirty || !dirty.isEmpty }
+
+  /// What changed since the last call, as rows.
+  public func takeWrites() -> LiveStateWrites? {
+    guard hasWrites else { return nil }
+    var writes = LiveStateWrites()
+    writes.replaceAll = replaceAll
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .sortedKeys
+    func json<T: Encodable>(_ value: T?) -> String? { value.flatMap { try? encoder.encode($0) }.map { String(decoding: $0, as: UTF8.self) } }
+    for key in dirty.sorted() {
+      let base = state.base[key], pending = state.pending[key], held = state.held[key], absent = state.absent.contains(key)
+      if base == nil && pending == nil && held == nil && !absent {
+        if !replaceAll { writes.deleteKeys.append(key) }
+      } else {
+        writes.rows.append(LiveRecordRow(key: key, base: json(base), pending: json(pending), held: json(held), absent: absent))
+      }
+    }
+    if metaDirty {
+      writes.meta = [LiveMetaRecord(key: LiveMetaRecord.account, value: accountID.uuidString),
+                     LiveMetaRecord(key: LiveMetaRecord.epoch, value: state.epoch.map(String.init)),
+                     LiveMetaRecord(key: LiveMetaRecord.cursor, value: String(state.cursor)),
+                     LiveMetaRecord(key: LiveMetaRecord.joining, value: state.joining ? (state.joinedFresh ? "fresh" : "yes") : nil)]
+    }
+    dirty.removeAll()
+    replaceAll = false
+    metaDirty = false
+    return writes
+  }
+}

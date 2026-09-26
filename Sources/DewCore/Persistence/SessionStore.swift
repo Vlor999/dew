@@ -1,0 +1,317 @@
+import Foundation
+import GRDB
+import os
+
+/// What live sync notes from a batch's changes (`LiveSyncService`): its state that changed, to write with the batch.
+@MainActor
+public protocol LiveSyncTap: AnyObject {
+  func liveWrites(for drained: ModelChangeLog.Drained) -> LiveStateWrites?
+}
+
+/// Serial off-main writer. Batches arrive in order from the main actor and are applied one transaction each.
+public actor PersistenceWriter {
+  private let database: AppDatabase
+  public private(set) var appliedBatches = 0
+  public private(set) var lastError: String?
+
+  public init(database: AppDatabase) { self.database = database }
+
+  public func apply(_ batch: ChangeBatch) {
+    guard !batch.isEmpty else { return }
+    do {
+      try database.writer.write { db in try batch.apply(db) }
+      appliedBatches += 1
+    } catch {
+      lastError = String(describing: error)
+      Logger(subsystem: "com.dewbrowser.macos", category: "persistence").error("write failed: \(String(describing: error), privacy: .public)")
+    }
+  }
+
+  /// Returns once every previously enqueued batch has been applied.
+  public func drain() {}
+}
+
+/// Loads the workspace/tab graph at launch and persists model changes write-behind.
+///
+/// The in-memory `BrowserLibrary` is the source of truth. Setters record into `ModelChangeLog`; the first
+/// change schedules a flush `debounce` later which snapshots only the dirty rows into a `ChangeBatch` (on
+/// main, O(dirty)) and hands it to `PersistenceWriter` (off main). `flushSynchronously()` is used at quit.
+@MainActor
+public final class SessionStore {
+  public let database: AppDatabase
+  public let writer: PersistenceWriter
+  public let library: BrowserLibrary
+  public var debounce: Duration = .milliseconds(150)
+  /// Live sync: the state the drained changes make it note, written in the batch's transaction.
+  public weak var liveTap: (any LiveSyncTap)?
+  private var pendingFlush: Task<Void, Never>?
+  private var lastWrite: Task<Void, Never>?
+  public private(set) var flushCount = 0
+
+  public init(database: AppDatabase, library: BrowserLibrary) {
+    self.database = database
+    self.writer = PersistenceWriter(database: database)
+    self.library = library
+  }
+
+  /// Starts write-behind persistence (call after the library has been restored/seeded).
+  public func startAutosave() {
+    library.changeLog.onFirstChange = { [weak self] in self?.scheduleFlush() }
+    if !library.changeLog.isEmpty { scheduleFlush() }
+  }
+
+  private func scheduleFlush() {
+    guard pendingFlush == nil else { return }
+    let delay = debounce
+    pendingFlush = Task { @MainActor [weak self] in
+      do { try await Task.sleep(for: delay) } catch { return }
+      guard let self else { return }
+      self.pendingFlush = nil
+      self.flush()
+    }
+  }
+
+  /// Snapshots dirty rows and enqueues them on the writer.
+  @discardableResult
+  public func flush() -> Task<Void, Never>? {
+    pendingFlush?.cancel()
+    pendingFlush = nil
+    let batch = makeBatch()
+    guard !batch.isEmpty else { return lastWrite }
+    flushCount += 1
+    let writer = self.writer
+    let previous = lastWrite
+    let task = Task.detached(priority: .utility) {
+      await previous?.value
+      await writer.apply(batch)
+    }
+    lastWrite = task
+    return task
+  }
+
+  /// Waits for all enqueued writes (tests).
+  public func waitForWrites() async {
+    flush()
+    await lastWrite?.value
+  }
+
+  /// Writes everything now on the calling thread (app termination).
+  public func flushSynchronously() {
+    pendingFlush?.cancel()
+    pendingFlush = nil
+    let batch = makeBatch()
+    guard !batch.isEmpty else { return }
+    try? database.writer.write { db in try batch.apply(db) }
+  }
+
+  // MARK: Snapshot
+
+  func makeBatch() -> ChangeBatch {
+    let drained = library.changeLog.drain()
+    var batch = Self.batch(for: drained, in: library)
+    batch.live = liveTap?.liveWrites(for: drained)
+    return batch
+  }
+
+  /// The rows of the items in `drained`, and the ids of those that went (where an item is in the graph decides which).
+  static func batch(for drained: ModelChangeLog.Drained, in library: BrowserLibrary) -> ChangeBatch {
+    var batch = ChangeBatch()
+    let live = Set((library.workspaces + library.archivedWorkspaces).map(ObjectIdentifier.init))
+    for ws in drained.workspaces {
+      if live.contains(ObjectIdentifier(ws)) {
+        // (A workspace re-added by undo has its tabs touched by `BrowserLibrary.attach`.)
+        batch.upsertWorkspaces.append(Self.record(for: ws))
+      } else {
+        batch.deleteWorkspaceIds.append(ws.id.uuidString)
+      }
+    }
+    for tab in drained.tabs {
+      if let ws = tab.workspace, live.contains(ObjectIdentifier(ws)), !tab.liveState.pendingDeletion {
+        batch.upsertTabs.append(Self.record(for: tab, in: ws))
+      } else {
+        batch.deleteTabIds.append(tab.id.uuidString)
+      }
+    }
+    if drained.library {
+      batch.appState.append(AppStateRecord(key: AppStateKey.currentWorkspaceId, value: library.currentWorkspace?.id.uuidString))
+      batch.upsertSites = siteRecords(library.pagePreferences, default: library.defaultPagePreference)
+      batch.settings = [SettingRecord(key: SettingKey.globalPinnedExtensionIds, value: encode(library.globalPinnedExtensionIds))]
+    }
+    return batch
+  }
+
+  /// The rows of the site settings, one per host (the first row of a host wins), the default's last.
+  static func siteRecords(_ rows: [PagePreference], default defaultRow: PagePreference) -> [SiteRecord] {
+    var seen: Set<String> = [SiteRecord.defaultHost]
+    return rows.map(record(for:)).filter { seen.insert($0.host).inserted } + [record(for: defaultRow)]
+  }
+
+  static func record(for ws: Workspace) -> WorkspaceRecord {
+    WorkspaceRecord(id: ws.id.uuidString, sortKey: ws.sortKey, title: ws.title, icon: ws.icon, iconURL: ws.iconURL?.absoluteString,
+                    isPrivate: ws.isPrivate, autoClosing: ws.closesWhenEmpty,
+                    archivedAt: ws.archivedTimestamp, showBadge: ws.showBadge,
+                    pinnedExtensionIds: encode(ws.pinnedExtensionIds), activeExtensionIds: encode(ws.activeExtensionIds),
+                    primaryTabId: ws.primaryTab?.id.uuidString, secondaryTabId: ws.secondaryTab?.id.uuidString,
+                    createdAt: ws.createdAt)
+  }
+
+  static func record(for tab: Tab, in ws: Workspace) -> TabRecord {
+    TabRecord(id: tab.id.uuidString, workspaceId: ws.id.uuidString, sortKey: tab.sortKey, parentId: tab.parent?.id.uuidString,
+              url: tab.url?.absoluteString, title: tab.title, overriddenTitle: tab.overriddenTitle,
+              faviconURL: tab.faviconURL?.absoluteString, displayInSideView: tab.displayInSideView,
+              locked: tab.locked, lockedURL: tab.lockedURL?.absoluteString, collapseChildren: tab.collapseChildren,
+              lastAccessed: tab.lastAccessed, createdAt: tab.createdAt)
+  }
+
+  static func record(for p: PagePreference) -> SiteRecord {
+    SiteRecord(host: SiteRecord.key(for: p.host), camera: p.camera?.storageName, microphone: p.microphone?.storageName,
+               location: p.location?.storageName, notifications: p.notifications?.storageName, autoPlay: p.autoPlay?.storageName,
+               adBlock: p.adBlockSetting.map { $0 == .on ? SiteRecord.on : SiteRecord.off },
+               popOuts: p.popOutSetting.map { $0 == .on ? SiteRecord.on : SiteRecord.off },
+               zoomFactor: p.zoomFactor, userAgent: p.userAgent, openIn: p.openInWorkspace?.stringValue)
+  }
+
+  /// A site's settings from its row (the default row's host is nil).
+  static func pagePreference(from r: SiteRecord) -> PagePreference {
+    let p = PagePreference(host: r.host == SiteRecord.defaultHost ? nil : r.host)
+    p.camera = PagePreference.Permission(storageName: r.camera)
+    p.microphone = PagePreference.Permission(storageName: r.microphone)
+    p.location = PagePreference.Permission(storageName: r.location)
+    p.notifications = PagePreference.Permission(storageName: r.notifications)
+    p.autoPlay = PagePreference.Permission(storageName: r.autoPlay)
+    p.adBlockSetting = r.adBlock.map { $0 == SiteRecord.on ? .on : .off }
+    p.popOutSetting = r.popOuts.map { $0 == SiteRecord.on ? .on : .off }
+    p.zoomFactor = r.zoomFactor
+    p.userAgent = r.userAgent
+    p.openInWorkspace = PagePreference.OpenInWorkspace(stringValue: r.openIn)
+    return p
+  }
+
+  static func encode(_ ids: [String]) -> String? {
+    guard !ids.isEmpty, let data = try? JSONEncoder().encode(ids) else { return nil }
+    return String(decoding: data, as: UTF8.self)
+  }
+
+  static func decode(_ s: String?) -> [String] {
+    guard let s, let data = s.data(using: .utf8) else { return [] }
+    return (try? JSONDecoder().decode([String].self, from: data)) ?? []
+  }
+
+  // MARK: Load
+
+  /// Every row the library is loaded from.
+  struct StoredRows {
+    var workspaces: [WorkspaceRecord]
+    var tabs: [TabRecord]
+    var sites: [SiteRecord]
+    var settings: [SettingRecord]
+    var appState: [AppStateRecord]
+
+    static func fetch(_ db: Database) throws -> StoredRows {
+      StoredRows(workspaces: try WorkspaceRecord.order(Column("sortKey")).fetchAll(db),
+                 tabs: try TabRecord.order(Column("workspaceId"), Column("sortKey")).fetchAll(db),
+                 sites: try SiteRecord.fetchAll(db),
+                 settings: try SettingRecord.fetchAll(db),
+                 appState: try AppStateRecord.fetchAll(db))
+    }
+  }
+
+  /// Rebuilds the graph from the database (session restore). Repairs tree invariants (depth ≤ 1,
+  /// children contiguous after their parent, same area as the parent).
+  public static func loadLibrary(from database: AppDatabase) throws -> BrowserLibrary {
+    let rows = try database.writer.read(StoredRows.fetch)
+    let library = BrowserLibrary()
+    var tabsByWorkspace: [String: [TabRecord]] = [:]
+    for t in rows.tabs { tabsByWorkspace[t.workspaceId, default: []].append(t) }
+
+    var active: [Workspace] = []
+    var archived: [Workspace] = []
+    library.changeLog.withoutRecording {
+      for r in rows.workspaces {
+        guard let id = UUID(uuidString: r.id) else { continue }
+        let ws = Workspace(id: id, title: r.title, icon: r.icon, createdAt: r.createdAt)
+        ws.iconURL = r.iconURL.flatMap(URL.init(string:))
+        ws.isPrivate = r.isPrivate
+        ws.closesWhenEmpty = r.autoClosing && r.isPrivate
+        ws.archivedTimestamp = r.archivedAt
+        ws.showBadge = r.showBadge
+        ws.pinnedExtensionIds = decode(r.pinnedExtensionIds)
+        ws.activeExtensionIds = decode(r.activeExtensionIds)
+        ws.sortKey = r.sortKey
+
+        var byID: [String: Tab] = [:]
+        var tabs: [Tab] = []
+        for tr in tabsByWorkspace[r.id] ?? [] {
+          guard let tid = UUID(uuidString: tr.id) else { continue }
+          let tab = Tab(id: tid, url: tr.url.flatMap(URL.init(string:)), title: tr.title, createdAt: tr.createdAt)
+          tab.overriddenTitle = tr.overriddenTitle
+          tab.faviconURL = tr.faviconURL.flatMap(URL.init(string:))
+          tab.displayInSideView = tr.displayInSideView
+          tab.locked = tr.locked
+          tab.lockedURL = tr.lockedURL.flatMap(URL.init(string:))
+          tab.collapseChildren = tr.collapseChildren
+          tab.lastAccessed = tr.lastAccessed
+          tab.sortKey = tr.sortKey
+          byID[tr.id] = tab
+          tabs.append(tab)
+        }
+        let parentIDs = (tabsByWorkspace[r.id] ?? []).reduce(into: [String: String]()) { $0[$1.id] = $1.parentId }
+        TabTreeRepair.link(tabs, parentID: { parentIDs[$0.id.uuidString].flatMap { byID[$0] } })
+        ws.restoreTabs(tabs)
+        ws.primaryTab = r.primaryTabId.flatMap { byID[$0] }
+        ws.secondaryTab = r.secondaryTabId.flatMap { byID[$0] }
+        if r.archivedAt != nil { archived.append(ws) } else { active.append(ws) }
+      }
+    }
+    // Regular workspaces before Dew's own, which keep their fixed order (Quick, then Shared with me: `specialRank`).
+    active = active.filter { !$0.isSpecial } + active.filter(\.isSpecial).sorted { $0.specialRank < $1.specialRank }
+    let state = Dictionary(rows.appState.map { ($0.key, $0.value) }, uniquingKeysWith: { a, _ in a })
+    let settings = Dictionary(rows.settings.map { ($0.key, $0.value) }, uniquingKeysWith: { a, _ in a })
+    let currentID = state[AppStateKey.currentWorkspaceId].flatMap { $0 }.flatMap(UUID.init(uuidString:))
+    let current = active.first { $0.id == currentID } ?? active.first { !$0.isSpecial } ?? active.first
+
+    var prefs: [PagePreference] = []
+    var defaultPref: PagePreference?
+    for r in rows.sites {
+      let p = pagePreference(from: r)
+      if p.isDefault { defaultPref = p } else { prefs.append(p) }
+    }
+    library.restore(workspaces: active, archived: archived, current: current, pagePreferences: prefs)
+    library.changeLog.withoutRecording {
+      if let defaultPref { library.defaultPagePreference = defaultPref }
+      library.globalPinnedExtensionIds = decode(settings[SettingKey.globalPinnedExtensionIds].flatMap { $0 })
+    }
+    return library
+  }
+
+  public func readAppState(_ key: String) -> String? {
+    (try? database.writer.read { db in try AppStateRecord.fetchOne(db, key: key)?.value }) ?? nil
+  }
+
+  public func writeAppState(_ key: String, _ value: String?) {
+    try? database.writer.write { db in try AppStateRecord(key: key, value: value).upsert(db) }
+  }
+}
+
+/// Invariant repair for the tab tree: depth ≤ 1, children contiguous right after their
+/// parent's family, same area (side/main) as the parent. Violations are detached to top level.
+@MainActor
+public enum TabTreeRepair {
+  public static func link(_ tabs: [Tab], parentID: (Tab) -> Tab?) {
+    var currentRoot: Tab?
+    for tab in tabs {
+      if var parent = parentID(tab) {
+        // Flatten grandchildren.
+        var guardCount = 0
+        while let p = parentID(parent), guardCount < 4 { parent = p; guardCount += 1 }
+        if parent === currentRoot, parent !== tab,
+           parent.displayInSideView == tab.displayInSideView {
+          tab.parent = parent
+          continue
+        }
+      }
+      tab.parent = nil
+      currentRoot = tab
+    }
+  }
+}

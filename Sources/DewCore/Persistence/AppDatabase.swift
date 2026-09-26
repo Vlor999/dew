@@ -1,0 +1,135 @@
+import Foundation
+import GRDB
+
+/// The app's SQLite database (GRDB). WAL mode (DatabasePool), explicit migrations.
+///
+/// Since v5 (`DewStorageMigration`) every kind of item has its own table, one row per item: workspaces and their pages
+/// (fractional `sortKey` ordering, one-level `parentId`), site settings by host and the library's settings. Plus this
+/// Mac's own state (`appState`), history items/visits with an FTS5 index on (title, url), and tags on history items.
+public struct AppDatabase: Sendable {
+  public let writer: any DatabaseWriter
+
+  public init(_ writer: any DatabaseWriter) throws {
+    self.writer = writer
+    try Self.migrator.migrate(writer)
+  }
+
+  /// Opens (creating if needed) the on-disk database in WAL mode.
+  public static func open(at url: URL) throws -> AppDatabase {
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    var config = Configuration()
+    config.label = "Dew"
+    config.prepareDatabase { db in
+      try db.execute(sql: "PRAGMA synchronous = NORMAL")
+    }
+    let pool = try DatabasePool(path: url.path, configuration: config)
+    return try AppDatabase(pool)
+  }
+
+  /// In-memory database for tests and previews.
+  public static func inMemory() throws -> AppDatabase {
+    try AppDatabase(DatabaseQueue(configuration: Configuration()))
+  }
+
+  static var migrator: DatabaseMigrator {
+    var m = DatabaseMigrator()
+    m.registerMigration("v1") { db in
+      try db.create(table: "workspace") { t in
+        t.primaryKey("id", .text)
+        t.column("sortKey", .double).notNull().defaults(to: 0)
+        t.column("title", .text)
+        t.column("icon", .text)
+        t.column("iconURL", .text)
+        t.column("isPrivate", .boolean).notNull().defaults(to: false)
+        t.column("separateCookies", .boolean).notNull().defaults(to: false)
+        t.column("autoClosing", .boolean).notNull().defaults(to: false)
+        t.column("archivedAt", .datetime)
+        t.column("showBadge", .boolean).notNull().defaults(to: false)
+        t.column("pinnedExtensionIds", .text)
+        t.column("activeExtensionIds", .text)
+        t.column("primaryTabId", .text)
+        t.column("secondaryTabId", .text)
+        t.column("createdAt", .datetime).notNull()
+      }
+      try db.create(table: "tab") { t in
+        t.primaryKey("id", .text)
+        t.column("workspaceId", .text).notNull().indexed().references("workspace", onDelete: .cascade)
+        t.column("sortKey", .double).notNull()
+        t.column("parentId", .text)
+        t.column("url", .text)
+        t.column("title", .text)
+        t.column("overriddenTitle", .text)
+        t.column("faviconURL", .text)
+        t.column("displayInSideView", .boolean).notNull().defaults(to: false)
+        t.column("isShared", .boolean).notNull().defaults(to: false)
+        t.column("locked", .boolean).notNull().defaults(to: false)
+        t.column("lockedURL", .text)
+        t.column("collapseChildren", .boolean).notNull().defaults(to: false)
+        t.column("snoozeDate", .datetime)
+        t.column("senderId", .text)
+        t.column("receiveTime", .datetime)
+        t.column("lastAccessed", .datetime)
+        t.column("createdAt", .datetime).notNull()
+      }
+      try db.create(index: "tab_on_workspace_sortKey", on: "tab", columns: ["workspaceId", "sortKey"])
+      try db.create(table: "appState") { t in
+        t.primaryKey("key", .text)
+        t.column("value", .text)
+      }
+      try db.create(table: "pagePreference") { t in
+        t.primaryKey("id", .text)
+        t.column("host", .text).unique()
+        t.column("camera", .integer)
+        t.column("microphone", .integer)
+        t.column("location", .integer)
+        t.column("notifications", .integer)
+        t.column("autoPlay", .integer)
+        t.column("adBlock", .integer)
+        t.column("popOuts", .integer)
+        t.column("zoomFactor", .double)
+        t.column("userAgent", .text)
+        t.column("openIn", .text)
+      }
+      try db.create(table: "historyItem") { t in
+        t.autoIncrementedPrimaryKey("id")
+        t.column("url", .text).notNull().unique()
+        t.column("title", .text)
+        t.column("overriddenTitle", .text)
+        t.column("faviconURL", .text)
+        t.column("visitCountScore", .double).notNull().defaults(to: 0)
+        t.column("visitCount", .integer).notNull().defaults(to: 0)
+        t.column("lastVisitAt", .datetime)
+      }
+      try db.create(index: "historyItem_on_lastVisitAt", on: "historyItem", columns: ["lastVisitAt"])
+      try db.create(table: "historyVisit") { t in
+        t.autoIncrementedPrimaryKey("id")
+        t.column("itemId", .integer).notNull().indexed().references("historyItem", onDelete: .cascade)
+        t.column("visitedAt", .datetime).notNull().indexed()
+        t.column("title", .text)
+        t.column("score", .double).notNull().defaults(to: 100)
+        t.column("workspaceId", .text)
+        t.column("tabId", .text)
+      }
+      try db.create(virtualTable: "historyItemFTS", using: FTS5()) { t in
+        t.synchronize(withTable: "historyItem")
+        t.tokenizer = .unicode61()
+        t.column("title")
+        t.column("url")
+        t.column("overriddenTitle")
+      }
+      try db.create(table: "tag") { t in
+        t.primaryKey("id", .text)
+        t.column("name", .text).notNull()
+        t.column("color", .text).notNull()
+        t.column("sortKey", .double).notNull().defaults(to: 0)
+      }
+      try db.create(table: "historyItemTag") { t in
+        t.column("itemId", .integer).notNull().references("historyItem", onDelete: .cascade)
+        t.column("tagId", .text).notNull().references("tag", onDelete: .cascade)
+        t.primaryKey(["itemId", "tagId"])
+      }
+    }
+    m.registerMigration("v5-dew-storage", migrate: DewStorageMigration.migrate)
+    return m
+  }
+}

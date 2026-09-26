@@ -21,7 +21,7 @@ public final class BrowserLibrary {
     }
   }
   public var globalPinnedExtensionIds: [String] = [] {
-    didSet { if oldValue != globalPinnedExtensionIds { changeLog.touchSetting("globalPinnedExtensionIds") } }
+    didSet { if oldValue != globalPinnedExtensionIds { changeLog.touchSetting(SettingKey.globalPinnedExtensionIds) } }
   }
 
   @ObservationIgnored public let changeLog: ModelChangeLog
@@ -38,11 +38,12 @@ public final class BrowserLibrary {
   public var pagePreferencesArray: [PagePreference] { pagePreferences }
 
   public func insertIntoWorkspaces(_ workspace: Workspace, at index: Int) {
+    let wasAttached = contains(workspace)
     if let existing = workspaces.firstIndex(of: workspace) { workspaces.remove(at: existing) }
     archivedWorkspaces.removeAll { $0 === workspace }
     let i = min(max(0, index), workspaces.count)
     workspaces.insert(workspace, at: i)
-    attach(workspace)
+    if !wasAttached { attach(workspace) }
     let lower = i > 0 ? workspaces[i - 1].sortKey : nil
     let upper = i + 1 < workspaces.count ? workspaces[i + 1].sortKey : nil
     if let key = SortKey.between(lower, upper) {
@@ -64,8 +65,9 @@ public final class BrowserLibrary {
 
   public func addToArchivedWorkspaces(_ workspace: Workspace) {
     guard !archivedWorkspaces.contains(workspace) else { return }
+    let wasAttached = contains(workspace)
     archivedWorkspaces.append(workspace)
-    attach(workspace)
+    if !wasAttached { attach(workspace) }
     changeLog.touch(workspace)
   }
 
@@ -114,7 +116,7 @@ public final class BrowserLibrary {
     guard pagePreferences.contains(where: { $0 === preference }) else { return }
     pagePreferences.removeAll { $0 === preference }
     if preference.library === self { preference.library = nil }
-    changeLog.removeSite(key: PagePreference.normalizedHost(preference.host)?.lowercased() ?? "")
+    changeLog.removeSite(key: SiteRecord.key(for: preference.host))
   }
 
   /// Rebuilds the graph without recording changes (session restore / import).
