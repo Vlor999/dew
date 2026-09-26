@@ -1,0 +1,265 @@
+import DewCore
+import SwiftUI
+
+/// Preferences › Shortcuts: shortcut-system preferences, then every remappable command
+/// grouped by category with click-to-record keycap boxes, conflict flags and reset.
+struct ShortcutsRemappingView: View {
+  @Environment(Palette.self) private var palette: Palette?
+  private var theme: CommandTheme { CommandTheme(palette) }
+  let env: CommandEnvironment
+
+  @State private var activeCommand: CommandID?
+  @State private var searchText = ""
+  @State private var filterConflicts = false
+  @State private var confirmReset = false
+
+  private var store: ShortcutStore { env.shortcuts }
+
+  /// Commands with a row, a persisted id and no fixed shortcut, in palette order, grouped by category; commands with a
+  /// default shortcut first within each category.
+  private func sections(conflicting: Set<Shortcut>) -> [(CommandCategory, [PaletteCommand])] {
+    _ = store.revision
+    let remappable = Set(env.registry.remappableOrder)
+    let terms = searchText.lowercased().split(separator: " ", omittingEmptySubsequences: true)
+    var result: [(CommandCategory, [PaletteCommand])] = []
+    for command in env.paletteCommands() where remappable.contains(command.id) && !command.immutableShortcut {
+      let haystack = (command.row.title.lowercased() + " " + (command.row.keywords ?? "") + " " + command.shortcutStrings.joined(separator: " "))
+        .split(separator: " ", omittingEmptySubsequences: true)
+      if let last = terms.last {
+        guard terms.dropLast().allSatisfy({ haystack.contains($0) }), haystack.contains(where: { $0.hasPrefix(last) }) else { continue }
+      }
+      if filterConflicts, !store.shortcuts(for: command.id).contains(where: conflicting.contains) { continue }
+      if let index = result.firstIndex(where: { $0.0 == command.row.category }) {
+        result[index].1.append(command)
+      } else {
+        result.append((command.row.category, [command]))
+      }
+    }
+    let defaults = store.defaultStandardMapping
+    return result.map { category, commands in
+      (category, commands.filter { defaults[$0.id] != nil } + commands.filter { defaults[$0.id] == nil })
+    }
+  }
+
+  private var customizeTitle: String { "\(store.remappedCount) changed" }
+
+  var body: some View {
+    let conflicting = store.conflictingShortcuts
+    let conflictingSet = Set(conflicting)
+    let background = theme.background
+    VStack(alignment: .leading, spacing: 15) {
+      ScrollView(.vertical) {
+        LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
+          Section {
+            preferences.padding(.bottom, SettingsMetrics.groupSpacing - 10)
+          } header: {
+            PrefSectionHeader(title: "Options", background: background)
+          }
+
+          Section {
+            ForEach(sections(conflicting: conflictingSet), id: \.0) { category, commands in
+              Section {
+                // One card per category, like every other group in Settings.
+                VStack(spacing: 0) {
+                  ForEach(Array(commands.enumerated()), id: \.element.id) { index, command in
+                    if index > 0 { SettingsHairline() }
+                    ShortcutRemapRow(env: env, command: command, conflicting: conflictingSet,
+                                     active: Binding(get: { activeCommand == command.id }, set: { activeCommand = $0 ? command.id : nil }))
+                      .padding(.horizontal, SettingsMetrics.rowHorizontalPadding)
+                  }
+                }
+                .settingsCard()
+                .padding(.bottom, SettingsMetrics.groupSpacing - 12)
+              } header: {
+                Text(category.sectionTitle)
+                  .font(SettingsMetrics.groupLabelFont)
+                  .foregroundColor(SettingsMetrics.secondaryText)
+                  .padding(.horizontal, SettingsMetrics.rowHorizontalPadding)
+                  .padding(.top, 12)
+                  .padding(.bottom, SettingsMetrics.labelSpacing)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(background)
+              }
+            }
+            Color.clear.frame(height: 100)
+          } header: {
+            VStack(spacing: 0) {
+              // Only once something is changed: the tab already says "Shortcuts".
+              if store.remappedCount > 0 {
+                PrefSectionHeader(title: customizeTitle, background: background)
+              }
+              HStack(spacing: 5) {
+                PrefSearchField(placeholder: "Search shortcuts", text: $searchText)
+                if !store.isDefaultMapping {
+                  Spacer(minLength: 0)
+                  Button("Reset to default") { confirmReset = true }
+                    .buttonStyle(.simple(.secondary, hoveredColor: .alert))
+                    .confirmationDialog("Are you sure?", isPresented: $confirmReset, presenting: store.remappedCount) { count in
+                      Button("Reset \(count) shortcut".pluralize(count: count)) { store.resetAll() }
+                    } message: { count in
+                      Text("This will reset \(count) \("shortcut".pluralize(count: count)) to the default.")
+                    }
+                }
+              }
+              .padding(.vertical, 10)
+              .background(background)
+            }
+          }
+        }
+        .padding(.trailing, 14)
+      }
+      .background(background)
+      .padding(.trailing, -14)
+      .settingsBottomFade()
+
+      if !conflicting.isEmpty {
+        HStack(spacing: 0) {
+          Text("⚠️ You have \(conflicting.count) conflicting shortcuts – please fix this to avoid undefined behavior.")
+            .fontWeight(.medium)
+            .layoutPriority(1)
+          Spacer()
+          Button { filterConflicts.toggle() } label: {
+            Text(filterConflicts ? "Clear filter" : "Show conflicts").frame(width: 120)
+          }
+          .frame(maxWidth: .infinity, alignment: .center)
+          .buttonStyle(.simple(filterConflicts ? theme.accent : .secondary, hoveredColor: theme.accent))
+        }
+      }
+    }
+    .onChange(of: conflicting.isEmpty) { _, noConflicts in
+      if filterConflicts && noConflicts { filterConflicts = false }
+    }
+  }
+
+  @ViewBuilder private var preferences: some View {
+    let settings = env.settings
+    return SettingsGroup {
+      SettingsPicker("Shortcut style", subtitle: "Modern is easy to learn and friendly to single keys.", id: "Preferred Shortcut System",
+                     selection: Binding(get: { settings.settings.shortcutMappingMode }, set: { env.setMappingMode($0) })) {
+        ForEach(ShortcutMappingMode.allCases, id: \.self) { Text($0.title).tag($0) }
+      }
+      if settings.settings.shortcutMappingMode == .traditional {
+        SettingsToggle("Single-key shortcuts", subtitle: "Shortcuts without ⌘, like pressing a letter.", id: "Allow single key shortcuts",
+                       isOn: Binding(get: { settings.settings.enableSingleKeyShortcuts }, set: { settings.settings.enableSingleKeyShortcuts = $0 }))
+      }
+      PrefToggleRow(icon: "f.square.fill", title: "Enter and Leave Focus mode with the same shortcut",
+                    isOn: Binding(get: { settings.settings.mergeEnterAndExitFocusMode }, set: { settings.settings.mergeEnterAndExitFocusMode = $0 }))
+      PrefPickerRow(icon: "exclamationmark.circle.fill", title: "If shortcuts conflict…", pickerWidth: 350,
+                    selection: Binding(get: { settings.settings.shortcutPreference }, set: { settings.settings.shortcutPreference = $0 })) {
+        ForEach(ShortcutModePreference.allCases, id: \.self) { Text($0.text) }
+      }
+      SettingsToggle("Use Control as the override key",
+                     subtitle: settings.settings.overrideModifier == .control ? "Update any shortcuts of yours that use Control."
+                       : "Use it if the Globe (fn) key doesn't work for you.", id: "Use control as override modifier",
+                     isOn: Binding(get: { settings.settings.overrideModifier == .control },
+                                   set: { settings.settings.overrideModifier = $0 ? .control : .function }))
+    }
+  }
+}
+
+/// One command: 40 pt rows, one keycap box per shortcut (plus an empty one while
+/// recording a duplicate), revert/remove buttons on hover, the "Recording shortcut…" popover.
+struct ShortcutRemapRow: View {
+  @Environment(Palette.self) private var palette: Palette?
+  private var theme: CommandTheme { CommandTheme(palette) }
+  let env: CommandEnvironment
+  let command: PaletteCommand
+  let conflicting: Set<Shortcut>
+  @Binding var active: Bool
+
+  private var store: ShortcutStore { env.shortcuts }
+  private var recording: (id: CommandID, shortcut: Shortcut?)? { env.keyboard.recording }
+
+  private var slots: [Shortcut?] {
+    let shortcuts = store.shortcuts(for: command.id)
+    let duplicating = recording?.id == command.id && recording?.shortcut == nil
+    return shortcuts + (shortcuts.isEmpty || duplicating ? [nil] : [])
+  }
+
+  private func isRecording(_ shortcut: Shortcut?) -> Bool { recording?.id == command.id && recording?.shortcut == shortcut }
+
+  var body: some View {
+    let isDefault = store.isDefault(command.id)
+    let conflicted = slots.contains { $0.map(conflicting.contains) ?? false }
+    // One row per command with its keys side by side (settings redesign, 2026-10-30; were one row per key, each with
+    // the command's icon). A changed or clashing command's name is medium weight; a clash gets the warning sign.
+    HStack(spacing: 8) {
+      if conflicted {
+        Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.alert)
+      }
+      Text(command.row.title)
+        .font(SettingsMetrics.titleFont)
+        .fontWeight(conflicted || !isDefault ? .medium : .regular)
+      Spacer(minLength: 8)
+      if active, !isDefault {
+        Button("Revert to Default") { store.resetToDefault(command.id) }
+          .buttonStyle(.basic)
+          .font(SettingsMetrics.subtitleFont)
+      }
+      ForEach(Array(slots.enumerated()), id: \.offset) { _, shortcut in
+        HStack(spacing: 3) {
+          if active, let shortcut {
+            Button { store.clear(shortcut, for: command.id) } label: { Image(systemName: "multiply.circle.fill") }
+              .buttonStyle(.basic)
+              .foregroundColor(.secondary)
+              .help("Remove shortcut")
+          }
+          keys(shortcut)
+        }
+      }
+    }
+    .frame(minHeight: SettingsMetrics.rowMinHeight + 4, alignment: .center)
+    .contentShape(Rectangle())
+    .cmdHover { active = $0 }
+    .contextMenu {
+      Button("Duplicate") { env.keyboard.recording = (command.id, nil) }
+    }
+  }
+
+  /// One shortcut's keycaps in a box you click to record new keys (empty: an unassigned slot).
+  private func keys(_ shortcut: Shortcut?) -> some View {
+    let tokens = shortcut?.strings ?? []
+    let isConflicting = shortcut.map(conflicting.contains) ?? false
+    return HStack(spacing: 2) {
+      if tokens.isEmpty {
+        Text("").font(.system(size: 16, weight: .semibold, design: .rounded)).foregroundColor(.secondary)
+      }
+      ForEach(Array(tokens.enumerated()), id: \.offset) { _, token in
+        // Neutral key glyphs in a neutral chip: the accent is for switches and the selected tab.
+        KeycapView(token: token, size: 16, style: shortcut.map(store.isDisabled) == true ? .plain : .text)
+      }
+    }
+    .padding(.horizontal, 8)
+    .frame(minWidth: 28)
+    .frame(height: 26)
+    .background(isRecording(shortcut) ? theme.accent.opacity(0.3) : active ? theme.accent.opacity(0.15) : Color.primary.opacity(0.07))
+    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(isConflicting ? Color.alert.opacity(0.7) : .clear))
+    .smoothCornerRadius(6)
+    .onTapGesture {
+      env.keyboard.recording = (command.id, shortcut)
+      if !active { active = true }
+    }
+    .popover(isPresented: Binding(get: { isRecording(shortcut) }, set: { if !$0, isRecording(shortcut) { env.keyboard.recording = nil } }),
+             arrowEdge: .top) {
+      RecordingShortcutPopover(env: env)
+    }
+  }
+}
+
+/// "Recording shortcut…" with the live modifier keycaps (override key excluded).
+struct RecordingShortcutPopover: View {
+  let env: CommandEnvironment
+  var body: some View {
+    let flags = env.keyboard.currentModifiers.subtracting(env.overrideFlag).flagStrings
+    VStack(spacing: 8) {
+      Text("Recording shortcut…")
+      HStack(spacing: 2) {
+        ForEach(flags, id: \.self) { flag in
+          KeycapView(token: flag, size: 18, style: flags.contains("shift") ? .secondary : .primary)
+        }
+      }
+    }
+    .padding(.horizontal, 20)
+    .padding(.vertical, 15)
+  }
+}
