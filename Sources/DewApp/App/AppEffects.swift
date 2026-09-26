@@ -172,6 +172,14 @@ final class AppEffects: ActionEffects, TabRuntimeHost {
 
   func didSwitchWorkspace(from: Workspace?, to: Workspace) {
     if to.secondaryTab == nil, app.rightPanel.sideViewType == .sideWebView { app.rightPanel.showing = false }
+    if !app.layout.showLeftPanel {
+      app.sidebar.flashTask?.cancel()
+      app.sidebar.flashWorkspaceSwitcher = true
+      app.sidebar.flashTask = Task { @MainActor [weak app] in
+        do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+        app?.sidebar.flashWorkspaceSwitcher = false
+      }
+    }
     app.refreshDisplayedTabs(immediately: true)
   }
 

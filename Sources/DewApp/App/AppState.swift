@@ -30,6 +30,8 @@ final class AppState {
   let sidebar: SidebarUIState
   @ObservationIgnored private(set) var effects: AppEffects!
   @ObservationIgnored private(set) var dragController: DragController!
+  @ObservationIgnored private(set) var edgeReveal: EdgeRevealController!
+  @ObservationIgnored private(set) var commandHold: CommandHoldMonitor!
   @ObservationIgnored let keyHandlerBox = KeyHandlerBox()
 
   // Window state
@@ -41,6 +43,7 @@ final class AppState {
   private(set) var displayedPrimaryTab: BrowserTab?
   private(set) var displayedSecondaryTab: BrowserTab?
   @ObservationIgnored private var displayDebounce: Task<Void, Never>?
+  @ObservationIgnored private var focusTask: Task<Void, Never>?
 
   /// Hook for the command bar (command-bar track): open "Lazy Search", optionally editing a tab's URL.
   @ObservationIgnored var openCommandBar: (@MainActor (_ request: CommandBarRequest) -> Void)?
@@ -71,6 +74,8 @@ final class AppState {
     rightPanel.windowWidthProvider = { [weak self] in self?.windowWidth }
     effects = AppEffects(app: self)
     dragController = DragController(app: self)
+    edgeReveal = EdgeRevealController(app: self)
+    commandHold = CommandHoldMonitor(app: self)
     actions.effects = effects
     runtime.host = effects
     engine.setUserScripts(PageScripts.all)
@@ -79,6 +84,7 @@ final class AppState {
   /// First launch: seed a workspace; then restore the active pages and start autosave.
   func start() {
     let ws = actions.ensureWorkspaceExists()
+    actions.ensureSharedWithMe()
     if ws.tabs.isEmpty && library.workspaces.count == 1 && session.readAppState(AppStateKey.didSeedDefaultWorkspace) == nil {
       session.writeAppState(AppStateKey.didSeedDefaultWorkspace, "1")
     }
@@ -135,6 +141,21 @@ final class AppState {
     runtime.setVisibleTabs(visible)
     if let focused = focusedTab, runtime.browser(for: focused) != nil { runtime.activate(focused) }
     updatePalette()
+    updateMouseShield()
+    focusDisplayedPage()
+  }
+
+  /// After a switch the page becomes first responder (50 ms, cancellable) unless the user is typing in our chrome
+  /// (rename field, command bar) or a modal is up (old InternalWebView behaviour).
+  private func focusDisplayedPage() {
+    focusTask?.cancel()
+    focusTask = Task { @MainActor [weak self] in
+      do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+      guard let self, self.modals.current == nil, let tab = self.focusedTab, !tab.isNewPage,
+            let window = NSApp.mainWindow, window.isKeyWindow else { return }
+      if window.firstResponder is NSTextView { return }
+      self.runtime.browser(for: tab)?.focusContent()
+    }
   }
 
   func updatePalette() {
@@ -193,6 +214,9 @@ final class SidebarUIState {
   var workspaceDrag: WorkspaceDragSession?
   /// Holding ⌘ for 0.8 s shows workspace number badges.
   var showWorkspaceNumbers = false
+  /// Workspace switched while the sidebar is hidden → the switcher HUD flashes.
+  var flashWorkspaceSwitcher = false
+  @ObservationIgnored var flashTask: Task<Void, Never>?
   /// Live width while the resize divider is dragged (nil otherwise).
   var liveResizeWidth: CGFloat?
   var isDragging: Bool { tabDrag != nil || workspaceDrag != nil }

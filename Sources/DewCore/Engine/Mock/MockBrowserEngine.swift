@@ -170,8 +170,9 @@ public final class MockBrowserHandle: BrowserHandle {
     }
     state.title = entry.title
     state.faviconURL = MockPage.faviconURL(for: url)
-    state.themeColor = MockPage.themeColor(for: url)
-    state.pageTopColor = state.themeColor
+    // Most real pages have a white top and no theme-color; a few hosts get a colourful one (Magic theme testing).
+    state.themeColor = MockPage.hasThemeColor(url) ? MockPage.themeColor(for: url) : nil
+    state.pageTopColor = state.themeColor ?? RGBA(r: 1, g: 1, b: 1)
     state.isAudible = url.path.contains("audio")
     state.hasVideo = url.path.contains("video")
     (view as? MockPageView)?.render(title: entry.title, url: url, error: nil)
@@ -385,11 +386,13 @@ final class MockPageView: NSView {
   }
 
   override func draw(_ dirtyRect: NSRect) {
-    let theme = url.map(MockPage.themeColor(for:)) ?? backgroundColorValue
     NSColor.white.setFill()
     bounds.fill()
-    NSColor(srgbRed: theme.r, green: theme.g, blue: theme.b, alpha: 1).setFill()
-    NSRect(x: 0, y: 0, width: bounds.width, height: 64).fill()
+    if let url, MockPage.hasThemeColor(url) {
+      let theme = MockPage.themeColor(for: url)
+      NSColor(srgbRed: theme.r, green: theme.g, blue: theme.b, alpha: 1).setFill()
+      NSRect(x: 0, y: 0, width: bounds.width, height: 64).fill()
+    }
     guard errorCode == nil else { return }
     let titleAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 30, weight: .bold), .foregroundColor: NSColor.black]
     (title as NSString).draw(at: NSPoint(x: 40, y: 96), withAttributes: titleAttrs)
@@ -456,6 +459,12 @@ public enum MockPage {
     let s = url.host() ?? url.absoluteString
     let sum = s.unicodeScalars.reduce(UInt32(7)) { ($0 &* 31) &+ $1.value }
     return Double(sum % 360) / 360
+  }
+
+  /// Hosts whose mock page declares a theme colour (`theme.test`, and any host containing "color").
+  public static func hasThemeColor(_ url: URL) -> Bool {
+    let host = url.host() ?? ""
+    return host == "theme.test" || host.contains("color") || host.contains("figma") || host.contains("linear")
   }
 
   public static func themeColor(for url: URL) -> RGBA {

@@ -1,10 +1,12 @@
+import AppKit
 import DewCore
 import SwiftUI
 
-/// One page row: 40 pt pitch, 36 pt pill (r10), icon slot 25, title .body, trailing actions,
-/// hover tint, ⋯/lock after 0.3 s, active pill doubling as load progress. STUB.
+/// One page row: 40 pt pitch (constant, a dragged sub-page's too), 36 pt pill (r10 continuous) that doubles as
+/// the load-progress fill on the highlighted row, 25 pt icon slot, sub-page indent 30 with the L-dot indicator,
+/// hover tint, ⋯ / lock after 0.3 s.
 ///
-/// Inputs are computed by the list (cheap, equatable); everything else is read from observable models.
+/// Inputs are computed by the list; everything else is read from observable models (fine-grained invalidation).
 struct TabRowView: View {
   let tab: BrowserTab
   let section: TabListSection
@@ -13,16 +15,545 @@ struct TabRowView: View {
   /// This row is the drag placeholder (dragged tab at its projected slot).
   let isDragPlaceholder: Bool
   @Environment(AppState.self) private var app
+  @Environment(Palette.self) private var palette
+  @Environment(\.tabRowSharedState) private var shared
+
+  @State private var isHovered = false
+  @State private var isLongHovered = false
+  @State private var hoveringLeftHalf = false
+  @State private var longHoverTitle = false
+  @State private var hoveringDone = false
+  @State private var hoverTask: Task<Void, Never>?
+  @State private var titleHoverTask: Task<Void, Never>?
+  @State private var renameText = ""
+
+  private let leftIconWidth: CGFloat = Metrics.leftIconWidth
+  private let tabPadding: CGFloat = Metrics.tabPadding
+
+  private var workspace: Workspace? { tab.workspace }
+  private var isRenaming: Bool { app.sidebar.renamingTabID == tab.id }
+  private var isSelectMode: Bool { workspace?.isSelectMode ?? false }
+  private var isHighlighted: Bool { tab.isPrimary || (tab.isSecondary && app.splitScreenShowsSideTab) }
+  private var hovered: Bool { isHovered && !app.sidebar.isDragging }
+
+  // MARK: Colours
+
+  private func tabColor(opaqueAccent: Bool) -> Color {
+    let base = app.preferences.colorScheme == .magic ? palette.accent : sidebarSectionColor(section, palette: palette)
+    let colored = base.opacity(opaqueAccent ? 1 : 0.25)
+    let grey = palette.background.highlighted(.low)
+    let active = tab.isActiveInTabList
+    let pseudoActive = tab.isPrimary || tab.isSecondary
+    if workspace === app.currentWorkspace {
+      if active || isDragPlaceholder || hovered {
+        return colored.opacity(!active && hovered ? 0.5 : 1)
+      }
+      return grey.opacity(pseudoActive ? 1 : 0)
+    }
+    return hovered ? colored : grey.opacity(active ? 1 : 0)
+  }
+
+  private var showCaretIcon: Bool {
+    tab.collapseChildren
+      || (hovered || tab.urlString == "about:blank")
+      && tab.childTabs.contains { !$0.liveState.pendingDeletion && $0.displayInSideView == tab.displayInSideView }
+  }
+
+  private var showGoBackToLockedURL: Bool { hovered && tab.canGoBackToLockedURL }
+  private var showRenameNudge: Bool { longHoverTitle && tab.isActiveInTabList && !tab.locked && !isRenaming && tab.overriddenTitle == nil }
+
+  // MARK: Body
 
   var body: some View {
-    HStack(spacing: 5) {
-      Text(tab.titleForTabRow).font(.body).lineLimit(1)
-      Spacer()
+    ZStack(alignment: .leading) {
+      HStack(spacing: 0) {
+        if isSubTab {
+          SubTabIndicator(highlighted: tab.isActiveInTabList || isDragPlaceholder, isHovered: hovered, color: tabColor(opaqueAccent: true))
+            .frame(width: leftIconWidth)
+            .padding(.leading, tabPadding)
+        }
+        Button(action: click) {
+          label.tabDragSource(tab)
+        }
+        .buttonStyle(BouncyButtonStyle.tab)
+        .simultaneousGesture(TapGesture(count: 2).onEnded { startRename() })
+        .opacity(isDragPlaceholder ? 0 : 1)
+        .pointerStyle(tab.isActiveInTabList ? nil : .link)
+        .contextMenu { TabRowMenuContent(tab: tab) }
+        .overlay(MiddleClickView { [weak tab] in
+          guard let tab else { return }
+          app.actions.removeTab(tab)
+        })
+        .accessibilityIdentifier("tabRow.\(tab.id.uuidString)")
+      }
+      if isDragPlaceholder {
+        RoundedRectangle(cornerRadius: Metrics.tabRowCornerRadius, style: .continuous)
+          .fill(tabColor(opaqueAccent: false).opacity(0.5))
+          .padding(.vertical, 2)
+          .padding(.leading, isSubTab ? leftIconWidth + 6 : 0)
+          .allowsHitTesting(false)
+      }
     }
-    .padding(.horizontal, 5)
-    .frame(height: 36)
+    .frame(height: Metrics.tabRowPitch)
+    .onChange(of: app.sidebar.isDragging) { _, dragging in
+      if dragging { endHover() }
+    }
+  }
+
+  private var label: some View {
+    ZStack(alignment: .leading) {
+      background
+      HStack(alignment: .center, spacing: 0) {
+        HStack(spacing: tabPadding) {
+          iconSlot.frame(width: leftIconWidth)
+          if showGoBackToLockedURL && showCaretIcon && !isSelectMode && !isRenaming {
+            BackToLockedURLButton(tab: tab)
+              .transition(.offset(x: -10).combined(with: .opacity))
+          }
+          VStack(alignment: .leading, spacing: 0) {
+            if isRenaming {
+              SidebarTextField(placeholder: tab.title ?? tab.url?.absoluteString ?? "Page title", text: $renameText,
+                               font: .systemFont(ofSize: 13), accent: NSColor(palette.accent),
+                               onSubmit: commitRename, onCancel: cancelRename, onResign: { app.sidebar.renamingTabID = nil })
+                .frame(height: 16)
+            } else {
+              TabRowTitle(tab: tab, isHighlighted: isHighlighted, hovered: hovered,
+                          strikethrough: hoveringDone || (tab.parent != nil && shared.hoveringDoneTabID == tab.parent?.id)
+                            || (app.sidebar.hoveringCleanUp && !tab.locked))
+            }
+            if showRenameNudge {
+              Text("double-click to rename")
+                .font(.caption)
+                .foregroundColor(.primary.opacity(0.8))
+                .colorMultiply(tab.displayInSideView ? palette.accentAlt : palette.accent)
+                .transition(.opacity)
+                .shimmering(active: true, animation: .linear(duration: 1.25).delay(0.25).repeatCount(4, autoreverses: true))
+            }
+          }
+          .clipped()
+          .padding(.vertical, -tabPadding + (isSubTab ? 0.5 : 0))
+          .animationWrapper(.interpolatingSpring(duration: 0.2, bounce: 0), value: showRenameNudge)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .onHover { inside in
+          titleHoverTask?.cancel()
+          guard inside, !app.sidebar.isDragging else { longHoverTitle = false; return }
+          titleHoverTask = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            longHoverTitle = true
+          }
+        }
+        .animationWrapper(.interactiveSpring(), value: showGoBackToLockedURL && showCaretIcon && !isSelectMode && !isRenaming)
+        actions
+      }
+      .padding(.horizontal, tabPadding)
+      .padding(.vertical, tabPadding - (isSubTab ? 0.5 : 0))
+    }
+    .frame(height: Metrics.tabPillHeight)
     .padding(.vertical, 2)
-    .padding(.leading, isSubTab ? 30 : 0)
-    .opacity(isDragPlaceholder ? 0.3 : 1)
+    .contentShape(Rectangle())
+  }
+
+  // MARK: Background (TabRowBackground.swift) — hover zones + progress pill
+
+  private var background: some View {
+    GeometryReader { proxy in
+      HStack(spacing: 0) {
+        Color.clear.contentShape(Rectangle()).onHover { hoveringLeftHalf = $0 && !app.sidebar.isDragging }
+        Color.clear
+        Color.clear
+      }
+      .contentShape(Rectangle())
+      .onHover { inside in inside && !app.sidebar.isDragging ? beginHover() : endHover() }
+      RoundedRectangle(cornerRadius: Metrics.tabRowCornerRadius, style: .continuous)
+        .fill(tabColor(opaqueAccent: false))
+        .frame(width: proxy.size.width * Self.acceleratedGrowth(isHighlighted && !tab.isNewPage ? tab.liveState.loadState.progress : 1))
+        .animationWrapper(.interactiveSpring(), value: tab.liveState.loadState.progress)
+        .allowsHitTesting(false)
+    }
+    .clipShape(RoundedRectangle(cornerRadius: Metrics.tabRowCornerRadius, style: .continuous))
+  }
+
+  /// `acceleratedGrowth`: (x² + 0.3) / 1.3 — starts at 23 %, reaches 100 % when loaded.
+  static func acceleratedGrowth(_ x: CGFloat) -> CGFloat { (x * x + 0.3) / 1.3 }
+
+  private func beginHover() {
+    guard !isHovered else { return }
+    isHovered = true
+    workspace?.liveState.hoveringTab = tab
+    hoverTask?.cancel()
+    hoverTask = Task { @MainActor in
+      do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+      isLongHovered = true
+    }
+  }
+
+  private func endHover() {
+    hoverTask?.cancel()
+    hoverTask = nil
+    if workspace?.liveState.hoveringTab === tab { workspace?.liveState.hoveringTab = nil }
+    isHovered = false
+    isLongHovered = false
+    hoveringLeftHalf = false
+  }
+
+  // MARK: Icon slot (tabIconView)
+
+  @ViewBuilder
+  private var iconSlot: some View {
+    if isSelectMode {
+      let selected = workspace?.liveState.selection.contains(tab) == true
+      let parentSelected = tab.parent.map { workspace?.liveState.selection.contains($0) == true } ?? false
+      Image(systemName: selected ? "xmark.square.fill" : "square")
+        .font(.system(size: 13, weight: .bold))
+        .foregroundColor(Color.primary.opacity(parentSelected ? 0.4 : 0.7))
+        .frame(width: 15)
+        .contentShape(Rectangle())
+        .onTapGesture { app.actions.toggleSelection(tab) }
+        .transition(.simplePivotY(reversed: true))
+    } else if showCaretIcon {
+      CollapseCaret(tab: tab)
+    } else {
+      TabRowIcon(tab: tab, isHighlighted: isHighlighted, showBackToLockedURL: showGoBackToLockedURL,
+                 isRenaming: isRenaming, hoveringLeftHalf: hoveringLeftHalf)
+    }
+  }
+
+  // MARK: Trailing actions (TabRowActions.swift)
+
+  @ViewBuilder
+  private var actions: some View {
+    HStack(spacing: 0) {
+      if !isRenaming {
+        if isLongHovered && hovered {
+          Menu {
+            TabRowMenuContent(tab: tab)
+          } label: {
+            Image(systemName: "ellipsis")
+          }
+          .menuStyle(.button)
+          .buttonStyle(.plain)
+          .menuIndicator(.hidden)
+          .rotationEffect(.degrees(-90))
+          .tabActionStyle(.icon)
+          .zIndex(2)
+          .transition(.offset(x: 10).combined(with: .opacity))
+          .accessibilityIdentifier("tabRow.options")
+        }
+        if (isLongHovered && hovered) || tab.locked {
+          let opacity: Double = tab.isActiveInTabList || hovered ? 1 : 0.2
+          LockToggle(tab: tab)
+            .zIndex(3)
+            .opacity(opacity)
+            .animationWrapper(.easeInOut(duration: 0.1), value: opacity)
+            .transition(.offset(x: 10).combined(with: .opacity))
+        }
+        if (isLongHovered || hovered) && !tab.locked {
+          Button { app.actions.removeTab(tab); hoveringDone = false } label: { Image(systemName: "checkmark") }
+            .buttonStyle(TabBindingButtonStyle(hovering: $hoveringDone))
+            .help("Mark as done")
+            .onChange(of: hoveringDone) { _, h in
+              if h { shared.hoveringDoneTabID = tab.id } else if shared.hoveringDoneTabID == tab.id { shared.hoveringDoneTabID = nil }
+            }
+            .zIndex(4)
+            .accessibilityIdentifier("tabRow.done")
+        }
+        if tab.liveState.isAudible || tab.liveState.isMuted {
+          Button {
+            app.runtime.browser(for: tab)?.setAudioMuted(!tab.liveState.isMuted)
+          } label: {
+            Image(systemName: tab.liveState.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+          }
+          .buttonStyle(.plain)
+          .tabActionStyle(.icon)
+          .transition(.scale)
+        }
+        if tab.liveState.miniWindowID != nil {
+          MiniWindowButton(tab: tab)
+            .transition(.scale)
+        }
+      } else {
+        let trimmed = renameText.trimmingCharacters(in: .whitespaces)
+        SaveFromTextFieldButton(showCancelButton: (tab.overriddenTitle?.isEmpty != false && trimmed.isEmpty) || trimmed == tab.overriddenTitle,
+                                action: commitRename)
+      }
+    }
+    .animationWrapper(.interactiveSpring(), value: isLongHovered || tab.locked)
+  }
+
+  // MARK: Actions
+
+  private func click() {
+    if NSApp.currentEvent?.modifierFlags.contains(.command) == true {
+      app.actions.toggleSelection(tab)
+      return
+    }
+    guard let workspace else { return }
+    if let popup = app.runtime.popupHandle(for: tab) {
+      app.actions.goToTab(tab)
+      app.modals.present(.popup(popup, sourceTabID: tab.id))
+      return
+    }
+    if tab.displayInSideView {
+      if workspace.secondaryTab === tab && app.rightPanel.sideViewType == .sideWebView && app.rightPanel.showing {
+        if workspace.liveState.focusedOn == .secondary {
+          withAnimation(.fastSnap) { app.rightPanel.showing.toggle() }
+          app.refreshDisplayedTabs()
+        } else {
+          workspace.liveState.focusedOn = .secondary
+          app.syncEngineVisibility()
+        }
+        return
+      }
+      app.rightPanel.sideViewType = .sideWebView
+      app.actions.goToTab(tab)
+      return
+    }
+    if tab.isPrimary {
+      workspace.liveState.focusedOn = .primary
+      app.syncEngineVisibility()
+      return
+    }
+    app.actions.goToTab(tab)
+  }
+
+  private func startRename() {
+    guard !isSelectMode else { return }
+    renameText = tab.overriddenTitle ?? ""
+    app.sidebar.renamingTabID = tab.id
+  }
+
+  private func commitRename() {
+    app.actions.renameTab(tab, as: renameText.trimmingCharacters(in: .whitespaces))
+    DispatchQueue.main.async { app.sidebar.renamingTabID = nil }
+  }
+
+  private func cancelRename() {
+    renameText = tab.overriddenTitle ?? ""
+    app.sidebar.renamingTabID = nil
+  }
+}
+
+// MARK: - Pieces
+
+/// L-shaped dot glyph (TabRowSubTabIndicator.swift).
+struct SubTabIndicator: View {
+  let highlighted: Bool
+  let isHovered: Bool
+  let color: Color
+
+  var body: some View {
+    VStack(alignment: .center, spacing: 2) {
+      dot.opacity(0)
+      dot
+      HStack(spacing: 2) {
+        dot.opacity(0)
+        dot.opacity(0)
+        dot
+        dot
+        dot.opacity(highlighted ? 1 : 0)
+      }
+      dot.opacity(0)
+      dot.opacity(0)
+    }
+    .foregroundColor(highlighted ? color : .primary)
+    .opacity(highlighted || isHovered ? 1 : 0.2)
+  }
+
+  private var dot: some View { Circle().frame(width: 2, height: 2) }
+}
+
+/// Favicon / grip / rename / back-to-locked icon (TabRowIcon.swift `Icon`).
+struct TabRowIcon: View {
+  let tab: BrowserTab
+  let isHighlighted: Bool
+  let showBackToLockedURL: Bool
+  let isRenaming: Bool
+  let hoveringLeftHalf: Bool
+  @Environment(AppState.self) private var app
+  @State private var firstLoad = true
+
+  private var showActive: Bool {
+    let notLoaded = tab.liveState.loadState == .notLoaded
+    return !app.preferences.onlyColorLoadedTabIcons || isHighlighted || (!notLoaded && !tab.isNewPage)
+  }
+
+  var body: some View {
+    Group {
+      if isRenaming {
+        Image(systemName: "highlighter")
+          .font(.system(size: 13, weight: .bold))
+          .foregroundColor(Color.primary.opacity(0.7))
+          .frame(width: 15)
+      } else if showBackToLockedURL {
+        BackToLockedURLButton(tab: tab)
+      } else if hoveringLeftHalf {
+        VStack(spacing: 0) {
+          Image(systemName: "ellipsis")
+          Image(systemName: "ellipsis")
+        }
+        .rotationEffect(.degrees(-90))
+        .opacity(0.4)
+        .frame(width: 15)
+        .frame(maxHeight: .infinity)
+      } else {
+        TabFaviconView(tab: tab, size: Metrics.faviconSize, firstLoad: $firstLoad)
+      }
+    }
+    .transition(firstLoad ? .asymmetric(insertion: .identity, removal: .simplePivotY(reversed: isRenaming || hoveringLeftHalf))
+                : .simplePivotY(reversed: isRenaming || hoveringLeftHalf))
+    .pointerStyle(.grabIdle)
+    .compositingGroup()
+    .opacity(showActive ? 1 : 0.35)
+    .saturation(showActive ? 1.1 : 0.2)
+    .animationWrapper(.easeInOut(duration: 0.5), value: showActive)
+  }
+}
+
+/// `FaviconView`: 15 pt, r3.2; engine favicon first, then the favicon URL; `dew://` pages show the Dew logo in
+/// accent; fallback `app.fill` @10 %.
+struct TabFaviconView: View {
+  let tab: BrowserTab
+  var size: CGFloat = 15
+  var firstLoad: Binding<Bool>?
+  @Environment(\.faviconLoader) private var loader
+  @Environment(Palette.self) private var palette
+
+  /// The page's favicon URL, else Google's S2 service for the site.
+  private var faviconSource: URL? {
+    if let f = tab.faviconURL { return f }
+    guard let url = tab.url, ["http", "https"].contains(url.scheme ?? "") else { return nil }
+    return FaviconLoader.faviconURL(forSite: url)
+  }
+
+  var body: some View {
+    if let image = tab.liveState.faviconImage ?? faviconSource.flatMap({ loader.entry(for: $0).image }) {
+      Image(nsImage: image)
+        .resizable()
+        .frame(width: size, height: size)
+        .smoothCornerRadius(3.2)
+        .onAppear { firstLoad?.wrappedValue = false }
+    } else {
+      // No icon of its own (one of Dew's pages, or a website without one): the Dew mark.
+      if let mark = DewImage.nsImage(named: DewImage.markName("dew", points: size)) {
+        Image(nsImage: mark).resizable().interpolation(.high).aspectRatio(1, contentMode: .fit).frame(width: size, height: size)
+      }
+    }
+  }
+}
+
+/// Title (TabRowTitle.swift): report/override/search-terms/title; italics, colours, hover brightness, collapsed
+/// "(N pages)" suffix, strikethrough.
+struct TabRowTitle: View {
+  let tab: BrowserTab
+  let isHighlighted: Bool
+  let hovered: Bool
+  let strikethrough: Bool
+  @Environment(\.colorScheme) private var colorScheme
+
+  var body: some View {
+    let loaded = tab.isNewPage || tab.liveState.loadState != .notLoaded
+    let color = loaded ? Color.primary.opacity(isHighlighted ? 1 : 0.7) : Color.secondary
+    let children = tab.collapseChildren
+      ? tab.childTabs.filter { !$0.liveState.pendingDeletion && $0.displayInSideView == tab.displayInSideView }.count : 0
+    HStack {
+      Text(tab.titleForTabRow)
+        .truncationMode(.tail)
+        .animatedStrikethrough(strikethrough, color: .secondary)
+      Text(tab.collapseChildren ? "(\(children) page\(children == 1 ? "" : "s"))" : "")
+        .truncationMode(.tail)
+        .layoutPriority(1)
+        .padding(.leading, -5)
+    }
+    .padding(.trailing, 5)
+    .foregroundColor(color)
+    .brightness(!isHighlighted && hovered ? (colorScheme == .dark ? 0.2 : -0.2) : 0)
+    .animationWrapper(.easeInOut(duration: 0.1), value: isHighlighted || hovered || tab.collapseChildren)
+    .font(!tab.locked && tab.isNewPage ? .body.italic() : .body)
+    .lineLimit(1)
+    .help(tab.title ?? tab.urlString)
+    .padding(.trailing, 2)
+  }
+}
+
+/// Collapse/expand caret (`CollapseSubtabIcon`).
+struct CollapseCaret: View {
+  let tab: BrowserTab
+  @Environment(AppState.self) private var app
+  @State private var hovering = false
+
+  var body: some View {
+    Button { app.actions.toggleCollapse(tab) } label: {
+      Image(systemName: "arrowtriangle.right.fill")
+        .scaleEffect(x: 0.5, y: 1)
+        .rotationEffect(.degrees(tab.collapseChildren ? 0 : 90))
+    }
+    .buttonStyle(TabBindingButtonStyle(hovering: $hovering))
+    .animationWrapper(.interactiveSpring(), value: tab.collapseChildren)
+    .pointerStyle(.link)
+  }
+}
+
+/// "Go back to locked page" (`BackToLockedUrlIcon`).
+struct BackToLockedURLButton: View {
+  let tab: BrowserTab
+  @Environment(AppState.self) private var app
+  @State private var hovering = false
+
+  var body: some View {
+    Button {
+      if let url = app.actions.resetToLockedURL(tab) { app.runtime.navigate(tab, to: url) }
+      hovering = false
+    } label: { Image(systemName: "arrow.left") }
+      .buttonStyle(TabBindingButtonStyle(hovering: $hovering))
+      .help("Go back to locked page")
+  }
+}
+
+/// Lock toggle (`LockIcon` + `LockToggleStyle`): outline ↔ filled lock with a Y flip.
+struct LockToggle: View {
+  let tab: BrowserTab
+  @Environment(AppState.self) private var app
+  @State private var hovered = false
+
+  var body: some View {
+    let isOn = tab.locked
+    let looksClosed = hovered || isOn
+    let fillOpacity: Double = isOn ? (hovered ? 0.6 : 1) : (hovered ? 0.4 : 0)
+    Button {
+      hovered = false
+      app.actions.toggleLock(tab)
+    } label: {
+      ZStack {
+        Image(systemName: looksClosed ? "lock.fill" : "lock.open.fill").opacity(fillOpacity)
+        Image(systemName: looksClosed ? "lock" : "lock.open").opacity(1 - fillOpacity)
+      }
+      .offset(x: looksClosed ? 0 : 1.5)
+      .padding(.leading, looksClosed ? 0 : 2)
+      .rotation3DEffect(.degrees((looksClosed ? -180 : 0) - (isOn ? 0 : 180)), axis: (x: 0, y: 1, z: 0), perspective: 0.5)
+      .contentShape(Rectangle())
+      .animationWrapper(.easeInOut(duration: 0.3), value: isOn)
+      .animationWrapper(.easeInOut(duration: isOn ? 0.1 : 0.3), value: hovered)
+    }
+    .buttonStyle(.plain)
+    .tabActionStyle(.icon)
+    .onHover { hovered = $0 }
+    .help(tab.locked ? "Unlock page" : "Lock page")
+    .accessibilityIdentifier("tabRow.lock")
+  }
+}
+
+/// Mini-window indicator (`MiniWindowIcon`): pip ↔ pip.exit, click returns the page to the main window.
+struct MiniWindowButton: View {
+  let tab: BrowserTab
+  @Environment(AppState.self) private var app
+  @State private var hovering = false
+
+  var body: some View {
+    Button { app.effects.miniWindows.close(tabID: tab.id) } label: {
+      Image(systemName: hovering ? "pip.exit" : "pip").scaleEffect(x: -1)
+    }
+    .buttonStyle(TabBindingButtonStyle(hovering: $hovering))
+    .help("Close mini-window")
   }
 }

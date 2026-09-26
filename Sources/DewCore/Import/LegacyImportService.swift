@@ -1,0 +1,141 @@
+import Foundation
+import GRDB
+
+/// Maps a `LegacySnapshot` (a SigmaOS Core Data store) into Dew's model + history.
+///
+/// Best-effort and idempotent: UUIDs are preserved, workspaces/tabs that already exist are skipped, and the source
+/// store UUID is recorded so a re-run doesn't duplicate. The special "Shared with me" workspace is imported only when it
+/// has pages (as Dew's inbox). Cookies are handled separately (engine `setCookies`).
+@MainActor
+public struct LegacyImportService {
+  public struct Summary: Equatable, Sendable {
+    public var workspaces = 0
+    public var archivedWorkspaces = 0
+    public var tabs = 0
+    public var historyItems = 0
+    public var visits = 0
+    public var pagePreferences = 0
+    public var skippedExisting = 0
+    public var alreadyImported = false
+  }
+
+  public let library: BrowserLibrary
+  public let database: AppDatabase
+
+  public init(library: BrowserLibrary, database: AppDatabase) {
+    self.library = library
+    self.database = database
+  }
+
+  public static func importedMarker(_ snapshot: LegacySnapshot) -> String? { snapshot.sourceStoreUUID }
+
+  /// Applies the snapshot. `force` re-imports even when this source store was imported before.
+  @discardableResult
+  public func apply(_ snapshot: LegacySnapshot, force: Bool = false) throws -> Summary {
+    var summary = Summary()
+    if !force, let marker = snapshot.sourceStoreUUID,
+       let existing = try database.writer.read({ db in try AppStateRecord.fetchOne(db, key: AppStateKey.legacyImportMarker)?.value }),
+       existing == marker {
+      summary.alreadyImported = true
+      return summary
+    }
+
+    let existingTabIDs = Set(library.allTabs.map(\.id) + library.archivedWorkspaces.flatMap(\.tabs).map(\.id))
+    for lw in snapshot.workspaces {
+      if library.workspace(withID: lw.id) != nil { summary.skippedExisting += 1; continue }
+      if lw.isSharedWithMe && lw.tabs.isEmpty { continue }
+      // SigmaOS's quick workspaces: ordinary workspaces now, except an unused one no site names, the
+      // "+" a window was left on, which goes.
+      if lw.autoClosing, !lw.isPrivate, !lw.isArchived, lw.tabs.allSatisfy({ ($0.url ?? "").hasPrefix(BrowserTab.newPageURLPrefix) }),
+         !snapshot.pagePreferences.contains(where: { $0.openIn == lw.id.uuidString }) { continue }
+      let ws = Workspace(id: lw.id, title: lw.title, icon: lw.icon)
+      ws.iconURL = lw.iconURL.flatMap(URL.init(string:))
+      ws.isPrivate = lw.isPrivate
+      // SigmaOS's Separate Profiles: a profile of its own, keyed by the workspace's id (its Chromium profile's).
+      ws.separateCookies = !lw.isPrivate && lw.separateCookies
+      ws.closesWhenEmpty = lw.autoClosing && lw.isPrivate
+      ws.showBadge = lw.showBadge
+      ws.pinnedExtensionIds = Array(lw.pinnedExtensionIDs.prefix(3))
+      ws.activeExtensionIds = lw.activeExtensionIDs
+      if lw.isArchived {
+        library.addToArchivedWorkspaces(ws)
+        ws.archivedTimestamp = lw.archivedTimestamp ?? Date()
+        summary.archivedWorkspaces += 1
+      } else {
+        library.insertIntoWorkspaces(ws, at: CreateWorkspaceUseCase.insertionIndex(in: library))
+        summary.workspaces += 1
+      }
+      var byID: [UUID: BrowserTab] = [:]
+      for lt in lw.tabs where !existingTabIDs.contains(lt.id) {
+        let tab = BrowserTab(id: lt.id, url: lt.url.flatMap(URL.init(string:)), title: lt.title)
+        tab.overriddenTitle = lt.overriddenTitle
+        tab.faviconURL = lt.faviconURL.flatMap(URL.init(string:))
+        tab.displayInSideView = lt.displayInSideView
+        tab.locked = lt.locked
+        tab.lockedURL = lt.lockedURL.flatMap(URL.init(string:))
+        tab.collapseChildren = lt.collapseChildren
+        ws.addToTabs(tab)
+        tab.parent = lt.parentID.flatMap { byID[$0] }
+        byID[lt.id] = tab
+        summary.tabs += 1
+      }
+      ws.primaryTab = lw.primaryTabID.flatMap { byID[$0] }
+      ws.secondaryTab = lw.secondaryTabID.flatMap { byID[$0] }
+    }
+    if let currentID = snapshot.currentWorkspaceID, let current = library.workspaces.first(where: { $0.id == currentID }),
+       library.currentWorkspace == nil || library.currentWorkspace?.tabs.isEmpty == true {
+      library.currentWorkspace = current
+    }
+
+    for lp in snapshot.pagePreferences {
+      guard let host = lp.host else { continue }
+      if library.pagePreferences.contains(where: { PagePreference.normalizedHost($0.host) == PagePreference.normalizedHost(host) }) { continue }
+      let p = PagePreference(id: lp.id ?? UUID(), host: host)
+      p.camera = lp.camera.flatMap(PagePreference.Permission.init(rawValue:))
+      p.microphone = lp.microphone.flatMap(PagePreference.Permission.init(rawValue:))
+      p.location = lp.location.flatMap(PagePreference.Permission.init(rawValue:))
+      p.notifications = lp.notifications.flatMap(PagePreference.Permission.init(rawValue:))
+      p.autoPlay = lp.autoplay.flatMap(PagePreference.Permission.init(rawValue:))
+      p.adBlockSetting = lp.adBlocker.map { $0 == 1 ? .on : .off }
+      p.zoomFactor = lp.zoomFactor
+      p.userAgent = lp.userAgent
+      p.openInWorkspace = PagePreference.OpenInWorkspace(stringValue: lp.openIn)
+      library.addPagePreference(p)
+      summary.pagePreferences += 1
+    }
+
+    let history = snapshot.history
+    let tags = snapshot.tags
+    let marker = snapshot.sourceStoreUUID
+    let counts = try database.writer.write { db -> (Int, Int) in
+      var items = 0, visits = 0
+      for tag in tags {
+        try TagRecord(id: tag.id.uuidString, name: tag.name ?? "Tag", color: tag.color ?? "quick", sortKey: Double(items)).upsert(db)
+      }
+      for h in history {
+        var item = try HistoryItemRecord.filter(Column("url") == h.url).fetchOne(db)
+          ?? HistoryItemRecord(id: nil, url: h.url, title: nil, overriddenTitle: nil, faviconURL: nil, visitCountScore: 0, visitCount: 0, lastVisitAt: nil)
+        item.overriddenTitle = item.overriddenTitle ?? h.overriddenTitle
+        item.faviconURL = item.faviconURL ?? h.faviconURL
+        item.title = item.title ?? h.visits.last(where: { $0.title?.isEmpty == false })?.title
+        item.visitCountScore += h.visitCountScore
+        item.visitCount += h.visitCount
+        item.lastVisitAt = max(item.lastVisitAt ?? .distantPast, h.lastVisitTime ?? .distantPast)
+        try item.save(db)
+        items += 1
+        for v in h.visits {
+          var visit = HistoryVisitRecord(id: nil, itemId: item.id!, visitedAt: v.time ?? h.lastVisitTime ?? Date(), title: v.title, score: v.score,
+                                         workspaceId: nil, tabId: nil)
+          try visit.insert(db)
+          visits += 1
+        }
+        for tagID in h.tagIDs { try HistoryItemTagRecord(itemId: item.id!, tagId: tagID.uuidString).upsert(db) }
+      }
+      if let marker { try AppStateRecord(key: AppStateKey.legacyImportMarker, value: marker).upsert(db) }
+      return (items, visits)
+    }
+    summary.historyItems = counts.0
+    summary.visits = counts.1
+    return summary
+  }
+}

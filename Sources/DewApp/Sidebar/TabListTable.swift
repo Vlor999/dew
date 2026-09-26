@@ -73,6 +73,10 @@ final class TabListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
   private var generation = 0
   private var rebuildScheduled = false
   private let signposter = OSSignposter(subsystem: "com.dewbrowser.macos", category: "sidebar")
+  /// Perf instrumentation: durations (ms) of row rebuild+apply passes.
+  var recordTimings = false
+  private(set) var rebuildDurations: [Double] = []
+  func resetTimings() { rebuildDurations = [] }
 
   init(app: AppState, palette: Palette) {
     self.app = app
@@ -84,7 +88,25 @@ final class TabListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     workspace = ws
     generation += 1
     rebuild(animated: false)
-    scrollToActive()
+    DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.scrollToActive() } }
+    trackActiveTab()
+  }
+
+  /// Keeps the active page scrolled into view when it changes.
+  private func trackActiveTab() {
+    guard let workspace else { return }
+    let gen = generation
+    _ = withObservationTracking {
+      (workspace.primaryTab, workspace.secondaryTab, workspace.liveState.focusedOn)
+    } onChange: { [weak self] in
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          guard let self, self.generation == gen else { return }
+          self.scrollToActive(animated: true)
+          self.trackActiveTab()
+        }
+      }
+    }
   }
 
   func stop() {
@@ -96,18 +118,36 @@ final class TabListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
 
   private func rebuild(animated: Bool) {
     guard let workspace else { return }
+    let t0 = recordTimings ? CACurrentMediaTime() : 0
+    defer { if recordTimings { rebuildDurations.append((CACurrentMediaTime() - t0) * 1000) } }
     let gen = generation
     let state = signposter.beginInterval("buildRows")
     let newRows = withObservationTracking {
       SidebarRowsBuilder.rows(for: workspace, drag: app.sidebar.tabDrag)
     } onChange: { [weak self] in
-      Task { @MainActor [weak self] in
-        guard let self, self.generation == gen else { return }
-        self.scheduleRebuild()
+      // Model mutations happen on the main actor, so this fires synchronously there; mark dirty now and
+      // coalesce the rebuild to the end of the current runloop turn.
+      if Thread.isMainThread {
+        MainActor.assumeIsolated {
+          guard let self, self.generation == gen else { return }
+          self.scheduleRebuild()
+        }
+      } else {
+        Task { @MainActor [weak self] in
+          guard let self, self.generation == gen else { return }
+          self.scheduleRebuild()
+        }
       }
     }
     signposter.endInterval("buildRows", state)
     apply(newRows, animated: animated)
+  }
+
+  /// Runs a pending rebuild now (perf harness: measure a whole "frame" synchronously).
+  func flushPendingRebuild() {
+    guard rebuildScheduled else { return }
+    rebuildScheduled = false
+    rebuild(animated: true)
   }
 
   private func scheduleRebuild() {
@@ -115,7 +155,7 @@ final class TabListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     rebuildScheduled = true
     DispatchQueue.main.async { [weak self] in
       MainActor.assumeIsolated {
-        guard let self else { return }
+        guard let self, self.rebuildScheduled else { return }
         self.rebuildScheduled = false
         self.rebuild(animated: true)
       }
@@ -168,7 +208,7 @@ final class TabListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
   }
 
   /// If `new` equals `old` with exactly one element moved, returns that move.
-  static func singleMove(from old: [String], to new: [String]) -> (from: Int, to: Int)? {
+  static func singleMove<ID: Hashable>(from old: [ID], to new: [ID]) -> (from: Int, to: Int)? {
     guard old.count == new.count, old != new, Set(old) == Set(new) else { return nil }
     var first = 0
     while first < old.count && old[first] == new[first] { first += 1 }
@@ -181,9 +221,18 @@ final class TabListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     return nil
   }
 
-  func scrollToActive() {
-    guard let table, let active = workspace?.activeTab, let i = rows.firstIndex(where: { $0.tab === active }) else { return }
-    table.scrollRowToVisible(i)
+  func scrollToActive(animated: Bool = false) {
+    guard let table, app.sidebar.tabDrag == nil, let active = workspace?.activeTab,
+          let i = rows.firstIndex(where: { $0.tab === active }), let clip = table.enclosingScrollView?.contentView else { return }
+    let rect = table.rect(ofRow: i)
+    let visible = clip.documentVisibleRect
+    guard !visible.contains(rect) else { return }
+    guard animated, app.preferences.enableAnimations else { table.scrollRowToVisible(i); return }
+    let y = rect.minY < visible.minY ? rect.minY : rect.maxY - visible.height
+    NSAnimationContext.runAnimationGroup { ctx in
+      ctx.duration = 0.2
+      clip.animator().setBoundsOrigin(NSPoint(x: 0, y: max(0, y)))
+    }
   }
 
   func row(at index: Int) -> SidebarRow? { rows[safe: index] }

@@ -5,22 +5,23 @@ import Foundation
 /// Every change of an active pointer goes through `setPrimary`/`setSecondary`/`switchWorkspace`, which
 /// stamp `lastAccessed`, prune fresh New Pages and close emptied incognito workspaces.
 @MainActor
+@Observable
 public final class BrowserActions {
-  public let library: BrowserLibrary
-  public let preferences: Preferences
-  public weak var effects: (any ActionEffects)?
-  private let fallbackEffects = NoEffects()
+  @ObservationIgnored public let library: BrowserLibrary
+  @ObservationIgnored public let preferences: Preferences
+  @ObservationIgnored public weak var effects: (any ActionEffects)?
+  @ObservationIgnored private let fallbackEffects = NoEffects()
   private var fx: any ActionEffects { effects ?? fallbackEffects }
 
   /// The previous change was voluntary (user navigated) → successor after removal is next/previous;
   /// otherwise last-accessed. (Was the static `Workspace.voluntaryChange`.)
-  public var voluntaryChange = true
-  private var lastCreated: (tab: BrowserTab, by: BrowserTab)?
-  /// Workspaces that only ever contained New Pages (so emptying them deletes silently, without undo).
-  private var everNavigated: Set<UUID> = []
+  @ObservationIgnored public var voluntaryChange = true
+  @ObservationIgnored private var lastCreated: (tab: BrowserTab, by: BrowserTab)?
+  /// Incognito workspaces that held a real page (so emptying one that never did closes it silently, without undo).
+  @ObservationIgnored private var everNavigated: Set<UUID> = []
   /// A workspace made for pages that had nowhere else (a drop on "+", Move › Create new workspace): Dew Agent names it from
   /// them when Names is on (`createWorkspace(movingIn:)`).
-  public var onWorkspaceMadeForPages: (@MainActor (Workspace) -> Void)?
+  @ObservationIgnored public var onWorkspaceMadeForPages: (@MainActor (Workspace) -> Void)?
 
   public init(library: BrowserLibrary, preferences: Preferences, effects: (any ActionEffects)? = nil) {
     self.library = library
@@ -733,10 +734,6 @@ public final class BrowserActions {
     createWorkspace(title: "", icon: "", tabs: tabs, goTo: goTo, editTitle: editTitle && goTo)
   }
 
-  /// Quick (fixed id, ⚡️, the first of Dew's own): where Q goes, and the pages that don't have a home yet.
-  @discardableResult
-  public func ensureQuick() -> Workspace { library.ensureQuick() }
-
   /// ⌃W: "Private" ✋ (incognito + auto-closing).
   @discardableResult
   public func createPrivateWorkspace() -> Workspace {
@@ -848,11 +845,29 @@ public final class BrowserActions {
       ]))
   }
 
+  /// The special "Shared with me" inbox (fixed UUID, 📬, after the regular workspaces, hidden while empty and not
+  /// current). External links and "open in workspace" defaults land here.
+  @discardableResult
+  public func ensureSharedWithMe() -> Workspace {
+    if let existing = library.workspaces.first(where: \.isSharedWithMe) { return existing }
+    let ws = Workspace(id: Workspace.sharedWithMeWorkspaceId, title: "Shared with me", icon: "📬")
+    library.addToWorkspaces(ws)
+    return ws
+  }
+
+  /// Quick (fixed id, ⚡️, the first of Dew's own, on the left of the bottom bar; never hidden): where Q goes, and the pages that don't have a
+  /// home yet (2026-11-16). Personal always, never incognito, never archived or deleted.
+  @discardableResult
+  public func ensureQuick() -> Workspace { library.ensureQuick() }
+
+  /// "Move this page out of Quick first": Lock in Quick.
+  public static let moveOutOfQuickFirst = "Move this page out of Quick first."
+
   /// Ensures there is at least one workspace (first launch / everything deleted).
   @discardableResult
   public func ensureWorkspaceExists() -> Workspace {
     if let current = library.currentWorkspace, library.workspaces.contains(current) { return current }
-    if let first = library.regularVisibleWorkspaces.first ?? library.workspaces.first {
+    if let first = library.regularVisibleWorkspaces.first ?? library.workspaces.first(where: { !$0.isSpecial }) {
       switchWorkspace(to: first)
       return first
     }

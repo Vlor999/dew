@@ -1,0 +1,199 @@
+import XCTest
+@testable import DewCore
+
+@MainActor
+final class TabRuntimeTests: XCTestCase {
+  private final class Host: TabRuntimeHost {
+    var popups: [(any BrowserHandle, BrowserTab)] = []
+    var dialogs: [any JSDialogRequest] = []
+    func presentPopup(_ popup: any BrowserHandle, for source: BrowserTab) { popups.append((popup, source)) }
+    func present(jsDialog: any JSDialogRequest, for tab: BrowserTab?) -> Bool { dialogs.append(jsDialog); return true }
+  }
+
+  var engine: MockBrowserEngine!
+  private var library: BrowserLibrary!
+  private var ws: Workspace!
+  private var actions: BrowserActions!
+  var runtime: TabRuntime!
+  private var host: Host!
+  private var effects: RecordingEffects!
+  private var db: AppDatabase!
+
+  override func setUp() async throws {
+    engine = MockBrowserEngine(loadDuration: .zero)
+    library = BrowserLibrary()
+    ws = Workspace(title: "W")
+    library.addToWorkspaces(ws)
+    library.currentWorkspace = ws
+    effects = RecordingEffects()
+    actions = BrowserActions(library: library, preferences: Preferences(defaults: UserDefaults(suiteName: "rt-\(UUID())")!), effects: effects)
+    db = try AppDatabase.inMemory()
+    runtime = TabRuntime(engine: engine, library: library, actions: actions, preferences: actions.preferences, history: HistoryStore(database: db))
+    host = Host()
+    runtime.host = host
+  }
+
+  private func openTab(_ url: String) -> BrowserTab {
+    let tab = actions.createTab(in: ws, url: URL(string: url)!, switchToTab: true)!
+    runtime.ensureBrowser(for: tab)
+    return tab
+  }
+
+  func mock(_ tab: BrowserTab) -> MockBrowserHandle { runtime.browser(for: tab) as! MockBrowserHandle }
+
+  private func nextTurn() async { await Task.yield(); try? await Task.sleep(for: .milliseconds(10)) }
+
+  func testLazyBrowserMirrorsStateAndRecordsHistory() async throws {
+    let tab = openTab("https://github.com/dewbrowser")
+    XCTAssertTrue(tab.liveState.hasBrowser)
+    XCTAssertEqual(tab.title, "Github – dewbrowser")
+    XCTAssertEqual(tab.liveState.loadState, .loaded(nil))
+    XCTAssertNotNil(tab.faviconURL)
+    XCTAssertNotNil(tab.liveState.pageTopColor)
+    try await Task.sleep(for: .milliseconds(100))
+    let count = try await HistoryStore(database: db).itemCount()
+    XCTAssertEqual(count, 1)
+  }
+
+  func testNewPagesHaveNoBrowser() {
+    let tab = actions.createTab(in: ws, url: BrowserTab.newPageURL, switchToTab: true)!
+    XCTAssertNil(runtime.ensureBrowser(for: tab))
+    XCTAssertFalse(tab.liveState.hasBrowser)
+  }
+
+  func testTargetBlankOpensForegroundChildTabKeepingTheBrowser() async {
+    let source = openTab("https://a.com")
+    mock(source).simulateWindowOpen(url: URL(string: "https://b.com")!, disposition: .newForegroundTab)
+    await nextTurn()
+    XCTAssertEqual(ws.tabs.count, 2)
+    let child = ws.tabs[1]
+    XCTAssertTrue(child.parent === source, "opened pages are sub-pages of their opener")
+    XCTAssertTrue(ws.primaryTab === child)
+    XCTAssertTrue(child.liveState.hasBrowser, "the engine-created browser is adopted (window.opener survives)")
+    XCTAssertTrue(child.liveState.opener === source)
+    XCTAssertEqual(child.url?.host(), "b.com")
+  }
+
+  func testCommandClickOpensBackgroundChild() async {
+    let source = openTab("https://a.com")
+    mock(source).simulateWindowOpen(url: URL(string: "https://c.com")!, disposition: .newBackgroundTab)
+    await nextTurn()
+    XCTAssertEqual(ws.tabs.count, 2)
+    XCTAssertTrue(ws.primaryTab === source, "background child doesn't steal focus")
+  }
+
+  func testShiftClickOpensInTheOtherPane() async {
+    let source = openTab("https://a.com")
+    mock(source).simulateWindowOpen(url: URL(string: "https://d.com")!, disposition: .newWindow)
+    await nextTurn()
+    let opened = ws.tabs.first { $0 !== source }!
+    XCTAssertTrue(opened.displayInSideView)
+    XCTAssertNil(opened.parent)
+    XCTAssertTrue(ws.secondaryTab === opened)
+  }
+
+  func testWindowOpenWithFeaturesPresentsPopupModalAndCloseReturns() async {
+    let source = openTab("https://a.com")
+    mock(source).simulateWindowOpen(url: URL(string: "https://accounts.example.com")!, disposition: .newPopup,
+                                    features: PopupFeatures(width: 400, height: 500, isPopup: true))
+    await nextTurn()
+    XCTAssertEqual(host.popups.count, 1)
+    XCTAssertTrue(host.popups.first?.1 === source)
+    XCTAssertNotNil(source.liveState.popupBrowserID)
+    XCTAssertEqual(ws.tabs.count, 1, "popups are not tabs")
+    let popup = host.popups[0].0 as! MockBrowserHandle
+    popup.simulateWindowClose()
+    XCTAssertNil(source.liveState.popupBrowserID)
+    XCTAssertTrue(popup.isClosed)
+  }
+
+  func testPopupCanBeSentToSide() async {
+    let source = openTab("https://a.com")
+    mock(source).simulateWindowOpen(url: URL(string: "https://p.com")!, disposition: .newPopup, features: PopupFeatures(width: 1, height: 1, isPopup: true))
+    await nextTurn()
+    let tab = runtime.adoptPopup(host.popups[0].0, inSide: true, asChildOf: nil)
+    XCTAssertNotNil(tab)
+    XCTAssertTrue(tab!.displayInSideView)
+    XCTAssertTrue(tab!.liveState.hasBrowser)
+  }
+
+  func testPageWindowCloseMarksTabDone() {
+    let a = openTab("https://a.com")
+    _ = openTab("https://b.com")
+    mock(a).simulateWindowClose()
+    XCTAssertFalse(ws.tabs.contains(a))
+  }
+
+  func testJSDialogGoesToHost() {
+    let a = openTab("https://a.com")
+    mock(a).simulateJSDialog(.confirm, message: "Sure?")
+    XCTAssertEqual(host.dialogs.count, 1)
+  }
+
+  func testErrorsBecomeLoadState() {
+    let tab = openTab("https://error.test/-105")
+    XCTAssertEqual(tab.liveState.loadState.error?.code, -105)
+  }
+
+  func testBackOnOpenedTabReturnsToOpener() async {
+    let source = openTab("https://a.com")
+    mock(source).simulateWindowOpen(url: URL(string: "https://b.com")!, disposition: .newForegroundTab)
+    await nextTurn()
+    let child = ws.primaryTab!
+    XCTAssertTrue(runtime.canGoBack(child))
+    runtime.goBack(child)
+    XCTAssertTrue(ws.primaryTab === source)
+    XCTAssertFalse(ws.tabs.contains(child))
+  }
+
+  func testUnloadDropsBrowserButKeepsURL() {
+    let tab = openTab("https://a.com")
+    runtime.unload(tab)
+    XCTAssertFalse(tab.liveState.hasBrowser)
+    XCTAssertEqual(tab.url?.host(), "a.com")
+    XCTAssertNil(runtime.browser(for: tab))
+  }
+
+  func testCrashOfVisibleTabRecreatesBrowser() {
+    let tab = openTab("https://a.com")
+    runtime.setVisibleTabs([tab])
+    let before = runtime.browser(for: tab)!.id
+    mock(tab).simulateCrash()
+    XCTAssertNotEqual(runtime.browser(for: tab)?.id, before)
+    XCTAssertTrue(tab.liveState.hasBrowser)
+  }
+
+  func testVisibilityAndActivation() {
+    let a = openTab("https://a.com"), b = openTab("https://b.com")
+    runtime.setVisibleTabs([a])
+    XCTAssertTrue(mock(a).isVisible)
+    XCTAssertFalse(mock(b).isVisible)
+    runtime.activate(b)
+    XCTAssertTrue(mock(b).isActive)
+    XCTAssertFalse(mock(a).isActive, "exactly one active browser per profile")
+  }
+
+  func testUnparentedBrowserBecomesTab() {
+    engine.simulateUnparentedBrowser(url: URL(string: "https://ext.example")!)
+    XCTAssertEqual(ws.tabs.count, 1)
+    XCTAssertTrue(ws.tabs[0].liveState.hasBrowser)
+  }
+
+  func testSuspensionPolicy() {
+    let now = Date()
+    var candidates = (0..<14).map { i in
+      SuspensionPolicy.Candidate(id: UUID(), lastAccessed: now.addingTimeInterval(-Double(i) * 60), isVisible: false)
+    }
+    candidates[12].isPlayingAudio = true
+    candidates[13].inMiniWindow = true
+    candidates[0].isVisible = true
+    let old = SuspensionPolicy.Candidate(id: UUID(), lastAccessed: now.addingTimeInterval(-13 * 3600), isVisible: false)
+    let suspended = Set(SuspensionPolicy.tabsToSuspend(candidates + [old], now: now))
+    XCTAssertTrue(suspended.contains(old.id), "idle > 12 h")
+    XCTAssertFalse(suspended.contains(candidates[0].id), "visible never")
+    XCTAssertFalse(suspended.contains(candidates[5].id), "among the 10 most recent")
+    XCTAssertTrue(suspended.contains(candidates[11].id), "not among the 10 most recent")
+    XCTAssertFalse(suspended.contains(candidates[12].id), "audio exempt")
+    XCTAssertFalse(suspended.contains(candidates[13].id), "mini-window exempt")
+  }
+}

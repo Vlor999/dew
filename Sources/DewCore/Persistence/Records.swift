@@ -207,6 +207,14 @@ public struct HistoryVisitRecord: Codable, Sendable, Equatable, FetchableRecord,
   public mutating func didInsert(_ inserted: InsertionSuccess) { id = inserted.rowID }
 }
 
+public struct TagRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "tag"
+  public var id: String
+  public var name: String
+  public var color: String
+  public var sortKey: Double
+}
+
 public struct HistoryItemTagRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
   public static let databaseTableName = "historyItemTag"
   public var itemId: Int64

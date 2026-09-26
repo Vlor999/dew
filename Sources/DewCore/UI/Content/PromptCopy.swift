@@ -1,0 +1,99 @@
+import Foundation
+
+/// Copy and icons of the page prompts (JS dialogs, permissions, media capture, external apps).
+///
+/// A page prompt is a tab-modal alert: title = tab title or the site's second-level domain, icon = favicon (fallback
+/// `exclamationmark.circle.fill`). Permission prompts other than notifications and screen sharing follow the
+/// notification prompt's sentence ("This website would like to show alerts in Notification Centre.").
+public enum PromptCopy {
+  public static let fallbackAlertTitle = "This website wants to tell you something."
+  public static let fallbackAlertIcon = "exclamationmark.circle.fill"
+
+  /// Tab-modal alert title: tab title → site → fallback. A tab title that is just the
+  /// origin host is shortened to the second-level domain.
+  public static func alertTitle(tabTitle: String?, origin: URL?) -> String {
+    if let tabTitle, !tabTitle.isEmpty, tabTitle != origin?.host() { return tabTitle }
+    return SiteName.secondLevelDomain(of: origin) ?? fallbackAlertTitle
+  }
+
+  /// A permission row: SF Symbol + what the site wants to do.
+  public struct Row: Hashable, Sendable {
+    public var icon: String
+    public var label: String
+    public init(icon: String, label: String) { self.icon = icon; self.label = label }
+  }
+
+  /// Stable display order of permission kinds.
+  public static let permissionOrder: [PermissionKind] = [
+    .camera, .microphone, .screenCapture, .geolocation, .notifications, .clipboard, .midi, .idleDetection,
+    .multipleDownloads, .storageAccess, .localFonts, .windowManagement, .protocolHandler, .other
+  ]
+
+  public static func row(for kind: PermissionKind) -> Row {
+    switch kind {
+    case .camera: return .init(icon: "camera.fill", label: "Use your camera")
+    case .microphone: return .init(icon: "mic.fill", label: "Use your microphone")
+    case .screenCapture: return .init(icon: "rectangle.inset.filled.on.rectangle", label: "Share your screen")
+    case .geolocation: return .init(icon: "location.fill", label: "Know your location")
+    case .notifications: return .init(icon: "bell.badge.fill", label: "Show alerts in Notification Centre")
+    case .clipboard: return .init(icon: "doc.on.clipboard.fill", label: "See text and images copied to the clipboard")
+    case .midi: return .init(icon: "pianokeys", label: "Use your MIDI devices")
+    case .idleDetection: return .init(icon: "hourglass", label: "Know when you're actively using this device")
+    case .multipleDownloads: return .init(icon: "arrow.down.circle.fill", label: "Download multiple files")
+    case .storageAccess: return .init(icon: "externaldrive.fill", label: "Use its cookies and site data on other sites")
+    case .localFonts: return .init(icon: "textformat", label: "Use the fonts installed on your Mac")
+    case .windowManagement: return .init(icon: "macwindow.on.rectangle", label: "Manage windows on all your displays")
+    case .protocolHandler: return .init(icon: "link", label: "Open links of a certain type")
+    case .other: return .init(icon: "exclamationmark.circle.fill", label: "Use a feature of your Mac")
+    }
+  }
+
+  public static func rows(for kinds: Set<PermissionKind>) -> [Row] {
+    permissionOrder.filter(kinds.contains).map(row(for:))
+  }
+
+  public static func rows(for kinds: Set<MediaCaptureKind>) -> [Row] {
+    var result: [Row] = []
+    if kinds.contains(.camera) { result.append(row(for: .camera)) }
+    if kinds.contains(.microphone) { result.append(row(for: .microphone)) }
+    if kinds.contains(.screenVideo) || kinds.contains(.screenAudio) { result.append(row(for: .screenCapture)) }
+    return result
+  }
+
+  /// Prompt sentence: the notification sentence for a single notification request, otherwise
+  /// "This website would like to:" followed by the rows.
+  public static func permissionText(for kinds: Set<PermissionKind>) -> String {
+    if kinds == [.notifications] { return "This website would like to show alerts in Notification Centre." }
+    return "This website would like to:"
+  }
+
+  /// Icon when the page has no favicon: the first requested kind's symbol.
+  public static func permissionIcon(for kinds: Set<PermissionKind>) -> String {
+    rows(for: kinds).first?.icon ?? fallbackAlertIcon
+  }
+
+  public static func mediaCaptureIcon(for kinds: Set<MediaCaptureKind>) -> String {
+    rows(for: kinds).first?.icon ?? fallbackAlertIcon
+  }
+
+  /// `getDisplayMedia` goes through the "Share your screen?" prompt.
+  public static func isScreenShare(_ kinds: Set<MediaCaptureKind>) -> Bool {
+    kinds.contains(.screenVideo) || kinds.contains(.screenAudio)
+  }
+
+  /// Host shown in prompts: host without a leading "www.", or "This website".
+  public static func host(_ url: URL?) -> String {
+    guard var host = url?.host(), !host.isEmpty else { return "This website" }
+    if host.hasPrefix("www.") { host.removeFirst(4) }
+    return host
+  }
+
+  /// External app name as displayed: the bundle's `CFBundleExecutable`,
+  /// else its display name without ".app".
+  public static func appName(bundleExecutable: String?, bundleURL: URL?) -> String? {
+    if let bundleExecutable, !bundleExecutable.isEmpty { return bundleExecutable }
+    guard let bundleURL else { return nil }
+    let name = bundleURL.deletingPathExtension().lastPathComponent
+    return name.isEmpty ? nil : name
+  }
+}

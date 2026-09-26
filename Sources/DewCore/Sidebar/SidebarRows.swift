@@ -13,19 +13,38 @@ public struct SidebarRow: Identifiable, Equatable {
     case emptyDropArea(TabListSection)
   }
 
+  /// Cheap stable identity (no string building per rebuild). Tab rows are keyed by (tab id, section): moving
+  /// between sections is a new identity, like the old `.id(EquatableTuple(tab.id, section))`.
+  public struct RowID: Hashable, Sendable, CustomStringConvertible {
+    public enum Kind: UInt8, Sendable { case header, tab, create, empty }
+    public var kind: Kind
+    public var tabID: UUID?
+    public var section: TabListSection?
+    public var description: String {
+      switch kind {
+      case .header: return "header.\(section?.rawValue ?? "")"
+      case .tab: return "tab.\(tabID?.uuidString ?? "").\(section?.rawValue ?? "")"
+      case .create: return "create.\(section?.rawValue ?? "empty")"
+      case .empty: return "empty.\(section?.rawValue ?? "")"
+      }
+    }
+  }
+
   public var kind: Kind
-  /// Stable identity. BrowserTab rows are keyed by (tab id, section): moving between sections is a new identity.
-  public var id: String
+  public var id: RowID
 
   public init(kind: Kind) {
     self.kind = kind
     switch kind {
-    case .header(let s): id = "header.\(s.rawValue)"
-    case .tab(let t, let s): id = "tab.\(t.id.uuidString).\(s.rawValue)"
-    case .createPage(let s): id = "create.\(s?.rawValue ?? "empty")"
-    case .emptyDropArea(let s): id = "empty.\(s.rawValue)"
+    case .header(let s): id = RowID(kind: .header, tabID: nil, section: s)
+    case .tab(let t, let s): id = RowID(kind: .tab, tabID: t.id, section: s)
+    case .createPage(let s): id = RowID(kind: .create, tabID: nil, section: s)
+    case .emptyDropArea(let s): id = RowID(kind: .empty, tabID: nil, section: s)
     }
   }
+
+  /// Readable identity for tests / logs ("header.main", "tab.<uuid>.side", "create.empty", "empty.side").
+  public var debugID: String { id.description }
 
   public var tab: BrowserTab? { if case .tab(let t, _) = kind { return t } else { return nil } }
 

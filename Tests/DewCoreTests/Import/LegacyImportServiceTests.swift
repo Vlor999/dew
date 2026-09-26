@@ -1,0 +1,100 @@
+import GRDB
+import XCTest
+@testable import DewCore
+
+@MainActor
+final class LegacyImportServiceTests: XCTestCase {
+  private func snapshot() -> LegacySnapshot {
+    let parent = UUID(), child = UUID(), side = UUID()
+    let ws = LegacyWorkspace(id: UUID(), title: "Work", icon: "💼", iconURL: nil, isPrivate: false, separateCookies: true,
+                             autoClosing: false, isArchived: false, archivedTimestamp: nil, showBadge: false,
+                             pinnedExtensionIDs: ["a", "b", "c", "d"], activeExtensionIDs: [], primaryTabID: child, secondaryTabID: side,
+                             isSharedWithMe: false, tabs: [
+                              LegacyTab(id: parent, url: "https://a.com", title: "A", overriddenTitle: nil, faviconURL: nil,
+                                        displayInSideView: false, isShared: false, locked: true, lockedURL: "https://a.com",
+                                        collapseChildren: false, snoozeDate: nil, parentID: nil, list: .primary),
+                              LegacyTab(id: child, url: "https://a.com/1", title: "A1", overriddenTitle: "Mine", faviconURL: nil,
+                                        displayInSideView: false, isShared: false, locked: false, lockedURL: nil,
+                                        collapseChildren: false, snoozeDate: nil, parentID: parent, list: .primary),
+                              LegacyTab(id: side, url: "https://s.com", title: "S", overriddenTitle: nil, faviconURL: nil,
+                                        displayInSideView: true, isShared: false, locked: false, lockedURL: nil,
+                                        collapseChildren: false, snoozeDate: nil, parentID: nil, list: .side)
+                             ])
+    let archived = LegacyWorkspace(id: UUID(), title: "Old", icon: "📦", iconURL: nil, isPrivate: false, separateCookies: false,
+                                   autoClosing: false, isArchived: true, archivedTimestamp: Date(timeIntervalSince1970: 100), showBadge: false,
+                                   pinnedExtensionIDs: [], activeExtensionIDs: [], primaryTabID: nil, secondaryTabID: nil,
+                                   isSharedWithMe: false, tabs: [])
+    let history = LegacyHistoryItem(id: UUID(), url: "https://a.com", overriddenTitle: nil, faviconURL: nil, visitCountScore: 300,
+                                    visitCount: 3, lastVisitTime: Date(), visits: [LegacyVisit(time: Date(), title: "A")], tagIDs: [])
+    var s = LegacySnapshot(sourceStoreUUID: "STORE-1", userID: nil, currentWorkspaceID: ws.id, workspaces: [ws, archived],
+                           history: [history], tags: [], pagePreferences: [], globalPinnedExtensionIDs: [], globalActiveExtensionIDs: [],
+                           stats: LegacyImportStats(), warnings: [])
+    s.pagePreferences = [LegacyPagePreference(id: nil, host: "meet.google.com", camera: 1, microphone: 1, location: nil,
+                                              notifications: nil, autoplay: nil, adBlocker: nil, popOutsEnabled: false,
+                                              zoomFactor: 1.1, userAgent: nil, openIn: nil)]
+    return s
+  }
+
+  func testImportBuildsGraphAndIsIdempotent() throws {
+    let db = try AppDatabase.inMemory()
+    let library = BrowserLibrary()
+    let service = LegacyImportService(library: library, database: db)
+    let s = snapshot()
+    let summary = try service.apply(s)
+    XCTAssertEqual(summary.workspaces, 1)
+    XCTAssertEqual(summary.archivedWorkspaces, 1)
+    XCTAssertEqual(summary.tabs, 3)
+    XCTAssertEqual(summary.historyItems, 1)
+    XCTAssertEqual(summary.pagePreferences, 1)
+    let ws = try XCTUnwrap(library.workspaces.first)
+    XCTAssertEqual(ws.title, "Work")
+    XCTAssertEqual(ws.pinnedExtensionIds.count, 3, "pins capped at 3")
+    XCTAssertEqual(ws.profileKind, .isolated(id: ws.id.uuidString))
+    XCTAssertEqual(ws.tabs.map(\.title), ["A", "A1", "S"])
+    XCTAssertEqual(ws.tabs[1].parent?.title, "A")
+    XCTAssertEqual(ws.primaryTab?.title, "A1")
+    XCTAssertEqual(ws.secondaryTab?.title, "S")
+    XCTAssertTrue(ws.tabs[0].locked)
+    XCTAssertTrue(library.currentWorkspace === ws)
+    XCTAssertEqual(library.archivedWorkspaces.first?.title, "Old")
+    XCTAssertEqual(library.pagePreference(for: URL(string: "https://meet.google.com/x"))?.camera, .always)
+    XCTAssertNil(library.pagePreference(for: URL(string: "https://meet.google.com/x"))?.popOutSetting, "a site's mini-window switch isn't brought over")
+
+    let again = try service.apply(s)
+    XCTAssertTrue(again.alreadyImported)
+    XCTAssertEqual(library.allTabs.count, 3)
+  }
+
+  func testImportedSessionPersistsAndRestores() async throws {
+    let db = try AppDatabase.inMemory()
+    let library = BrowserLibrary()
+    let store = SessionStore(database: db, library: library)
+    store.startAutosave()
+    try LegacyImportService(library: library, database: db).apply(snapshot())
+    await store.waitForWrites()
+    let restored = try SessionStore.loadLibrary(from: db)
+    XCTAssertEqual(restored.workspaces.first?.tabs.count, 3)
+    XCTAssertEqual(restored.workspaces.first?.tabs[1].parent?.title, "A")
+  }
+
+  /// Real-store end-to-end (reader + import) when a /tmp copy of a real dev store exists (counts only).
+  func testRealStoreImportSmoke() throws {
+    let copy = URL(fileURLWithPath: "/tmp/sigmaos-legacy-copy/Model.sqlite")
+    guard FileManager.default.fileExists(atPath: copy.path) else { throw XCTSkip("no SigmaOS store copy") }
+    let temp = try LegacyStoreLocator().copyToTemporaryDirectory(copy)
+    defer { try? LegacyStoreLocator().removeTemporaryCopy(temp) }
+    let snapshot = try LegacyStoreReader(storeURL: temp).read(maxHistoryItems: 2_000)
+    let db = try AppDatabase.inMemory()
+    let library = BrowserLibrary()
+    let summary = try LegacyImportService(library: library, database: db).apply(snapshot)
+    XCTAssertGreaterThan(summary.workspaces + summary.archivedWorkspaces, 0)
+    for ws in library.workspaces {
+      for (i, tab) in ws.tabs.enumerated() where tab.parent != nil {
+        let parentIndex = ws.tabs.firstIndex(of: tab.parent!) ?? -1
+        XCTAssertLessThan(parentIndex, i, "parent precedes child")
+        XCTAssertNil(tab.parent?.parent, "depth ≤ 1")
+      }
+    }
+    print("SigmaOS import smoke: workspaces=\(summary.workspaces) archived=\(summary.archivedWorkspaces) tabs=\(summary.tabs) history=\(summary.historyItems) visits=\(summary.visits)")
+  }
+}

@@ -1,0 +1,149 @@
+import AppKit
+import DewCore
+import SwiftUI
+
+/// Tab context menu / ⋯ pull-down.
+/// Backend-only items (Share with people, co-browsing) are present but disabled.
+struct TabRowMenuContent: View {
+  let tab: BrowserTab
+  @Environment(AppState.self) private var app
+
+  private var workspace: Workspace? { tab.workspace }
+  private var isSelectMode: Bool { workspace?.isSelectMode ?? false }
+  private var selectionOrTab: [BrowserTab] { isSelectMode ? (workspace?.liveState.selection ?? [tab]) : [tab] }
+
+  var body: some View {
+    Button { markDone() } label: { Label("Mark as done", systemImage: "checkmark") }
+    Button { for t in selectionOrTab { app.effects.unload(t) } } label: { Label("Free (unload)", systemImage: "bolt.fill") }
+      .disabled(!isSelectMode && !tab.liveState.hasBrowser)
+    Divider()
+    // Nothing is locked in Quick.
+    if workspace?.isQuick != true {
+      if isSelectMode {
+        Button { app.actions.lockTabs(selectionOrTab, locked: true) } label: { Label("Lock all", systemImage: "lock") }
+        Button { app.actions.lockTabs(selectionOrTab, locked: false) } label: { Label("Unlock all", systemImage: "lock.open") }
+      } else {
+        Button { app.actions.toggleLock(tab) } label: {
+          Label(tab.locked ? "Unlock" : "Lock", systemImage: tab.locked ? "lock.open" : "lock")
+        }
+      }
+    }
+    Menu {
+      Button { if let url = app.actions.resetToLockedURL(tab) { app.runtime.navigate(tab, to: url) } } label: {
+        Label("Reset to Locked URL", systemImage: "arrow.left")
+      }
+      .disabled(!tab.canGoBackToLockedURL)
+      Button { app.openCommandBar?(CommandBarRequest(mode: .editURL(tabID: tab.id))) } label: {
+        Label("Edit locked URL", systemImage: "lock.doc")
+      }
+      Button { app.actions.replaceLockedURLWithCurrent(tab) } label: {
+        Label("Replace locked URL with current", systemImage: "lock.doc")
+      }
+      .disabled(!tab.canGoBackToLockedURL)
+    } label: {
+      Label("Locked Navigation", systemImage: "lock.rotation")
+    }
+    .disabled(isSelectMode || !tab.locked)
+    Divider()
+    Button { app.sidebar.renamingTabID = tab.id } label: { Label("Rename", systemImage: "character.cursor.ibeam") }
+    if isSelectMode {
+      Button { for t in selectionOrTab where !t.isSubTab { app.actions.makeSubtab(t, canUndo: false) } } label: {
+        Label("Indent", systemImage: "chevron.right")
+      }
+      Button { for t in selectionOrTab where t.isSubTab { app.actions.removeSubtab(t, canUndo: false) } } label: {
+        Label("Remove indents", systemImage: "chevron.left")
+      }
+    } else if tab.isSubTab {
+      Button { app.actions.removeSubtab(tab) } label: { Label("Remove indent", systemImage: "chevron.left") }
+    } else {
+      Button { app.actions.makeSubtab(tab) } label: { Label("Indent", systemImage: "chevron.right") }
+        .disabled(workspace?.primaryTabs.first === tab || SubtabUseCase.attachmentParent(for: tab) == nil)
+    }
+    if !isSelectMode {
+      Button { app.actions.duplicateTab(tab) } label: { Label("Duplicate", systemImage: "doc.on.doc") }
+    }
+    Button {} label: { Label("Tag with…", systemImage: "tag") }
+      .disabled(true)
+    if tab.liveState.isMuted {
+      Button { app.runtime.browser(for: tab)?.setAudioMuted(false) } label: { Label("Unmute page", systemImage: "speaker.wave.2.fill") }
+    } else {
+      Button { app.runtime.browser(for: tab)?.setAudioMuted(true) } label: { Label("Mute page", systemImage: "speaker.slash.fill") }
+        .disabled(!tab.liveState.hasBrowser)
+    }
+    Divider()
+    Button { for t in selectionOrTab { app.actions.toggleTabInSideView(t) } } label: {
+      Label(tab.displayInSideView ? "Shift to Main area" : "Shift to Split screen",
+            systemImage: tab.displayInSideView ? "rectangle.lefthalf.inset.fill" : "rectangle.righthalf.inset.fill")
+    }
+    if tab.liveState.miniWindowID != nil {
+      Button { app.effects.miniWindows.close(tabID: tab.id) } label: { Label("Return to main window", systemImage: "pip.exit") }
+    } else {
+      Button { app.effects.openMiniWindows(for: [tab]) } label: { Label("Open in mini-window", systemImage: "pip") }
+    }
+    Menu {
+      ForEach(app.library.visibleWorkspaces.filter { $0 !== workspace && !$0.isSpecial }) { target in
+        Button(target.titleWithIcon()) {
+          for (i, t) in selectionOrTab.enumerated() where t.parent.map({ !selectionOrTab.contains($0) }) ?? true {
+            app.actions.moveTab(t, to: target, stackUndo: i != 0)
+          }
+        }
+      }
+      Divider()
+      Button("Create new workspace") {
+        let roots = selectionOrTab.filter { t in t.parent.map { !selectionOrTab.contains($0) } ?? true }
+        app.actions.createWorkspace(movingIn: roots)
+      }
+    } label: {
+      Label("Move to…", systemImage: "arrow.left.arrow.right")
+    }
+    Divider()
+    Menu {
+      if isSelectMode {
+        Button("Quit multiselect") { if let ws = workspace { app.actions.clearSelection(in: ws) } }
+      } else {
+        Button("Select") { app.actions.toggleSelection(tab) }
+      }
+      if let ws = workspace, ws.liveState.selection.count == ws.tabs.count, isSelectMode {
+        Button("Deselect all") { app.actions.clearSelection(in: ws) }
+      } else if let ws = workspace {
+        Button("Select all") { app.actions.selectAll(in: ws) }
+      }
+    } label: {
+      Label("Multi-select", systemImage: "checklist")
+    }
+    Divider()
+    Menu {
+      Button {
+        if let url = tab.url { NSSharingServicePicker(items: [url]).show(relativeTo: .zero, of: NSApp.keyWindow?.contentView ?? NSView(), preferredEdge: .minY) }
+      } label: { Label("Send outside Dew", systemImage: "square.and.arrow.up") }
+      Button {
+        guard let url = tab.url else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.absoluteString, forType: .string)
+        app.toasts.post(Toast(title: "Copied link", text: url.host() ?? "", icon: "link", iconColorRole: .accent))
+      } label: { Label("Copy link", systemImage: "link") }
+    } label: {
+      Label("Share", systemImage: "paperplane.fill")
+    }
+    Menu {
+      Button("Add to Shared Section") {}.disabled(true)
+      Button("Create a Private copy") {}.disabled(true)
+      Divider()
+      Button("Turn on co-browsing") {}.disabled(true)
+    } label: {
+      Label("Co-browsing", systemImage: "person.line.dotted.person.fill")
+    }
+    .disabled(true)
+    if let host = tab.url?.host() {
+      Divider()
+      Button {} label: { Label("Settings for \(host)", systemImage: "doc.badge.gearshape") }
+        .disabled(true)
+    }
+  }
+
+  private func markDone() {
+    let targets = selectionOrTab.filter { t in t.parent.map { !selectionOrTab.contains($0) } ?? true }
+    for (i, t) in targets.enumerated() { app.actions.removeTab(t, stackUndo: i != 0) }
+    if isSelectMode, let ws = workspace { app.actions.clearSelection(in: ws) }
+  }
+}
