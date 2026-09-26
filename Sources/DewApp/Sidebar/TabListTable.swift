@@ -190,7 +190,7 @@ final class TabListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
   }
 
   /// If `new` equals `old` with exactly one element moved, returns that move.
-  static func singleMove(from old: [String], to new: [String]) -> (from: Int, to: Int)? {
+  static func singleMove<ID: Hashable>(from old: [ID], to new: [ID]) -> (from: Int, to: Int)? {
     guard old.count == new.count, old != new, Set(old) == Set(new) else { return nil }
     var first = 0
     while first < old.count && old[first] == new[first] { first += 1 }

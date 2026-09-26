@@ -65,14 +65,14 @@ final class TabDragRulesTests: XCTestCase {
     let rows = SidebarRowsBuilder.rows(for: ws, drag: s)
     let tabRows = rows.compactMap(\.tab).map(\.title)
     XCTAssertEqual(tabRows, ["b", "a", "c"], "children hidden; dragged row at the projected slot")
-    XCTAssertTrue(rows.contains { $0.id == "header.main" }, "Main divider appears while dragging")
-    XCTAssertTrue(rows.contains { $0.id == "header.side" } && rows.contains { $0.id == "empty.side" }, "Side section + empty drop area appear")
+    XCTAssertTrue(rows.contains { $0.debugID == "header.main" }, "Main divider appears while dragging")
+    XCTAssertTrue(rows.contains { $0.debugID == "header.side" } && rows.contains { $0.debugID == "empty.side" }, "Side section + empty drop area appear")
     _ = c
   }
 
   func testRowsWithoutDrag() {
     let a = tab("a"); tab("a1", parent: a); let b = tab("b"); b.displayInSideView = true
-    let rows = SidebarRowsBuilder.rows(for: ws, drag: nil).map(\.id)
+    let rows = SidebarRowsBuilder.rows(for: ws, drag: nil).map(\.debugID)
     XCTAssertEqual(rows.first, "header.main")
     XCTAssertTrue(rows.contains("create.main"))
     XCTAssertTrue(rows.contains("header.side"))
