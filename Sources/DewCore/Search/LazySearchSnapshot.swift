@@ -77,7 +77,8 @@ public struct LazySearchSnapshot: Sendable {
   public static func capture(_ env: CommandEnvironment) -> LazySearchSnapshot {
     let ctx = env.context
     let commands = env.paletteCommands().map { CommandRowSnapshot(id: $0.id, row: $0.row, keycaps: $0.shortcutStrings) }
-    let history = ctx.historyEntries()
+    let history = env.syntheticHistory.isEmpty ? ctx.historyEntries()
+      : (ctx.historyEntries() + env.syntheticHistory).sorted { $0.visitScore > $1.visitScore }
     env.lazySearchCache.update(history)
     return LazySearchSnapshot(
       workspaces: ctx.workspaces, currentWorkspaceID: ctx.currentWorkspaceID, tabs: ctx.tabs, recentlyClosedTabs: ctx.recentlyClosedTabs,

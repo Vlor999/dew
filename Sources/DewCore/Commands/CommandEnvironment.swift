@@ -78,7 +78,13 @@ public final class CommandEnvironment {
 
   public func definition(_ id: CommandID) -> CommandDefinition? { registry[id] }
 
+  /// Last command run through `run(_:)` (shortcut pipeline, command bar, menus) — E2E / diagnostics.
+  public private(set) var lastExecutedCommandID: CommandID?
+  /// Extra history rows merged into Lazy Search snapshots (E2E latency stress: `e2eSeedHistory`).
+  public var syntheticHistory: [HistoryEntry] = []
+
   public func run(_ id: CommandID, keyboardShortcut: Bool = false, eventCharacters: String? = nil) {
+    lastExecutedCommandID = id
     if let definition = registry[id] {
       definition.perform(CommandInvocation(env: self, keyboardShortcut: keyboardShortcut, eventCharacters: eventCharacters))
     } else if let classic = DefaultShortcuts.classic.first(where: { $0.trapID == id }) {
