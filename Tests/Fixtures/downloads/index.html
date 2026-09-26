@@ -1,0 +1,34 @@
+<!doctype html>
+<html data-fixture="downloads">
+<head>
+<meta charset="utf-8">
+<title>Downloads</title>
+<link rel="stylesheet" href="/lib/fixture.css">
+<script src="/__config.js"></script>
+<script src="/lib/fixture.js"></script>
+</head>
+<body>
+<h1>Downloads</h1>
+<div class="row"><a class="btn" id="attachment" href="/download/attachment?name=e2e-attachment.txt&size=4096">Content-Disposition: attachment (4 KB)</a></div>
+<div class="row"><a class="btn" id="attr" href="/downloads/plain.txt" download="e2e-renamed.txt">download attribute (renamed)</a></div>
+<div class="row"><a class="btn" id="pdf" href="/download/pdf?name=e2e-document.pdf">PDF attachment</a></div>
+<div class="row"><a class="btn" id="slow" href="/download/slow?size=20971520&rate=2097152&name=e2e-large.bin">Large slow file (20 MB @ 2 MB/s)</a></div>
+<div class="row"><button id="blob">Blob download (JS)</button></div>
+<div class="row"><button id="newtab">window.open → attachment (blank-tab download)</button></div>
+<div class="row"><a class="btn" id="dup1" href="/download/attachment?name=e2e-dup.txt&size=10">Same name twice (de-dup)</a></div>
+<div id="log"></div>
+<script>
+document.getElementById('blob').onclick = function () {
+  const blob = new Blob(['blob download from Dew E2E\n'], {type: 'text/plain'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'e2e-blob.txt';
+  document.body.appendChild(a); a.click(); a.remove();
+  F.report('blobClicked', true);
+};
+document.getElementById('newtab').onclick = function () {
+  F.report('newtabOpened', !!window.open('/download/attachment?name=e2e-from-newtab.txt&size=128'));
+};
+F.ready();
+</script>
+</body>
+</html>
