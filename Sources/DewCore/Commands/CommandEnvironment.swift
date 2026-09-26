@@ -53,6 +53,8 @@ public final class CommandEnvironment {
   public let registry: CommandRegistry
   /// Tokenised history for Lazy Search, kept across presentations.
   public let lazySearchCache = LazySearchIndexCache()
+  /// The app's extensions system (pinned icons, manager, popups); commands prefer it over the context hooks.
+  public weak var extensions: (any ExtensionCommandHandling)?
   public var timing = Timing()
   public var now: () -> Date = Date.init
   /// Current keyboard focus (installed by the AppKit monitor; derived from the context by default).
@@ -76,7 +78,13 @@ public final class CommandEnvironment {
 
   public func definition(_ id: CommandID) -> CommandDefinition? { registry[id] }
 
+  /// Last command run through `run(_:)` (shortcut pipeline, command bar, menus) — E2E / diagnostics.
+  public private(set) var lastExecutedCommandID: CommandID?
+  /// Extra history rows merged into Lazy Search snapshots (E2E latency stress: `e2eSeedHistory`).
+  public var syntheticHistory: [HistoryEntry] = []
+
   public func run(_ id: CommandID, keyboardShortcut: Bool = false, eventCharacters: String? = nil) {
+    lastExecutedCommandID = id
     if let definition = registry[id] {
       definition.perform(CommandInvocation(env: self, keyboardShortcut: keyboardShortcut, eventCharacters: eventCharacters))
     } else if let classic = DefaultShortcuts.classic.first(where: { $0.trapID == id }) {
@@ -302,7 +310,7 @@ extension CommandEnvironment: ModalCenterDelegate {
   public func modalCenterClosePopup() { run(.closePopup) }
 
   public func modalCenterToggleExtensionPopup(_ extensionID: String) {
-    context.toggleExtensionPopup(extensionID)
+    toggleExtensionPopup(extensionID)
     modals.dismiss()
   }
 
@@ -311,6 +319,7 @@ extension CommandEnvironment: ModalCenterDelegate {
   }
 
   public func modalCenterDidChange(from oldValue: Modal?, to newValue: Modal?) {
+    extensions?.modalDidChange(from: oldValue, to: newValue)
     if (oldValue == nil) != (newValue == nil) { context.modalPresentationDidChange(isPresented: newValue != nil) }
   }
 }

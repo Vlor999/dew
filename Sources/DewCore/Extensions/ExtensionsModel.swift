@@ -1,0 +1,240 @@
+import Foundation
+import Observation
+
+/// Where an installed extension is active (old manager sections).
+public enum ExtensionScope: Equatable, Hashable, Sendable {
+  case global
+  case workspace(UUID)
+  case disabled
+}
+
+/// What the launcher (E) does.
+public enum ExtensionLauncherAction: Equatable, Sendable {
+  case openManager
+  case togglePopup(String)
+  case showLauncher
+}
+
+/// Title-row cluster layout (its compact rule).
+public struct ExtensionTitleRowLayout: Equatable, Sendable {
+  /// ⋮ overflow menu instead of the gear.
+  public var showsMenu: Bool
+  /// Pinned icons shown inline (the first `inlineCount` of the pinned list, drawn right-to-left).
+  public var inlineCount: Int
+  /// Pinned extensions only reachable from the ⋮ menu.
+  public var overflowCount: Int
+
+  public static let gearWidth: Double = 32
+
+  public static func make(rowWidth: Double, pinnedCount: Int) -> ExtensionTitleRowLayout {
+    let isSmall = rowWidth < 220 - Double(3 - min(pinnedCount, 3)) * gearWidth
+    let showsMenu = (isSmall && pinnedCount >= 1) || pinnedCount > 3
+    let inline = isSmall ? 0 : min(pinnedCount, 3)
+    return ExtensionTitleRowLayout(showsMenu: showsMenu, inlineCount: inline, overflowCount: pinnedCount - inline)
+  }
+}
+
+/// Activation / pin model over the engine's installed extensions.
+@MainActor
+@Observable
+public final class ExtensionsModel {
+  @ObservationIgnored public let controller: any ExtensionsController
+  @ObservationIgnored private let persistence: any ExtensionSettingsPersistence
+  public private(set) var installed: [ExtensionInfo] = []
+  public private(set) var settings: ExtensionSettings
+  /// Extension just installed through Dew: drives the "New extension!" pin popover.
+  public var newlyInstalledID: String?
+  /// Scope chosen in the install prompt, applied when the extension shows up in `installed`.
+  @ObservationIgnored private var pendingScopes: [String: ExtensionScope] = [:]
+  /// Apply workspace scoping to Chrome's enable state (faithful mapping).
+  @ObservationIgnored public var mapsWorkspaceScopeToChrome = true
+
+  public init(controller: any ExtensionsController, persistence: any ExtensionSettingsPersistence) {
+    self.controller = controller
+    self.persistence = persistence
+    self.settings = persistence.load() ?? ExtensionSettings()
+    reloadInstalled()
+  }
+
+  private func save() { persistence.save(settings) }
+
+  /// Re-reads `controller.installed` (call from `controller.onChange`).
+  public func reloadInstalled() {
+    installed = controller.installed
+    var changed = false
+    for info in installed where !settings.knownIDs.contains(info.id) {
+      settings.knownIDs.append(info.id)
+      changed = true
+      if let scope = pendingScopes.removeValue(forKey: info.id) {
+        apply(scope, to: info.id)
+        newlyInstalledID = info.id
+      } else if info.isEnabled, scope(of: info.id, in: nil) == .disabled {
+        // Installed outside Dew (first launch, import, engine default flow): active everywhere.
+        settings.globalActiveIDs.append(info.id)
+      }
+    }
+    // Uninstalled extensions leave every list.
+    let ids = Set(installed.map(\.id))
+    let before = settings
+    settings.globalActiveIDs.removeAll { !ids.contains($0) }
+    settings.globalPinnedIDs.removeAll { !ids.contains($0) }
+    for key in settings.workspaceActiveIDs.keys { settings.workspaceActiveIDs[key]?.removeAll { !ids.contains($0) } }
+    for key in settings.workspacePinnedIDs.keys { settings.workspacePinnedIDs[key]?.removeAll { !ids.contains($0) } }
+    if changed || before != settings { save() }
+  }
+
+  public func info(_ id: String) -> ExtensionInfo? { installed.first { $0.id == id } }
+
+  // MARK: Queries
+
+  private func key(_ workspace: UUID) -> String { workspace.uuidString }
+
+  public func scope(of id: String, in workspace: UUID?) -> ExtensionScope {
+    if settings.globalActiveIDs.contains(id) { return .global }
+    if let workspace, settings.workspaceActiveIDs[key(workspace)]?.contains(id) == true { return .workspace(workspace) }
+    return .disabled
+  }
+
+  public func isActive(_ id: String, in workspace: UUID?) -> Bool { scope(of: id, in: workspace) != .disabled }
+
+  /// Old pin rule: globally active → the global pin list; else the workspace's.
+  public func isPinned(_ id: String, in workspace: UUID?) -> Bool {
+    if settings.globalActiveIDs.contains(id) { return settings.globalPinnedIDs.contains(id) }
+    guard let workspace else { return false }
+    return settings.workspacePinnedIDs[key(workspace)]?.contains(id) == true
+  }
+
+  /// Global ∪ workspace-active, sorted by (pinned, name) — unpinned first, each alphabetical.
+  public func activeExtensions(in workspace: UUID?) -> [ExtensionInfo] {
+    installed.filter { isActive($0.id, in: workspace) }.sorted { a, b in
+      let pa = isPinned(a.id, in: workspace) ? 1 : 0, pb = isPinned(b.id, in: workspace) ? 1 : 0
+      return pa != pb ? pa < pb : a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+    }
+  }
+
+  /// Pinned extensions of a workspace, alphabetical.
+  public func pinnedExtensions(in workspace: UUID?) -> [ExtensionInfo] {
+    activeExtensions(in: workspace).filter { isPinned($0.id, in: workspace) }
+  }
+
+  public func globallyActive() -> [ExtensionInfo] {
+    installed.filter { settings.globalActiveIDs.contains($0.id) }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+  }
+
+  public func workspaceOnlyActive(in workspace: UUID) -> [ExtensionInfo] {
+    installed.filter { scope(of: $0.id, in: workspace) == .workspace(workspace) }
+      .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+  }
+
+  /// Installed extensions active neither globally nor in `workspace`.
+  public func disabled(in workspace: UUID?) -> [ExtensionInfo] {
+    installed.filter { !isActive($0.id, in: workspace) }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+  }
+
+  public func launcherAction(in workspace: UUID?) -> ExtensionLauncherAction {
+    let active = activeExtensions(in: workspace)
+    switch active.count {
+    case 0: return .openManager
+    case 1: return .togglePopup(active[0].id)
+    default: return .showLauncher
+    }
+  }
+
+  public func isDefault(_ id: String) -> Bool {
+    ExtensionDefaults.normalizedPasswordManager(settings.defaultPasswordManager) == id || settings.defaultAdBlocker == id
+  }
+
+  // MARK: Mutations
+
+  public func setPinned(_ id: String, in workspace: UUID?, pinned: Bool) {
+    if settings.globalActiveIDs.contains(id) {
+      settings.globalPinnedIDs.removeAll { $0 == id }
+      if pinned { settings.globalPinnedIDs.append(id) }
+    } else if let workspace {
+      settings.workspacePinnedIDs[key(workspace), default: []].removeAll { $0 == id }
+      if pinned { settings.workspacePinnedIDs[key(workspace), default: []].append(id) }
+    }
+    save()
+  }
+
+  /// Manager drag & drop / context menu: moves an extension between sections, preserving its pinned state.
+  public func move(_ id: String, to scope: ExtensionScope, from workspace: UUID?) {
+    let wasPinned = isPinned(id, in: workspace)
+    apply(scope, to: id)
+    if scope != .disabled, wasPinned { setPinned(id, in: scope.workspaceID ?? workspace, pinned: true) }
+    save()
+  }
+
+  private func apply(_ scope: ExtensionScope, to id: String) {
+    // Leaving a list also unpins there.
+    settings.globalActiveIDs.removeAll { $0 == id }
+    settings.globalPinnedIDs.removeAll { $0 == id }
+    for key in settings.workspaceActiveIDs.keys { settings.workspaceActiveIDs[key]?.removeAll { $0 == id } }
+    for key in settings.workspacePinnedIDs.keys { settings.workspacePinnedIDs[key]?.removeAll { $0 == id } }
+    switch scope {
+    case .global: settings.globalActiveIDs.append(id)
+    case .workspace(let workspace): settings.workspaceActiveIDs[key(workspace), default: []].append(id)
+    case .disabled: break
+    }
+    save()
+  }
+
+  /// Old click on a disabled tile: enable in the current workspace.
+  public func enableInWorkspace(_ id: String, workspace: UUID) { move(id, to: .workspace(workspace), from: workspace) }
+
+  public func uninstall(_ id: String) async {
+    apply(.disabled, to: id)
+    try? await controller.uninstall(id)
+    reloadInstalled()
+  }
+
+  /// Scope to apply once an install approved in the Dew prompt completes.
+  public func expectInstall(_ id: String, scope: ExtensionScope) { pendingScopes[id] = scope }
+
+  public func dismissNewExtension() { newlyInstalledID = nil }
+
+
+  public func setDefaultPasswordManager(_ value: String) {
+    settings.defaultPasswordManager = value
+    save()
+  }
+
+  public func setDefaultAdBlocker(_ value: String) {
+    settings.defaultAdBlocker = value
+    save()
+  }
+
+  /// Removes a deleted workspace's lists.
+  public func workspaceDeleted(_ workspace: UUID) {
+    settings.workspaceActiveIDs[key(workspace)] = nil
+    settings.workspacePinnedIDs[key(workspace)] = nil
+    save()
+  }
+
+  // MARK: Chrome enable state
+
+  /// Ids Chrome should have enabled while `workspace` is current (global ∪ workspace-active); all active ids when
+  /// workspace scoping isn't mapped.
+  public func chromeEnabledIDs(for workspace: UUID?) -> Set<String> {
+    guard mapsWorkspaceScopeToChrome else {
+      return Set(settings.globalActiveIDs).union(settings.workspaceActiveIDs.values.flatMap { $0 })
+    }
+    return Set(installed.map(\.id).filter { isActive($0, in: workspace) })
+  }
+
+  /// Enables/disables extensions in Chrome to match the current workspace (call on workspace switch and after edits).
+  public func syncChromeEnabledState(for workspace: UUID?) async {
+    let wanted = chromeEnabledIDs(for: workspace)
+    for info in installed where info.isEnabled != wanted.contains(info.id) {
+      try? await controller.setEnabled(info.id, enabled: wanted.contains(info.id))
+    }
+    installed = controller.installed
+  }
+}
+
+public extension ExtensionScope {
+  var workspaceID: UUID? {
+    if case .workspace(let id) = self { return id }
+    return nil
+  }
+}

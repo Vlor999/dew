@@ -13,6 +13,8 @@ final class CommandSystem {
   let monitor: KeyboardMonitor
   let imageCache: CommandImageCache
   var suggestionsClient: any SearchSuggestionsFetching
+  /// Set by `ExtensionsSystem` (extension popups / install prompt in the modal layer).
+  weak var extensions: ExtensionsSystem?
 
   /// - Parameters:
   ///   - userDataDirectory: settings persist to `<dir>/commands.json` (isolated per `--user-data-dir`).
@@ -42,6 +44,7 @@ final class CommandSystem {
     resolver.mainWindow = mainWindow
     monitor.install()
     prewarmLazySearch(after: 1)
+    registerE2EDriverIfNeeded()
   }
 
   /// Tokenise history off the main actor so the first Lazy Search opens fast (call again after large history imports).
@@ -72,6 +75,12 @@ final class CommandSystem {
   }
 
   private var lazySearchSession: (modalID: UUID, model: LazySearchModel)?
+
+  /// The Lazy Search model of the presented command bar, if any.
+  var currentLazySearchModel: LazySearchModel? {
+    guard let session = lazySearchSession, session.modalID == env.modals.modalID, env.modals.modal?.isLazySearch == true else { return nil }
+    return session.model
+  }
 
   /// The Lazy Search model of the current presentation (one per `modalID`, so each presentation starts fresh).
   func lazySearchModel(modalID: UUID, request: LazySearchRequest) -> LazySearchModel {

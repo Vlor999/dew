@@ -1,0 +1,109 @@
+import Foundation
+
+/// Dew's overlay on Chrome's installed extensions (`activeExtensionIds` / `pinnedExtensionIds` + the default password
+/// manager / ad blocker). Chrome's profile stays the source of truth for what is installed; this decides where each
+/// extension is active and pinned.
+public struct ExtensionSettings: Codable, Equatable, Sendable {
+  /// "Active everywhere".
+  public var globalActiveIDs: [String] = []
+  /// Pinned in every workspace (used for globally active extensions).
+  public var globalPinnedIDs: [String] = []
+  /// "Active in <workspace>" per workspace id.
+  public var workspaceActiveIDs: [String: [String]] = [:]
+  /// Pinned in a workspace (used for workspace-scoped extensions).
+  public var workspacePinnedIDs: [String: [String]] = [:]
+  /// `"dew"`, `"off"` or an extension id.
+  public var defaultPasswordManager: String = ExtensionDefaults.builtIn
+  /// `"dew"`, `"off"` or an extension id.
+  public var defaultAdBlocker: String = ExtensionDefaults.builtIn
+  /// Extension ids seen so far: new ids that Dew didn't install itself are made active everywhere once.
+  public var knownIDs: [String] = []
+
+  public init() {}
+
+  enum CodingKeys: String, CodingKey {
+    case globalActiveIDs, globalPinnedIDs, workspaceActiveIDs, workspacePinnedIDs, defaultPasswordManager, defaultAdBlocker
+    case knownIDs
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    globalActiveIDs = try c.decodeIfPresent([String].self, forKey: .globalActiveIDs) ?? []
+    globalPinnedIDs = try c.decodeIfPresent([String].self, forKey: .globalPinnedIDs) ?? []
+    workspaceActiveIDs = try c.decodeIfPresent([String: [String]].self, forKey: .workspaceActiveIDs) ?? [:]
+    workspacePinnedIDs = try c.decodeIfPresent([String: [String]].self, forKey: .workspacePinnedIDs) ?? [:]
+    defaultPasswordManager = try c.decodeIfPresent(String.self, forKey: .defaultPasswordManager) ?? ExtensionDefaults.builtIn
+    defaultAdBlocker = try c.decodeIfPresent(String.self, forKey: .defaultAdBlocker) ?? ExtensionDefaults.builtIn
+    knownIDs = try c.decodeIfPresent([String].self, forKey: .knownIDs) ?? []
+  }
+}
+
+public protocol ExtensionSettingsPersistence: Sendable {
+  func load() -> ExtensionSettings?
+  func save(_ settings: ExtensionSettings)
+}
+
+/// `<user-data-dir>/extensions.json`.
+public struct JSONFileExtensionSettingsPersistence: ExtensionSettingsPersistence {
+  public let url: URL
+  public init(url: URL) { self.url = url }
+  public func load() -> ExtensionSettings? {
+    guard let data = try? Data(contentsOf: url) else { return nil }
+    return try? JSONDecoder().decode(ExtensionSettings.self, from: data)
+  }
+  public func save(_ settings: ExtensionSettings) {
+    guard let data = try? JSONEncoder().encode(settings) else { return }
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? data.write(to: url, options: .atomic)
+  }
+}
+
+public final class InMemoryExtensionSettingsPersistence: ExtensionSettingsPersistence, @unchecked Sendable {
+  private let lock = NSLock()
+  private var stored: ExtensionSettings?
+  public init(_ settings: ExtensionSettings? = nil) { stored = settings }
+  public func load() -> ExtensionSettings? { lock.lock(); defer { lock.unlock() }; return stored }
+  public func save(_ settings: ExtensionSettings) { lock.lock(); stored = settings; lock.unlock() }
+}
+
+/// Built-in defaults and well-known extensions.
+public enum ExtensionDefaults {
+  public static let builtIn = "dew"
+  public static let off = "off"
+  /// uBlock Origin Lite (MV3) — the recommended ad-blocker extension (uBlock Origin is MV2, unsupported in Chromium 154).
+  public static let recommendedAdBlockerID = "ddkjiahejlhfcafbddmgiahcphecmpfh"
+
+  public struct KnownExtension: Sendable, Hashable {
+    public let id: String
+    public let name: String
+    /// Asset image name (`Password Managers/…`), if any.
+    public let assetName: String?
+  }
+
+  public static let passwordManagers: [KnownExtension] = [
+    KnownExtension(id: "aeblfdkhhhdcdjpifhhbdiojplfjncoa", name: "1Password", assetName: "one-password"),
+    KnownExtension(id: "fdjamakpfbbddfjaooikfcpapjohcfmg", name: "Dashlane", assetName: "dashlane"),
+    KnownExtension(id: "hdokiejnpimakedhajhdlcegeplioahd", name: "LastPass", assetName: "last-pass"),
+    KnownExtension(id: "bfogiafebfohielmmehodmfbbebbbpei", name: "Keeper", assetName: "keeper"),
+    KnownExtension(id: "nngceckbapebfimnlniiiahkandclblb", name: "Bitwarden", assetName: "bitwarden"),
+  ]
+
+  public static let adBlockers: [KnownExtension] = [
+    KnownExtension(id: recommendedAdBlockerID, name: "uBlock Origin Lite", assetName: "ublock-origin"),
+  ]
+
+  /// Legacy raw values (`"onePassword"`…) → extension ids.
+  public static func normalizedPasswordManager(_ raw: String) -> String {
+    switch raw {
+    case "onePassword": return passwordManagers[0].id
+    case "dashlane": return passwordManagers[1].id
+    case "lastPass": return passwordManagers[2].id
+    case "keeper": return passwordManagers[3].id
+    case "bitwarden": return passwordManagers[4].id
+    default: return raw
+    }
+  }
+
+  public static func isPasswordManager(_ id: String) -> Bool { passwordManagers.contains { $0.id == id } }
+  public static func isAdBlocker(_ id: String) -> Bool { adBlockers.contains { $0.id == id } }
+}

@@ -42,7 +42,8 @@ final class CommandImageCache {
     inFlight.insert(url)
     Task { @MainActor [weak self] in
       guard let self else { return }
-      var image = await self.loader?(url)
+      var image = url.isFileURL ? NSImage(contentsOf: url) : nil
+      if image == nil { image = await self.loader?(url) }
       if image == nil, self.allowsNetwork, url.scheme == "https" || url.scheme == "http" {
         if let (data, response) = try? await URLSession.shared.data(from: url), (response as? HTTPURLResponse)?.statusCode == 200 {
           image = NSImage(data: data)

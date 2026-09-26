@@ -1,0 +1,278 @@
+import AppKit
+import DewCore
+import SwiftUI
+
+extension ExtensionsSystem {
+  /// Right-hand cluster of a workspace title row: `[gear or ⋮ menu] [pinned[2]] [pinned[1]] [pinned[0]] [new-extension ghost]`.
+  /// `gear` is the shell's Workspace Settings button; it is replaced by the ⋮ menu when the row is narrow or more
+  /// than three extensions are pinned.
+  func titleRowCluster<Gear: View>(workspaceID: UUID, rowWidth: CGFloat, rowHovered: Bool, @ViewBuilder gear: @escaping () -> Gear) -> some View {
+    ExtensionTitleRowCluster(system: self, workspaceID: workspaceID, rowWidth: rowWidth, rowHovered: rowHovered, gear: gear)
+  }
+
+  /// "Pinned Extensions" section of the Workspace Settings popover.
+  func pinnedExtensionsSettings(workspaceID: UUID) -> some View {
+    PinnedExtensionsSettingsSection(system: self, workspaceID: workspaceID)
+  }
+}
+
+/// Old `WorkspaceTitleView` right cluster.
+struct ExtensionTitleRowCluster<Gear: View>: View {
+  let system: ExtensionsSystem
+  let workspaceID: UUID
+  let rowWidth: CGFloat
+  let rowHovered: Bool
+  @ViewBuilder let gear: () -> Gear
+
+  var body: some View {
+    let model = system.model
+    let pinned = model.pinnedExtensions(in: workspaceID)
+    let layout = ExtensionTitleRowLayout.make(rowWidth: Double(rowWidth), pinnedCount: pinned.count)
+    let newID = model.newlyInstalledID
+    let showGhost = newID != nil && workspaceID == system.currentWorkspaceID && !model.isPinned(newID!, in: workspaceID)
+    HStack(spacing: 0) {
+      if layout.showsMenu {
+        ExtensionOverflowMenu(system: system, workspaceID: workspaceID, extensions: Array(pinned.dropFirst(layout.inlineCount)),
+                              visible: rowHovered || layout.inlineCount == 0)
+      } else {
+        gear()
+      }
+      ForEach(Array(pinned.prefix(layout.inlineCount).reversed())) { info in
+        ExtensionIconButton(system: system, info: info, workspaceID: workspaceID)
+          .transition(.opacity)
+      }
+      if showGhost, let newID, let info = model.info(newID) {
+        NewExtensionGhost(system: system, info: info, workspaceID: workspaceID)
+      }
+    }
+    .padding(.vertical, 3)
+    .padding(.horizontal, 4)
+    .padding(.horizontal, -4)
+  }
+}
+
+/// Pinned icon: 17 pt icon in a 29 pt button, tab-text style, tooltip with the E keycap hint,
+/// right-click menu: name / Unpin / Manage extensions.
+struct ExtensionIconButton: View {
+  let system: ExtensionsSystem
+  let info: ExtensionInfo
+  let workspaceID: UUID?
+  var interactive = true
+
+  var body: some View {
+    let button = Button { if interactive { system.togglePopup(info.id) } } label: {
+      ExtensionIconImage(system: system, id: info.id, size: 17).padding(6)
+    }
+    .buttonStyle(.tabText)
+    .frame(width: 29)
+    .help(info.name)
+    if interactive {
+      button.contextMenu {
+        Button {} label: {
+          if let icon = system.icon(info.id) { Image(nsImage: icon.resized(to: 16)) }
+          Text(info.name)
+        }
+        .disabled(true)
+        Button { system.model.setPinned(info.id, in: workspaceID, pinned: false) } label: { Label("Unpin", systemImage: "pin.slash") }
+        Divider()
+        Button { system.toggleManager() } label: { Label("Manage extensions", systemImage: "puzzlepiece.extension") }
+      }
+    } else {
+      button
+    }
+  }
+}
+
+/// An extension's icon (engine PNG), falling back to `puzzlepiece.extension.fill`.
+struct ExtensionIconImage: View {
+  let system: ExtensionsSystem
+  let id: String
+  let size: CGFloat
+
+  var body: some View {
+    if let icon = system.icon(id) {
+      Image(nsImage: icon).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: size, height: size)
+    } else {
+      Image(systemName: "puzzlepiece.extension.fill").font(.system(size: size * 0.85, weight: .semibold)).frame(width: size, height: size)
+    }
+  }
+}
+
+/// Vertical "⋯" menu (old overflow `Menu`): overflow extensions, divider, Workspace Settings.
+struct ExtensionOverflowMenu: View {
+  let system: ExtensionsSystem
+  let workspaceID: UUID
+  let extensions: [ExtensionInfo]
+  let visible: Bool
+
+  var body: some View {
+    Menu {
+      ForEach(extensions) { info in
+        Button { system.togglePopup(info.id) } label: {
+          if let icon = system.icon(info.id) { Image(nsImage: icon.resized(to: 17)) }
+          Text(info.name)
+        }
+      }
+      if !extensions.isEmpty { Divider() }
+      Button { system.openWorkspaceSettings(workspaceID) } label: { Label("Workspace Settings", systemImage: "gearshape.fill") }
+    } label: {
+      Image(systemName: "ellipsis").rotationEffect(.degrees(-90)).padding(6)
+    }
+    .menuStyle(.button)
+    .menuIndicator(.hidden)
+    .buttonStyle(.tabIcon)
+    .fixedSize()
+    .opacity(visible ? 1 : 0)
+    .animationWrapper(.slowSmooth, value: visible)
+  }
+}
+
+/// Greyed icon of a just-installed extension anchoring the "New extension!" popover.
+struct NewExtensionGhost: View {
+  let system: ExtensionsSystem
+  let info: ExtensionInfo
+  let workspaceID: UUID
+  @State private var presented = false
+
+  var body: some View {
+    ExtensionIconButton(system: system, info: info, workspaceID: workspaceID, interactive: false)
+      .grayscale(0.8)
+      .opacity(0.5)
+      .popover(isPresented: $presented, arrowEdge: .trailing) {
+        NewExtensionPopover(system: system, info: info, workspaceID: workspaceID) { presented = false }
+      }
+      .task {
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        presented = true
+      }
+      .onChange(of: presented) { _, shown in if !shown { system.model.dismissNewExtension() } }
+  }
+}
+
+/// "New extension!" + name + icon, [📌 Pin to left panel] (old pin popover).
+struct NewExtensionPopover: View {
+  let system: ExtensionsSystem
+  let info: ExtensionInfo
+  let workspaceID: UUID
+  let dismiss: () -> Void
+
+  var body: some View {
+    VStack(spacing: 10) {
+      HStack(alignment: .top) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("New extension!").font(.system(size: 14, weight: .bold))
+          Text(info.name).font(.caption2).foregroundColor(.secondary).lineLimit(1).help(info.name)
+        }
+        Spacer()
+        ExtensionIconImage(system: system, id: info.id, size: 28)
+      }
+      ExtensionNavButton(title: "Pin to left panel", icon: "pin.fill", style: .mainAlt) {
+        system.model.setPinned(info.id, in: workspaceID, pinned: true)
+        system.model.dismissNewExtension()
+        dismiss()
+      }
+    }
+    .padding(.horizontal, 15)
+    .padding(.vertical, 17)
+    .frame(width: 220)
+    .background(GlassPanelSurface(blendingMode: .behindWindow))
+  }
+}
+
+/// Workspace Settings popover section (old "Pinned Extensions" grid).
+struct PinnedExtensionsSettingsSection: View {
+  @Environment(Palette.self) private var palette: Palette?
+  private var theme: CommandTheme { CommandTheme(palette) }
+  let system: ExtensionsSystem
+  let workspaceID: UUID
+
+  var body: some View {
+    let active = system.model.activeExtensions(in: workspaceID).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    VStack(alignment: .leading, spacing: 8) {
+      Text("Pinned Extensions").font(.headline).fontWeight(.medium)
+      Text(active.isEmpty ? "You have no extensions installed." : "Select an extension to pin to this workspace:")
+        .foregroundColor(.secondary)
+      ScrollView {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 29), spacing: 4)], alignment: .leading, spacing: 4) {
+          ForEach(active) { info in
+            let pinned = system.model.isPinned(info.id, in: workspaceID)
+            Button { system.model.setPinned(info.id, in: workspaceID, pinned: !pinned) } label: {
+              ExtensionIconImage(system: system, id: info.id, size: 17).padding(6)
+            }
+            .buttonStyle(.plain)
+            .opacity(pinned ? 1 : 0.5)
+            .saturation(pinned ? 1 : 0.5)
+            .background(theme.accent.opacity(pinned ? 0.3 : 0).smoothCornerRadius(5))
+            .help(info.name)
+          }
+        }
+      }
+      .frame(maxHeight: 100)
+      ExtensionNavButton(title: "Manage all extensions", style: .cancel) { system.toggleManager() }
+    }
+  }
+}
+
+/// Old `NavigationButton` (main / mainAlt / cancel / plainFilled), kept local to the extensions UI.
+struct ExtensionNavButton: View {
+  enum Style { case main, mainAlt, cancel, plainFilled(Color), hollow(Color) }
+  @Environment(Palette.self) private var palette: Palette?
+  private var theme: CommandTheme { CommandTheme(palette) }
+  let title: String
+  var icon: String?
+  let style: Style
+  var bloated = false
+  let action: () -> Void
+  @State private var hovered = false
+
+  private var background: Color {
+    switch style {
+    case .main: return theme.accent.highlighted(hovered ? .low : nil)
+    case .mainAlt: return theme.accentAlt.highlighted(hovered ? .low : nil)
+    case .cancel: return theme.background.highlighted(.low).highlighted(hovered ? .low : nil)
+    case .plainFilled(let color): return color.highlighted(hovered ? .low : nil)
+    case .hollow: return .clear
+    }
+  }
+
+  private var foreground: Color {
+    switch style {
+    case .main, .mainAlt, .plainFilled: return theme.background
+    case .cancel: return .secondary
+    case .hollow(let color): return color
+    }
+  }
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 4) {
+        if let icon { Image(systemName: icon) }
+        Text(title).lineLimit(1)
+      }
+      .font(.system(size: bloated ? 12 : 13, weight: .semibold))
+      .foregroundColor(foreground)
+      .frame(maxWidth: .infinity)
+      .padding(bloated ? 10 : 8)
+      .background(background)
+      .overlay {
+        if case .hollow(let color) = style {
+          RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(color, lineWidth: 1.5)
+        }
+      }
+      .smoothCornerRadius(7)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .cmdHover { hovered = $0 }
+  }
+}
+
+extension NSImage {
+  func resized(to side: CGFloat) -> NSImage {
+    let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+      self.draw(in: rect)
+      return true
+    }
+    return image
+  }
+}
