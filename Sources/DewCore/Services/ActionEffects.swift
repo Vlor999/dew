@@ -1,0 +1,123 @@
+import Foundation
+
+/// Toast request produced by model actions (rendered by the app's toast center).
+public struct ActionToast: Sendable {
+  public enum Sentiment: Sendable { case positive, negative, neutral }
+  public var title: String
+  public var subtitle: String?
+  /// SF Symbol (or emoji) shown on the left.
+  public var icon: String
+  public var sentiment: Sentiment
+  /// Main-area (accent) vs side-area (accentAlt) colouring.
+  public var primary: Bool
+  /// Shows the "Undo ⌘Z / z" affordance.
+  public var showsUndo: Bool
+  public var sticky: Bool
+  public var actionTitle: String?
+  public var action: (@MainActor @Sendable () -> Void)?
+
+  public init(title: String, subtitle: String? = nil, icon: String = "bell.circle.fill", sentiment: Sentiment = .neutral,
+              primary: Bool = true, showsUndo: Bool = false, sticky: Bool = false,
+              actionTitle: String? = nil, action: (@MainActor @Sendable () -> Void)? = nil) {
+    self.title = title; self.subtitle = subtitle; self.icon = icon; self.sentiment = sentiment; self.primary = primary
+    self.showsUndo = showsUndo; self.sticky = sticky; self.actionTitle = actionTitle; self.action = action
+  }
+}
+
+/// A "sensitive operation" confirmation modal.
+public struct ConfirmationRequest: Sendable {
+  public struct Button: Sendable {
+    public enum Style: Sendable { case main, secondary, cancel, danger }
+    public var title: String
+    public var style: Style
+    public var keyboardShortcut: [String]?
+    public var action: @MainActor @Sendable () -> Void
+    public init(title: String, style: Style, keyboardShortcut: [String]? = nil, action: @escaping @MainActor @Sendable () -> Void) {
+      self.title = title; self.style = style; self.keyboardShortcut = keyboardShortcut; self.action = action
+    }
+  }
+  public var title: String
+  public var message: String
+  /// SF Symbol name or emoji.
+  public var icon: String
+  public var buttons: [Button]
+  public init(title: String, message: String, icon: String, buttons: [Button]) {
+    self.title = title; self.message = message; self.icon = icon; self.buttons = buttons
+  }
+}
+
+/// Side effects of model actions that live in the app layer. Default implementations are no-ops so actions are
+/// testable without UI.
+@MainActor
+public protocol ActionEffects: AnyObject {
+  func present(toast: ActionToast)
+  /// Registers an undoable action (⌘Z / z). `stack` chains it with the previous one (one undo = batch).
+  func registerUndo(title: String, stack: Bool, undo: @escaping @MainActor () -> Void, cleanup: (@MainActor () -> Void)?)
+  func present(confirmation: ConfirmationRequest)
+  func dismissModal()
+  /// Drop the tab's engine browser (done / snooze / suspend / archive).
+  func unload(_ tab: Tab)
+  /// Open or close the split-screen side panel (and show the side web view when opening).
+  func setSplitScreen(open: Bool)
+  /// Show the side panel's home (no side page).
+  func showSideHome()
+  /// The tab became the active page of its pane in the current workspace.
+  func didActivate(_ tab: Tab)
+  /// The current workspace changed.
+  func didSwitchWorkspace(from: Workspace?, to: Workspace)
+  /// Open these tabs as mini-windows (pop-outs), cascaded.
+  func openMiniWindows(for tabs: [Tab])
+  /// Open the command bar ("Lazy Search") for a fresh New Page (main or side).
+  func openCommandBarForNewPage(inSide: Bool)
+}
+
+public extension ActionEffects {
+  func present(toast: ActionToast) {}
+  func registerUndo(title: String, stack: Bool, undo: @escaping @MainActor () -> Void, cleanup: (@MainActor () -> Void)?) {}
+  func present(confirmation: ConfirmationRequest) {}
+  func dismissModal() {}
+  func unload(_ tab: Tab) {}
+  func setSplitScreen(open: Bool) {}
+  func showSideHome() {}
+  func didActivate(_ tab: Tab) {}
+  func didSwitchWorkspace(from: Workspace?, to: Workspace) {}
+  func openMiniWindows(for tabs: [Tab]) {}
+  func openCommandBarForNewPage(inSide: Bool) {}
+}
+
+/// No-op effects (tests / headless).
+@MainActor
+public final class NoEffects: ActionEffects {
+  public init() {}
+}
+
+/// Records effects for assertions in tests.
+@MainActor
+public final class RecordingEffects: ActionEffects {
+  public private(set) var toasts: [ActionToast] = []
+  public private(set) var confirmations: [ConfirmationRequest] = []
+  public private(set) var undoStack: [(title: String, stack: Bool, undo: @MainActor () -> Void)] = []
+  public private(set) var unloaded: [Tab] = []
+  public private(set) var splitScreenOpen: Bool?
+  public private(set) var activated: [Tab] = []
+  public private(set) var miniWindowRequests: [[Tab]] = []
+  public private(set) var newPageCommandBarRequests: [Bool] = []
+  public init() {}
+  public func present(toast: ActionToast) { toasts.append(toast) }
+  public func registerUndo(title: String, stack: Bool, undo: @escaping @MainActor () -> Void, cleanup: (@MainActor () -> Void)?) {
+    undoStack.append((title, stack, undo))
+  }
+  public func present(confirmation: ConfirmationRequest) { confirmations.append(confirmation) }
+  public func unload(_ tab: Tab) { unloaded.append(tab) }
+  public func setSplitScreen(open: Bool) { splitScreenOpen = open }
+  public func didActivate(_ tab: Tab) { activated.append(tab) }
+  public func openMiniWindows(for tabs: [Tab]) { miniWindowRequests.append(tabs) }
+  public func openCommandBarForNewPage(inSide: Bool) { newPageCommandBarRequests.append(inSide) }
+  /// Runs the most recent undo (and chained ones), like ⌘Z.
+  public func performUndo() {
+    while let last = undoStack.popLast() {
+      last.undo()
+      if !last.stack { break }
+    }
+  }
+}
