@@ -9,9 +9,7 @@ import Observation
 public final class Preferences {
   @ObservationIgnored private let defaults: UserDefaults
 
-  public enum ColorScheme: String, CaseIterable, Sendable { case light, dark, system, magic }
-
-  public var colorScheme: ColorScheme { didSet { defaults.set(colorScheme.rawValue, forKey: Keys.colorScheme) } }
+  public var colorScheme: ColorSchemeSetting { didSet { defaults.set(colorScheme.rawValue, forKey: Keys.colorScheme) } }
   public var enableAnimations: Bool { didSet { defaults.set(enableAnimations, forKey: Keys.enableAnimations) } }
   /// Locked tabs are kept ahead of unlocked ones within each sibling group (default off).
   public var orderedLockedTabList: Bool { didSet { defaults.set(orderedLockedTabList, forKey: Keys.orderedLockedTabList) } }
@@ -28,7 +26,8 @@ public final class Preferences {
 
   public init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
-    colorScheme = defaults.string(forKey: Keys.colorScheme).flatMap(ColorScheme.init(rawValue:)) ?? .magic
+    Self.moveLegacyKeys(in: defaults)
+    colorScheme = defaults.string(forKey: Keys.colorScheme).flatMap(ColorSchemeSetting.init(rawValue:)) ?? .magic
     enableAnimations = defaults.object(forKey: Keys.enableAnimations) as? Bool ?? true
     orderedLockedTabList = defaults.object(forKey: Keys.orderedLockedTabList) as? Bool ?? false
     onlyColorLoadedTabIcons = defaults.object(forKey: Keys.onlyColorLoadedTabIcons) as? Bool ?? true
