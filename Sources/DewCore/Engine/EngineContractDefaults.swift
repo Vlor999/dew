@@ -1,0 +1,37 @@
+import AppKit
+
+// Conservative defaults so implementers only override what they handle.
+// Prompts default to the safe answer (deny / cancel), navigation defaults to allow.
+public extension BrowserHandleDelegate {
+  func browserDidUpdateState(_ browser: any BrowserHandle, changed: BrowserState.Fields) {}
+  func browser(_ browser: any BrowserHandle, didUpdateFavicon image: NSImage?) {}
+  func browser(_ browser: any BrowserHandle, willOpen url: URL?, disposition: OpenDisposition, features: PopupFeatures, userGesture: Bool) -> OpenDecision { .allow }
+  func browser(_ browser: any BrowserHandle, didOpenChild child: any BrowserHandle, disposition: OpenDisposition, features: PopupFeatures) {}
+  func browser(_ browser: any BrowserHandle, decidePolicyFor request: NavigationRequest) -> NavigationPolicy { .allow }
+  func browserDidRequestClose(_ browser: any BrowserHandle) {}
+  func browserDidClose(_ browser: any BrowserHandle) {}
+  func browser(_ browser: any BrowserHandle, requestsPermission request: any PermissionRequest) { request.respond(.deny, remember: false) }
+  func browser(_ browser: any BrowserHandle, requestsMediaCapture request: any MediaCaptureRequest) { request.respond(allowed: [], remember: false) }
+  func browser(_ browser: any BrowserHandle, requestsHTTPAuth request: any HTTPAuthRequest) { request.respond(username: nil, password: nil) }
+  func browser(_ browser: any BrowserHandle, requestsCertificateDecision request: any CertificateErrorRequest) { request.respond(proceed: false) }
+  func browser(_ browser: any BrowserHandle, requestsClientCertificate request: any ClientCertificateRequest) { request.respond(selectedIndex: nil) }
+  func browser(_ browser: any BrowserHandle, requestsFileChooser request: any FileChooserRequest) { request.respond(urls: nil) }
+  func browser(_ browser: any BrowserHandle, requestsExternalProtocol request: any ExternalProtocolRequest) { request.respond(open: false, remember: false) }
+  func browser(_ browser: any BrowserHandle, requestsActivation reason: ActivationReason) {}
+  func browser(_ browser: any BrowserHandle, didHoverLink url: URL?) {}
+  func browser(_ browser: any BrowserHandle, renderProcessTerminated reason: String) {}
+  func browser(_ browser: any BrowserHandle, requestsJSDialog request: any JSDialogRequest) -> Bool { false }
+  func browser(_ browser: any BrowserHandle, findResult: FindResult) {}
+  func browser(_ browser: any BrowserHandle, handleKeyEvent event: NSEvent, isPreDispatch: Bool) -> Bool { false }
+  func browser(_ browser: any BrowserHandle, didChangeFocus focused: Bool) {}
+  func browser(_ browser: any BrowserHandle, contextMenuActionsFor context: ContextMenuContext) -> [ContextMenuAction] { [] }
+  func browser(_ browser: any BrowserHandle, didSelectContextMenuAction id: String, context: ContextMenuContext) {}
+  func browser(_ browser: any BrowserHandle, didReceiveScriptMessage name: String, body: String, origin: URL?, isMainFrame: Bool) {}
+}
+
+public extension BrowserEngineDelegate {
+  func engine(_ engine: any BrowserEngine, destinationFor suggestedFilename: String, mimeType: String) -> URL? { nil }
+  func engine(_ engine: any BrowserEngine, didStartDownload item: any DownloadItem) {}
+  func engine(_ engine: any BrowserEngine, downloadDidUpdate item: any DownloadItem) {}
+  func engine(_ engine: any BrowserEngine, didCreateUnparentedBrowser browser: any BrowserHandle, disposition: OpenDisposition) {}
+}

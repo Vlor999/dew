@@ -5,6 +5,14 @@ import AppKit
 // The UI layer talks to the web engine exclusively through these protocols.
 // `DewEngine` (CEF/Chromium) and `MockBrowserEngine` both implement them.
 // Everything is main-actor isolated: engine callbacks are delivered on the main thread.
+//
+// Contract v2 notes:
+// - `BrowserHandle.view` may be moved to ANY NSWindow/superview (mini-window, popup modal, split pane);
+//   the engine re-syncs Chromium (frame, Space, backing scale) itself. Visibility comes only from `setVisible`.
+// - `BrowserID.rawValue` equals the extension API tabId (CefBrowser::GetIdentifier()); it changes if a page is
+//   discarded and recreated, so the app maps its own Tab UUIDs to BrowserIDs.
+// - `didOpenChild` is delivered on the next main-actor turn after `willOpen` returned `.allow`.
+// - `state.url` is the committed (visible) URL.
 
 public struct BrowserID: Hashable, Sendable, CustomStringConvertible {
   public let rawValue: Int
@@ -79,6 +87,12 @@ public struct BrowserState: Equatable, Sendable {
   /// An editable element (input/textarea/contenteditable) in the page has keyboard focus.
   /// Drives the shortcut pipeline (single-key shortcuts are suppressed while typing).
   public var isEditableFocused: Bool = false
+  /// Media capture in use (also exempts the tab from suspension).
+  public var isCapturingCamera: Bool = false
+  public var isCapturingMicrophone: Bool = false
+  public var isCapturingScreen: Bool = false
+  /// MIME type of the main document (e.g. "application/pdf").
+  public var contentMIMEType: String?
   public init() {}
 
   public struct Fields: OptionSet, Sendable {
@@ -96,6 +110,7 @@ public struct BrowserState: Equatable, Sendable {
     public static let crash = Fields(rawValue: 1 << 9)
     public static let media = Fields(rawValue: 1 << 10)     // hasVideo / isInPictureInPicture
     public static let focus = Fields(rawValue: 1 << 11)     // isEditableFocused
+    public static let capture = Fields(rawValue: 1 << 12)   // isCapturingCamera/Microphone/Screen
     public static let all = Fields(rawValue: ~0)
   }
 }
@@ -107,6 +122,9 @@ public enum OpenDisposition: Sendable, Equatable {
   case newBackgroundTab   // cmd+click / middle click
   case newPopup           // window.open with features (auth popups, PiP-ish windows)
   case newWindow          // shift+click, window.open without features in some cases
+  case newPictureInPicture // documentPictureInPicture.requestWindow()
+  case saveToDisk         // ⌥-click / download attribute
+  case offTheRecord
   case other
 }
 
@@ -159,6 +177,9 @@ public enum DownloadState: Sendable, Equatable { case inProgress, paused, comple
   var receivedBytes: Int64 { get }
   var totalBytes: Int64 { get }   // -1 when unknown
   var state: DownloadState { get }
+  var mimeType: String { get }
+  /// Browser that started the download (e.g. to close a blank tab that turned into a download).
+  var originatingBrowser: BrowserID? { get }
   func cancel()
   func pause()
   func resume()
@@ -192,6 +213,83 @@ public struct ContextMenuAction: Sendable, Identifiable {
   public init(id: String, title: String) { self.id = id; self.title = title }
 }
 
+// MARK: Navigation policy
+
+public struct NavigationRequest: Sendable, Equatable {
+  public var url: URL
+  public var isMainFrame: Bool
+  public var userGesture: Bool
+  public var isRedirect: Bool
+  /// Chromium page transition core type name ("link", "typed", "reload", "form_submit", "auto_bookmark", …).
+  public var transition: String
+  public init(url: URL, isMainFrame: Bool, userGesture: Bool, isRedirect: Bool, transition: String) {
+    self.url = url; self.isMainFrame = isMainFrame; self.userGesture = userGesture; self.isRedirect = isRedirect; self.transition = transition
+  }
+}
+
+public enum NavigationPolicy: Sendable, Equatable {
+  case allow
+  case cancel
+  /// Cancel here; the app opens it elsewhere (new tab, external app, download…).
+  case handledByApp
+}
+
+// MARK: Prompts (each must be answered exactly once; dropping the object answers "cancel")
+
+@MainActor public protocol HTTPAuthRequest: AnyObject {
+  var origin: URL? { get }
+  var realm: String { get }
+  var isProxy: Bool { get }
+  func respond(username: String?, password: String?)   // nil → cancel
+}
+
+@MainActor public protocol CertificateErrorRequest: AnyObject {
+  var url: URL? { get }
+  var errorCode: Int { get }
+  var errorDescription: String { get }
+  func respond(proceed: Bool)
+}
+
+@MainActor public protocol ClientCertificateRequest: AnyObject {
+  var host: String { get }
+  var certificateSubjects: [String] { get }
+  func respond(selectedIndex: Int?)   // nil → continue without certificate
+}
+
+public enum FileChooserMode: Sendable { case open, openMultiple, openFolder, save }
+
+@MainActor public protocol FileChooserRequest: AnyObject {
+  var mode: FileChooserMode { get }
+  var title: String { get }
+  var defaultPath: String { get }
+  var acceptTypes: [String] { get }
+  func respond(urls: [URL]?)   // nil → cancel
+}
+
+@MainActor public protocol ExternalProtocolRequest: AnyObject {
+  var url: URL { get }
+  var origin: URL? { get }
+  var userGesture: Bool { get }
+  func respond(open: Bool, remember: Bool)
+}
+
+public enum MediaCaptureKind: String, Sendable, CaseIterable { case camera, microphone, screenVideo, screenAudio }
+
+/// getUserMedia / getDisplayMedia. The app shows the Dew prompt (and macOS TCC pre-checks) before allowing.
+@MainActor public protocol MediaCaptureRequest: AnyObject {
+  var origin: URL? { get }
+  var kinds: Set<MediaCaptureKind> { get }
+  func respond(allowed: Set<MediaCaptureKind>, remember: Bool)
+}
+
+public enum ActivationReason: Sendable, Equatable {
+  case pageFocus               // window.focus() / opener focus
+  case pictureInPictureReturn  // PiP "back to tab"
+  case notificationClick
+  case extensionRequest        // chrome.tabs.update({active}) / windows.update({focused})
+  case other(String)
+}
+
 // MARK: Browser handle
 
 @MainActor public protocol BrowserHandle: AnyObject {
@@ -211,10 +309,17 @@ public struct ContextMenuAction: Sendable, Identifiable {
   func reload(ignoringCache: Bool)
   func stopLoading()
 
-  /// Foreground (visible + eligible for focus) vs background (hidden → Chromium throttles).
-  func setActive(_ active: Bool)
+  /// Visible pages render at full rate; hidden ones report `document.hidden` and are throttled.
+  /// Split screen / mini-windows can have several visible browsers at once.
+  func setVisible(_ visible: Bool)
+  /// Makes this browser the "current" one (Chrome last-active browser → extension `tabs.query({active, lastFocusedWindow})`,
+  /// focus eligibility). Exactly one browser per profile should be active; call on every tab switch.
+  func activate()
   /// Give keyboard focus to the page.
   func focusContent()
+  /// While true, mouse-move/hover events are not delivered to the page (floating sidebar, modals over content).
+  func setIgnoresMouseMoves(_ ignore: Bool)
+  func exitFullscreen()
 
   func find(_ text: String, forward: Bool, matchCase: Bool, findNext: Bool)
   func stopFinding(clearSelection: Bool)
@@ -224,6 +329,8 @@ public struct ContextMenuAction: Sendable, Identifiable {
 
   /// Evaluates JS in the main frame; returns the JSON-encoded result (or nil for undefined).
   func evaluateJavaScript(_ script: String) async throws -> String?
+  /// Same, optionally with transient user activation (required by e.g. requestPictureInPicture, fullscreen, clipboard).
+  func evaluateJavaScript(_ script: String, userGesture: Bool) async throws -> String?
 
   func showDevTools()
   func printPage()
@@ -248,10 +355,24 @@ public struct ContextMenuAction: Sendable, Identifiable {
   /// A child browser created by the page (window.open / target=_blank). The app decides where it lives.
   func browser(_ browser: any BrowserHandle, didOpenChild child: any BrowserHandle, disposition: OpenDisposition, features: PopupFeatures)
 
+  /// Every main-frame and sub-frame navigation before it starts (locked tabs, external schemes, per-site prefs).
+  func browser(_ browser: any BrowserHandle, decidePolicyFor request: NavigationRequest) -> NavigationPolicy
+
   func browserDidRequestClose(_ browser: any BrowserHandle)   // window.close() from the page
   func browserDidClose(_ browser: any BrowserHandle)
 
   func browser(_ browser: any BrowserHandle, requestsPermission request: any PermissionRequest)
+  func browser(_ browser: any BrowserHandle, requestsMediaCapture request: any MediaCaptureRequest)
+  func browser(_ browser: any BrowserHandle, requestsHTTPAuth request: any HTTPAuthRequest)
+  func browser(_ browser: any BrowserHandle, requestsCertificateDecision request: any CertificateErrorRequest)
+  func browser(_ browser: any BrowserHandle, requestsClientCertificate request: any ClientCertificateRequest)
+  func browser(_ browser: any BrowserHandle, requestsFileChooser request: any FileChooserRequest)
+  func browser(_ browser: any BrowserHandle, requestsExternalProtocol request: any ExternalProtocolRequest)
+  /// Chromium wants this browser brought to front (the app decides: switch tab/workspace, activate app, or ignore).
+  func browser(_ browser: any BrowserHandle, requestsActivation reason: ActivationReason)
+  /// Hovered link URL (nil when hover ends) — "Preview URL when hovering".
+  func browser(_ browser: any BrowserHandle, didHoverLink url: URL?)
+  func browser(_ browser: any BrowserHandle, renderProcessTerminated reason: String)
   func browser(_ browser: any BrowserHandle, requestsJSDialog request: any JSDialogRequest) -> Bool  // false → engine default UI
   func browser(_ browser: any BrowserHandle, findResult: FindResult)
 
@@ -263,7 +384,8 @@ public struct ContextMenuAction: Sendable, Identifiable {
   func browser(_ browser: any BrowserHandle, didSelectContextMenuAction id: String, context: ContextMenuContext)
 
   /// Message posted by Dew-injected page scripts: `window.dew.postMessage(name, body)`.
-  func browser(_ browser: any BrowserHandle, didReceiveScriptMessage name: String, body: String)
+  /// Main-world messages are spoofable by pages — treat `body` as untrusted input.
+  func browser(_ browser: any BrowserHandle, didReceiveScriptMessage name: String, body: String, origin: URL?, isMainFrame: Bool)
 }
 
 public enum OpenDecision: Sendable { case allow, handled, block }
@@ -289,10 +411,34 @@ public struct ExtensionInfo: Identifiable, Hashable, Sendable {
   }
 }
 
+/// Per-tab action state (chrome.action.setTitle/setIcon/setBadgeText/…).
+public struct ExtensionActionState: Hashable, Sendable {
+  public var title: String
+  public var iconPNG: Data?
+  public var badgeText: String
+  public var badgeBackground: RGBA?
+  public var hasPopup: Bool
+  public var isEnabled: Bool
+  public init(title: String, iconPNG: Data?, badgeText: String, badgeBackground: RGBA?, hasPopup: Bool, isEnabled: Bool) {
+    self.title = title; self.iconPNG = iconPNG; self.badgeText = badgeText; self.badgeBackground = badgeBackground; self.hasPopup = hasPopup; self.isEnabled = isEnabled
+  }
+}
+
+/// A pending extension installation (e.g. Chrome Web Store "Add to Chrome"). The app shows the Dew prompt.
+@MainActor public protocol ExtensionInstallRequest: AnyObject {
+  var extensionID: String { get }
+  var name: String { get }
+  var iconPNG: Data? { get }
+  var permissions: [String] { get }
+  func respond(install: Bool)
+}
+
 public enum ExtensionPopupPresentation: Sendable {
   /// Dew-docked presentation (right panel / centered card): the engine returns a handle hosting the popup page.
   case hosted
   /// Chrome's native action bubble, anchored at a screen point (correct activeTab semantics).
+  /// NOTE: CDP Extensions.triggerAction crashed the browser; engines must throw
+  /// until a safe path is proven.
   case native(anchorInScreen: NSPoint)
 }
 
@@ -305,10 +451,19 @@ public enum ExtensionPopupPresentation: Sendable {
   func setEnabled(_ id: String, enabled: Bool) async throws
   func uninstall(_ id: String) async throws
   func loadUnpacked(at url: URL) async throws -> String
+  /// Current action state of an extension for a tab (nil if the extension has no action).
+  func actionState(_ id: String, for tab: any BrowserHandle) -> ExtensionActionState?
+  /// Called when an extension asks to be installed (Web Store). Unset → engine default behaviour.
+  var onInstallRequest: (@MainActor (any ExtensionInstallRequest) -> Void)? { get set }
   /// Opens the extension's action for `tab`. `.hosted` returns a handle to embed (popup page), `.native` returns nil.
   func openAction(_ id: String, for tab: any BrowserHandle, presentation: ExtensionPopupPresentation) async throws -> (any BrowserHandle)?
   var webStoreURL: URL { get }
 }
+
+public enum ContentSettingKind: String, Sendable, CaseIterable {
+  case camera, microphone, geolocation, notifications, autoplay, popups, ads, javascript, clipboard, screenCapture
+}
+public enum ContentSettingValue: Sendable { case `default`, allow, block, ask }
 
 // MARK: User scripts
 
@@ -320,14 +475,18 @@ public struct UserScript: Sendable, Hashable {
   public var source: String
   public var injectionTime: InjectionTime
   public var allFrames: Bool
-  public init(name: String, source: String, injectionTime: InjectionTime = .documentEnd, allFrames: Bool = false) {
-    self.name = name; self.source = source; self.injectionTime = injectionTime; self.allFrames = allFrames
+  /// Chrome-style match patterns ("<all_urls>", "https://*.google.com/*"); empty = all http(s) pages.
+  public var matches: [String]
+  public init(name: String, source: String, injectionTime: InjectionTime = .documentEnd, allFrames: Bool = false, matches: [String] = []) {
+    self.name = name; self.source = source; self.injectionTime = injectionTime; self.allFrames = allFrames; self.matches = matches
   }
 }
 
 // MARK: Engine
 
 @MainActor public protocol BrowserEngineDelegate: AnyObject {
+  /// Where to save a download (no dialog). Return nil for the default (~/Downloads with "name (1).ext" de-dup).
+  func engine(_ engine: any BrowserEngine, destinationFor suggestedFilename: String, mimeType: String) -> URL?
   func engine(_ engine: any BrowserEngine, didStartDownload item: any DownloadItem)
   func engine(_ engine: any BrowserEngine, downloadDidUpdate item: any DownloadItem)
   /// A browser created outside any page's control (e.g. extension `chrome.tabs.create`). The app should adopt it as a tab.
@@ -345,6 +504,10 @@ public struct UserScript: Sendable, Hashable {
   func clearBrowsingData(profile: ProfileKind, since: Date?) async
   /// Import cookies (SigmaOS / other browsers) into a profile.
   func setCookies(_ cookies: [HTTPCookie], profile: ProfileKind) async -> Int
-  /// Flush cookies/storage and tear down. Called on quit.
-  func shutdown()
+  /// Per-origin content setting (camera, mic, geolocation, notifications, autoplay, popups, ads…).
+  func setContentSetting(_ kind: ContentSettingKind, origin: URL, value: ContentSettingValue, profile: ProfileKind)
+  /// Delete an isolated profile's data on disk (workspace deleted).
+  func deleteProfileData(_ profile: ProfileKind) async
+  /// Close all browsers, flush cookies/storage, tear down Chromium. Called on quit.
+  func shutdown() async
 }

@@ -11,7 +11,9 @@ public final class MockBrowserEngine: BrowserEngine {
   public func setUserScripts(_ scripts: [UserScript]) {}
   public func clearBrowsingData(profile: ProfileKind, since: Date?) async {}
   public func setCookies(_ cookies: [HTTPCookie], profile: ProfileKind) async -> Int { cookies.count }
-  public func shutdown() {}
+  public func setContentSetting(_ kind: ContentSettingKind, origin: URL, value: ContentSettingValue, profile: ProfileKind) {}
+  public func deleteProfileData(_ profile: ProfileKind) async {}
+  public func shutdown() async {}
 }
 
 @MainActor
@@ -23,6 +25,8 @@ public final class MockExtensionsController: ExtensionsController {
   public func setEnabled(_ id: String, enabled: Bool) async throws {}
   public func uninstall(_ id: String) async throws {}
   public func loadUnpacked(at url: URL) async throws -> String { url.lastPathComponent }
+  public func actionState(_ id: String, for tab: any BrowserHandle) -> ExtensionActionState? { nil }
+  public var onInstallRequest: (@MainActor (any ExtensionInstallRequest) -> Void)?
   public func openAction(_ id: String, for tab: any BrowserHandle, presentation: ExtensionPopupPresentation) async throws -> (any BrowserHandle)? { nil }
   public var webStoreURL: URL { URL(string: "https://chromewebstore.google.com/")! }
 }
@@ -71,7 +75,10 @@ public final class MockBrowserHandle: BrowserHandle {
   }
   public func reload(ignoringCache: Bool) { if index >= 0 { commit() } }
   public func stopLoading() {}
-  public func setActive(_ active: Bool) { view.isHidden = !active }
+  public func setVisible(_ visible: Bool) { view.isHidden = !visible }
+  public func activate() {}
+  public func setIgnoresMouseMoves(_ ignore: Bool) {}
+  public func exitFullscreen() {}
   public func focusContent() { view.window?.makeFirstResponder(view) }
   public func find(_ text: String, forward: Bool, matchCase: Bool, findNext: Bool) {
     delegate?.browser(self, findResult: FindResult(matchCount: 0, activeMatchOrdinal: 0, isFinal: true))
@@ -80,6 +87,7 @@ public final class MockBrowserHandle: BrowserHandle {
   public func setZoomLevel(_ level: Double) { state.zoomLevel = level; delegate?.browserDidUpdateState(self, changed: .zoom) }
   public func setAudioMuted(_ muted: Bool) { state.isMuted = muted; delegate?.browserDidUpdateState(self, changed: .audio) }
   public func evaluateJavaScript(_ script: String) async throws -> String? { nil }
+  public func evaluateJavaScript(_ script: String, userGesture: Bool) async throws -> String? { nil }
   public func showDevTools() {}
   public func printPage() {}
   public func viewSource() {}
