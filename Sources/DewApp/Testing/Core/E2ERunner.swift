@@ -268,6 +268,9 @@ final class E2ERunner {
     }
     for (_, o) in retained { (o as? E2EBrowser)?.handle.close(force: true) }
     retained.removeAll()
+    // Quit like the app does (flush state) without the ⌘Q guard: NSApp.terminate would consult
+    // applicationShouldTerminate with whatever NSApp.currentEvent happens to be.
+    appDelegate?.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification, object: NSApp))
     if !engineIsMock {
       _ = await withTimeout(deadline - 2, { await self.engine.shutdown() })
     }

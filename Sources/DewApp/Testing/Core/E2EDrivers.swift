@@ -32,6 +32,18 @@ struct E2EWorkspaceSnapshot: Sendable, Equatable, Codable {
   var tabs: [E2ETabSnapshot]
   var primaryTabID: String?
   var secondaryTabID: String?
+  /// Tabs still in the ordered list although marked pending-deletion (must be 0).
+  var pendingDeletionInList: Int = 0
+  /// Position in the library's workspace order.
+  var index: Int = 0
+}
+
+/// Extra facts for invariants that are not per-tab (invariants 1 and 9).
+struct E2ETreeContext: Sendable {
+  /// Sidebar rows currently rendered for the current workspace (tab ids in display order, dragged placeholder included).
+  var renderedTabRows: [String]?
+  var renderedWorkspaceID: String?
+  var orderedLockedTabList = false
 }
 
 /// Projection shown during a sidebar drag: where the dragged tab(s) would land.
@@ -90,10 +102,42 @@ struct E2ECommandBarRow: Sendable, Equatable {
   /// Optional: drive the drag engine directly (bypasses the row's drag-start gesture and the event queue) through
   /// the UI track's own hook. Path in window coordinates. Returns false when unsupported.
   func e2eSimulateDrag(tabID: String, path: [NSPoint]) async -> Bool
+  /// Optional: split-screen drop target frame (window coordinates) while a drag is in flight.
+  func e2eSplitDropTargetFrame() -> NSRect?
+  /// Optional: "+" (new workspace) button frame in window coordinates.
+  func e2eNewWorkspaceButtonFrame() -> NSRect?
+  /// Optional: facts for display-order / locked-order invariants.
+  func e2eTreeContext() -> E2ETreeContext
+  /// Optional: flush, then read the persisted tree back from disk (persistence discipline, invariant 11).
+  func e2eReloadPersistedWorkspaces() async -> [E2EWorkspaceSnapshot]?
+  /// Optional: identifiers of presented modals (bottom → top), e.g. "confirm.Quitting Dew?", "popup.12".
+  func e2ePresentedModalIDs() -> [String]
+  /// Optional: the page view to click for a tab (the mock engine draws links at fixed positions).
+  func e2ePageView(tabID: String) -> NSView?
+  /// Optional: bulk setup (no per-tab settling). `parents[i]` is the index of tab i's parent in the same batch, or nil.
+  func e2eCreateTabs(urls: [URL], parents: [Int?], workspaceID: String) async -> [String]
 }
 
 extension E2EShellDriving {
   func e2eSimulateDrag(tabID: String, path: [NSPoint]) async -> Bool { false }
+  func e2eSplitDropTargetFrame() -> NSRect? { nil }
+  func e2eNewWorkspaceButtonFrame() -> NSRect? { nil }
+  func e2eTreeContext() -> E2ETreeContext { E2ETreeContext() }
+  func e2eReloadPersistedWorkspaces() async -> [E2EWorkspaceSnapshot]? { nil }
+  func e2ePresentedModalIDs() -> [String] { [] }
+  func e2ePageView(tabID: String) -> NSView? { e2eBrowser(tabID: tabID)?.view }
+  func e2eCreateTabs(urls: [URL], parents: [Int?], workspaceID: String) async -> [String] {
+    var ids: [String] = []
+    for (i, url) in urls.enumerated() {
+      let parent = parents[safe: i].flatMap { $0 }.map { ids[$0] }
+      ids.append(await e2eCreateTab(url: url, workspaceID: workspaceID, parentID: parent, select: false))
+    }
+    return ids
+  }
+}
+
+private extension Array {
+  subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
 }
 
 /// Command bar, shortcuts and modals.

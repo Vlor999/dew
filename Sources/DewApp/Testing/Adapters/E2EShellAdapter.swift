@@ -1,22 +1,21 @@
 import AppKit
 import DewCore
 
-/// Interim `E2EShellDriving` implementation over the UI track's AppState (main @ 2716dd4), so the UI suites run
-/// before the UI track registers its own hook. Registered by the runner only when `E2EDrivers.shell` is nil.
-/// It only READS model state/geometry and calls the same BrowserActions the commands use; all interactions in the
-/// suites are still real posted NSEvents. If the UI track provides its own driver, this adapter is unused.
+/// `E2EShellDriving` over the UI track's AppState (main @ 3cf17b5). Registered by the runner when no other shell
+/// driver is registered. It READS model state/geometry and, for setup only, calls the same `BrowserActions` the
+/// commands use; everything a test verifies as user behaviour is driven with posted NSEvents.
 @MainActor
 final class E2EShellAdapter: E2EShellDriving {
   private weak var delegate: AppDelegate?
   init(appDelegate: AppDelegate) { delegate = appDelegate }
 
-  private var app: AppState? { delegate?.appState }
+  var app: AppState? { delegate?.appState }
   private var library: BrowserLibrary? { app?.library }
 
   var e2eMainWindow: NSWindow? { delegate?.mainWindowController?.window }
 
   func e2eWaitUntilReady() async {
-    for _ in 0..<200 {
+    for _ in 0..<400 {
       if app != nil, let w = e2eMainWindow, w.isVisible, app?.dragController.tabList?.table != nil { return }
       try? await Task.sleep(nanoseconds: 25_000_000)
     }
@@ -24,30 +23,57 @@ final class E2EShellAdapter: E2EShellDriving {
 
   // MARK: Snapshots
 
-  private func snapshot(_ t: BrowserTab) -> E2ETabSnapshot {
+  static func snapshot(_ t: BrowserTab) -> E2ETabSnapshot {
     E2ETabSnapshot(id: t.id.uuidString, title: t.overriddenTitle ?? t.title ?? "", url: t.url, parentID: t.parent?.id.uuidString,
                    area: t.displayInSideView ? .side : .main, isLocked: t.locked,
                    isLoading: t.liveState.isLoading)
   }
 
-  func e2eWorkspaces() -> [E2EWorkspaceSnapshot] {
-    (library?.workspaces ?? []).map { ws in
+  static func snapshots(_ library: BrowserLibrary) -> [E2EWorkspaceSnapshot] {
+    library.workspaces.enumerated().map { i, ws in
       E2EWorkspaceSnapshot(id: ws.id.uuidString, title: ws.title ?? "", isSpecial: ws.isSpecial,
                            tabs: ws.tabs.filter { !$0.liveState.pendingDeletion }.map(snapshot),
-                           primaryTabID: ws.primaryTab?.id.uuidString, secondaryTabID: ws.secondaryTab?.id.uuidString)
+                           primaryTabID: ws.primaryTab?.id.uuidString, secondaryTabID: ws.secondaryTab?.id.uuidString,
+                           pendingDeletionInList: ws.tabs.filter { $0.liveState.pendingDeletion }.count, index: i)
     }
   }
 
+  func e2eWorkspaces() -> [E2EWorkspaceSnapshot] { library.map(Self.snapshots) ?? [] }
   func e2eCurrentWorkspaceID() -> String? { library?.currentWorkspace?.id.uuidString }
   func e2eActiveTabID() -> String? { library?.currentWorkspace?.primaryTab?.id.uuidString }
+
+  func e2eTreeContext() -> E2ETreeContext {
+    var c = E2ETreeContext()
+    c.orderedLockedTabList = app?.preferences.orderedLockedTabList ?? false
+    if let list = app?.dragController.tabList, let table = list.table, app?.sidebar.tabDrag == nil {
+      c.renderedTabRows = (0..<table.numberOfRows).compactMap { list.row(at: $0)?.tab?.id.uuidString }
+      c.renderedWorkspaceID = library?.currentWorkspace?.id.uuidString
+    }
+    return c
+  }
+
+  func e2eReloadPersistedWorkspaces() async -> [E2EWorkspaceSnapshot]? {
+    guard let app else { return nil }
+    app.session.flushSynchronously()
+    guard let disk = try? SessionStore.loadLibrary(from: app.database) else { return nil }
+    return Self.snapshots(disk)
+  }
+
+  /// Current workspace id as persisted (relaunch checks).
+  func persistedCurrentWorkspaceID() -> String? {
+    guard let app, let disk = try? SessionStore.loadLibrary(from: app.database) else { return nil }
+    return disk.currentWorkspace?.id.uuidString
+  }
+
+  func e2ePresentedModalIDs() -> [String] { app?.modals.stack.map(\.id) ?? [] }
+
+  // MARK: Setup actions (same use cases as the commands)
 
   private func workspace(_ id: String?) -> Workspace? {
     guard let id else { return library?.currentWorkspace }
     return UUID(uuidString: id).flatMap { library?.workspace(withID: $0) }
   }
-  private func tab(_ id: String) -> BrowserTab? { UUID(uuidString: id).flatMap { library?.tab(withID: $0) } }
-
-  // MARK: Actions (same use cases as the commands)
+  func tab(_ id: String) -> BrowserTab? { UUID(uuidString: id).flatMap { library?.tab(withID: $0) } }
 
   func e2eCreateWorkspace(title: String) async -> String {
     guard let app else { return "" }
@@ -57,15 +83,26 @@ final class E2EShellAdapter: E2EShellDriving {
   func e2eSelectWorkspace(id: String) async {
     guard let app, let ws = workspace(id) else { return }
     app.actions.goToWorkspace(ws)
-    await settle()
+    await settle(0.1)
   }
 
   func e2eCreateTab(url: URL, workspaceID: String?, parentID: String?, select: Bool) async -> String {
     guard let app else { return "" }
     let parent = parentID.flatMap(tab)
     let t = app.actions.createTab(in: workspace(workspaceID), url: url, switchToTab: select, parent: parent, createLastTab: parent == nil)
-    await settle()
+    await settle(0.02)
     return t?.id.uuidString ?? ""
+  }
+
+  func e2eCreateTabs(urls: [URL], parents: [Int?], workspaceID: String) async -> [String] {
+    guard let app, let ws = workspace(workspaceID) else { return [] }
+    var made: [BrowserTab] = []
+    for (i, url) in urls.enumerated() {
+      let parent = i < parents.count ? parents[i].map { made[$0] } : nil
+      if let t = app.actions.createTab(in: ws, url: url, switchToTab: false, parent: parent, createLastTab: parent == nil) { made.append(t) }
+    }
+    await settle(0.1)
+    return made.map(\.id.uuidString)
   }
 
   func e2eSelectTab(id: String) async {
@@ -94,39 +131,50 @@ final class E2EShellAdapter: E2EShellDriving {
     return app.runtime.browser(for: t)
   }
 
-  // MARK: Geometry
+  func e2ePageView(tabID: String) -> NSView? {
+    guard let root = e2eBrowser(tabID: tabID)?.view else { return nil }
+    func find(_ v: NSView) -> NSView? {
+      if NSStringFromClass(type(of: v)).contains("MockPageView") { return v }
+      for s in v.subviews { if let f = find(s) { return f } }
+      return nil
+    }
+    return find(root) ?? root
+  }
+
+  // MARK: Geometry (window coordinates, y up)
+
+  private func windowRect(fromTopLeft f: CGRect) -> NSRect? {
+    guard let content = e2eMainWindow?.contentView else { return nil }
+    return content.convert(NSRect(x: f.minX, y: content.bounds.height - f.maxY, width: f.width, height: f.height), to: nil)
+  }
+
+  private func rowIndex(_ tabID: String) -> Int? {
+    guard let list = app?.dragController.tabList, let table = list.table else { return nil }
+    return (0..<table.numberOfRows).first { list.row(at: $0)?.tab?.id.uuidString == tabID }
+  }
 
   func e2eSidebarRowFrame(tabID: String) -> NSRect? {
-    guard let list = app?.dragController.tabList, let table = list.table else { return nil }
-    for i in 0..<table.numberOfRows {
-      if case .tab(let t, _) = list.row(at: i)?.kind, t.id.uuidString == tabID {
-        let r = table.rect(ofRow: i)
-        guard table.visibleRect.intersects(r) else { return nil }
-        return table.convert(r.intersection(table.visibleRect), to: nil)
-      }
-    }
-    return nil
+    guard let table = app?.dragController.tabList?.table, let i = rowIndex(tabID) else { return nil }
+    let r = table.rect(ofRow: i)
+    let visible = table.visibleRect
+    guard visible.contains(NSPoint(x: r.midX, y: r.midY)) else { return nil }
+    return table.convert(r.intersection(visible), to: nil)
   }
 
   func e2eWorkspaceTileFrame(workspaceID: String) -> NSRect? {
-    guard let app, let id = UUID(uuidString: workspaceID), let f = app.sidebar.dropFrames.workspaces[id],
-          let content = e2eMainWindow?.contentView else { return nil }
-    // Registered in window top-left coordinates (SwiftUI .global) → AppKit window coordinates.
-    let flipped = NSRect(x: f.minX, y: content.bounds.height - f.maxY, width: f.width, height: f.height)
-    return content.convert(flipped, to: nil)
+    guard let app, let id = UUID(uuidString: workspaceID), let f = app.sidebar.dropFrames.workspaces[id] else { return nil }
+    return windowRect(fromTopLeft: f)
   }
+
+  func e2eSplitDropTargetFrame() -> NSRect? { app?.sidebar.dropFrames.splitScreen.flatMap(windowRect(fromTopLeft:)) }
+  func e2eNewWorkspaceButtonFrame() -> NSRect? { app?.sidebar.dropFrames.newWorkspaceButton.flatMap(windowRect(fromTopLeft:)) }
 
   func e2eSidebarScrollView() -> NSScrollView? { app?.dragController.tabList?.table?.enclosingScrollView }
 
   func e2eRevealTab(id: String) async {
-    guard let list = app?.dragController.tabList, let table = list.table else { return }
-    for i in 0..<table.numberOfRows {
-      if case .tab(let t, _) = list.row(at: i)?.kind, t.id.uuidString == id {
-        table.scrollRowToVisible(i)
-        break
-      }
-    }
-    await settle(0.05)
+    guard let table = app?.dragController.tabList?.table, let i = rowIndex(id) else { return }
+    table.scrollRowToVisible(i)
+    await settle(0.03)
   }
 
   func e2eDragProjection() -> E2EDragProjection? {
@@ -136,6 +184,19 @@ final class E2EShellAdapter: E2EShellDriving {
     return E2EDragProjection(draggedTabIDs: d.selectedTabs.map { $0.id.uuidString }, anchorTabID: d.draggedPosition?.tab.id.uuidString,
                              above: d.draggedPosition?.above ?? false, indent: d.draggedIsSubTab, targetWorkspaceID: target,
                              outsideWindow: d.isOutsideWindow)
+  }
+
+  /// Hovered non-row target of the in-flight drag ("workspace", "splitScreen", "newWorkspaceButton", …).
+  func dragHoveredTarget() -> String? {
+    guard let t = app?.sidebar.tabDrag?.hoveredTarget else { return nil }
+    switch t {
+    case .workspace: return "workspace"
+    case .splitScreen: return "splitScreen"
+    case .newWorkspaceButton: return "newWorkspaceButton"
+    case .emptyArea: return "emptyArea"
+    case .sectionHeader: return "sectionHeader"
+    case .createPage: return "createPage"
+    }
   }
 
   func e2ePresentedPopupTabID() -> String? {
@@ -148,41 +209,14 @@ final class E2EShellAdapter: E2EShellDriving {
     NSApp.windows.first { ($0.windowController as? MiniWindowController)?.tab?.id.uuidString == tabID && $0.isVisible }
   }
 
-  func e2eFlushPersistence() async {
-    app?.session.flushSynchronously()
-  }
+  func e2eFlushPersistence() async { app?.session.flushSynchronously() }
 
-  /// Last hook-driven drag trace (projection after each event) for diagnostics.
-  private(set) var lastDragTrace: [String] = []
+  // MARK: Drag through the UI track's hook (fallback / comparison only)
 
-  /// Same sequence as DragController.simulateDrag (beginTabDrag → handleDragged… → handleMouseUp) with the
-  /// projection recorded after every event; path in window coordinates, densified to ~8 pt steps.
   func e2eSimulateDrag(tabID: String, path: [NSPoint]) async -> Bool {
-    guard let app, let t = tab(tabID), let window = e2eMainWindow else { return false }
-    let dc = app.dragController!
-    var points: [NSPoint] = []
-    for (a, b) in zip(path, path.dropFirst()) {
-      let n = max(1, Int(hypot(b.x - a.x, b.y - a.y) / 8))
-      for i in 0..<n { points.append(NSPoint(x: a.x + (b.x - a.x) * CGFloat(i) / CGFloat(n), y: a.y + (b.y - a.y) * CGFloat(i) / CGFloat(n))) }
-    }
-    if let last = path.last { points.append(last) }
-    func event(_ type: NSEvent.EventType, _ p: NSPoint) -> NSEvent? {
-      NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                         windowNumber: window.windowNumber, context: nil, eventNumber: Int.random(in: 1...Int(Int32.max)),
-                         clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
-    }
-    lastDragTrace = []
-    dc.beginTabDrag(t)
-    guard app.sidebar.tabDrag != nil else { lastDragTrace.append("beginTabDrag refused"); return false }
-    for p in points {
-      if let e = event(.leftMouseDragged, p) { dc.handleDragged(e) }
-      if let s = app.sidebar.tabDrag {
-        let anchor = s.draggedPosition.map { "\($0.above ? "above" : "below") \($0.tab.url?.query ?? "?")" } ?? "nil"
-        let entry = "(\(Int(p.x)),\(Int(p.y))) → \(anchor) sub=\(s.draggedIsSubTab.map { "\($0)" } ?? "nil") target=\(s.hoveredTarget.map { "\($0)" } ?? "nil") out=\(s.isOutsideWindow)"
-        if lastDragTrace.last?.hasSuffix(entry.split(separator: "→").last.map(String.init) ?? "") != true { lastDragTrace.append(entry) }
-      }
-    }
-    if let up = event(.leftMouseUp, points.last ?? .zero) { dc.handleMouseUp(up) }
+    guard let app, let t = tab(tabID), let content = e2eMainWindow?.contentView else { return false }
+    let topLeft = path.map { p -> CGPoint in let c = content.convert(p, from: nil); return CGPoint(x: c.x, y: content.bounds.height - c.y) }
+    app.dragController.simulateDrag(tab: t, path: topLeft)
     await settle(0.15)
     return true
   }

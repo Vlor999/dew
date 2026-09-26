@@ -283,3 +283,56 @@ enum E2EInput {
     }
   }
 }
+
+/// An interactive mouse drag made of posted events with real-time pacing, for drags whose target is only known once
+/// the drag is in flight (e.g. the split-screen drop target appears after pick-up):
+///   let g = await E2EDragGesture.begin(at: p, in: w); await g.move(to: q); …; await g.release()
+@MainActor
+final class E2EDragGesture {
+  let window: NSWindow
+  private(set) var position: NSPoint
+  private(set) var events = 0
+  private(set) var released = false
+
+  private init(window: NSWindow, position: NSPoint) { self.window = window; self.position = position }
+
+  /// Mouse-down at `point` (after a move there) and a short human hold.
+  static func begin(at point: NSPoint, in window: NSWindow, hold: TimeInterval = 0.12, modifiers: NSEvent.ModifierFlags = []) async -> E2EDragGesture {
+    await E2EInput.move(to: point, in: window, modifiers: modifiers)
+    if let e = E2EInput.mouseEvent(.leftMouseDown, at: point, in: window, modifiers: modifiers) { E2EInput.dispatch(e) }
+    await E2EInput.settle(hold)
+    return E2EDragGesture(window: window, position: point)
+  }
+
+  /// Drags to `target` over `duration` at `hz` (ease-in-out, real-time paced). `onStep` runs after each event.
+  func move(to target: NSPoint, duration: TimeInterval = 0.3, hz: Double = 120,
+            onStep: (@MainActor (NSPoint) async -> Void)? = nil) async {
+    let start = position
+    let frames = max(1, Int(duration * hz))
+    let t0 = E2EInput.now
+    for f in 1...frames {
+      var t = Double(f) / Double(frames)
+      t = t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2
+      let p = NSPoint(x: start.x + (target.x - start.x) * t, y: start.y + (target.y - start.y) * t)
+      if let e = E2EInput.mouseEvent(.leftMouseDragged, at: p, in: window) { E2EInput.dispatch(e); events += 1 }
+      position = p
+      if let onStep { await onStep(p) }
+      let wait = t0 + Double(f) / hz - E2EInput.now
+      if wait > 0 { await E2EInput.settle(wait) } else { await Task.yield() }
+    }
+  }
+
+  /// Holds still (re-posting the current position so hover logic settles).
+  func hover(_ seconds: TimeInterval) async {
+    if let e = E2EInput.mouseEvent(.leftMouseDragged, at: position, in: window) { E2EInput.dispatch(e); events += 1 }
+    await E2EInput.settle(seconds)
+  }
+
+  func release(hold: TimeInterval = 0.08) async {
+    guard !released else { return }
+    await E2EInput.settle(hold)
+    if let e = E2EInput.mouseEvent(.leftMouseUp, at: position, in: window, pressure: 0) { E2EInput.dispatch(e) }
+    released = true
+    await E2EInput.settle(0.08)
+  }
+}
