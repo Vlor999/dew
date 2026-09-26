@@ -126,8 +126,19 @@ struct BrowserHostView: NSViewRepresentable {
 
   func updateNSView(_ view: BrowserContainerView, context: Context) {
     view.layer?.cornerRadius = cornerRadius
-    let browser = runtime.ensureBrowser(for: tab)
-    view.show(browser?.view, frame: contentFrame)
+    if let browser = runtime.browser(for: tab) {
+      view.show(browser.view, frame: contentFrame)
+    } else {
+      // Creating a browser mutates observable state; never do it inside a view update.
+      view.show(nil, frame: contentFrame)
+      let runtime = self.runtime, tab = self.tab, frame = contentFrame
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          guard let b = runtime.ensureBrowser(for: tab) else { return }
+          view.show(b.view, frame: frame)
+        }
+      }
+    }
   }
 
   static func dismantleNSView(_ view: BrowserContainerView, coordinator: ()) {

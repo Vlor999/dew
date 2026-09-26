@@ -49,7 +49,7 @@ final class TabRuntimeTests: XCTestCase {
     XCTAssertEqual(tab.title, "Github – dewbrowser")
     XCTAssertEqual(tab.liveState.loadState, .loaded(nil))
     XCTAssertNotNil(tab.faviconURL)
-    XCTAssertNotNil(tab.liveState.themeColor)
+    XCTAssertNotNil(tab.liveState.pageTopColor)
     try await Task.sleep(for: .milliseconds(100))
     let count = try await HistoryStore(database: db).itemCount()
     XCTAssertEqual(count, 1)
