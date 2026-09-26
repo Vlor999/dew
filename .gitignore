@@ -1,0 +1,10 @@
+.DS_Store
+build/
+DerivedData/
+ThirdParty/cef/
+ThirdParty/downloads/
+*.xcuserstate
+xcuserdata/
+.build/
+artifacts/tmp/
+experiments/**/node_modules/

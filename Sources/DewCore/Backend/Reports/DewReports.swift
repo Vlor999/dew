@@ -1,0 +1,171 @@
+import Foundation
+
+/// Problems and ideas sent from Help (the server's `convex/tickets.ts`). The server
+/// keeps the status as a word of its own; `DewReport.Status` turns it into what the person reads.
+public enum DewReportKind: String, Codable, Sendable, CaseIterable {
+  case problem, idea
+}
+
+/// One report, as `GET /v1/tickets` and the others answer it.
+public struct DewReport: Codable, Equatable, Sendable, Identifiable {
+  public enum Status: String, Codable, Sendable {
+    case received, investigating, needsInfo = "needs_info", planned, fixing, fixed, closed
+  }
+
+  public enum ClosedReason: String, Codable, Sendable {
+    case done, duplicate, wontFix = "wont_fix", cantReproduce = "cant_reproduce", worksAsDesigned = "works_as_designed"
+  }
+
+  public struct App: Codable, Equatable, Sendable {
+    public var version: String
+    public var build: Int
+    public init(version: String, build: Int) { self.version = version; self.build = build }
+  }
+
+  public struct Mac: Codable, Equatable, Sendable {
+    public var model: String
+    public var macOS: String
+    public init(model: String, macOS: String) { self.model = model; self.macOS = macOS }
+  }
+
+  public struct Attachment: Codable, Equatable, Sendable {
+    public var kind: String
+    public var name: String
+    public var bytes: Int
+  }
+
+  public var number: Int
+  public var kind: DewReportKind
+  public var title: String
+  public var text: String
+  /// Unknown statuses (a newer server's) read as `received`, so an older app still shows the report.
+  public var status: Status
+  public var closedReason: ClosedReason?
+  public var fixedInBuild: Int?
+  /// Milliseconds since 1970, as the server sends them.
+  public var createdAt: Double
+  /// When something the person should see last changed (a status, the team's reply).
+  public var updatedAt: Double
+  public var unread: Bool
+  public var app: App
+  public var mac: Mac
+  public var attachments: [Attachment]
+
+  public var id: Int { number }
+  /// DEW-12.
+  public var reference: String { "DEW-\(number)" }
+
+  enum CodingKeys: String, CodingKey {
+    case number, kind, title, text, status, closedReason, fixedInBuild, createdAt, updatedAt, unread, app, mac, attachments
+  }
+
+  public init(number: Int, kind: DewReportKind, title: String, text: String, status: Status, closedReason: ClosedReason? = nil,
+              fixedInBuild: Int? = nil, createdAt: Double, updatedAt: Double, unread: Bool = false, app: App, mac: Mac,
+              attachments: [Attachment] = []) {
+    self.number = number; self.kind = kind; self.title = title; self.text = text; self.status = status
+    self.closedReason = closedReason; self.fixedInBuild = fixedInBuild; self.createdAt = createdAt; self.updatedAt = updatedAt
+    self.unread = unread; self.app = app; self.mac = mac; self.attachments = attachments
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    number = try c.decode(Int.self, forKey: .number)
+    kind = (try? c.decode(DewReportKind.self, forKey: .kind)) ?? .problem
+    title = try c.decode(String.self, forKey: .title)
+    text = try c.decode(String.self, forKey: .text)
+    status = (try? c.decode(Status.self, forKey: .status)) ?? .received
+    closedReason = try? c.decodeIfPresent(ClosedReason.self, forKey: .closedReason)
+    fixedInBuild = try c.decodeIfPresent(Int.self, forKey: .fixedInBuild)
+    createdAt = try c.decode(Double.self, forKey: .createdAt)
+    updatedAt = try c.decode(Double.self, forKey: .updatedAt)
+    unread = try c.decodeIfPresent(Bool.self, forKey: .unread) ?? false
+    app = try c.decode(App.self, forKey: .app)
+    mac = try c.decode(Mac.self, forKey: .mac)
+    attachments = try c.decodeIfPresent([Attachment].self, forKey: .attachments) ?? []
+  }
+
+  public var created: Date { Date(timeIntervalSince1970: createdAt / 1000) }
+  public var updated: Date { Date(timeIntervalSince1970: updatedAt / 1000) }
+
+  /// Fixed in a build this app doesn't have yet.
+  public func fixArrivesLater(currentBuild: Int?) -> Bool {
+    guard status == .fixed, let fixedInBuild else { return false }
+    return (currentBuild ?? 0) < fixedInBuild
+  }
+
+  /// The status in the person's words ("Looking into it").
+  public func statusTitle(currentBuild: Int?) -> String {
+    switch status {
+    case .received: return "Received"
+    case .investigating: return "Looking into it"
+    case .needsInfo: return "Needs your help"
+    case .planned: return "Planned"
+    case .fixing: return "Being fixed"
+    case .fixed: return "Fixed"
+    case .closed: return closedReason == .duplicate ? "Reported already" : "Closed"
+    }
+  }
+
+  /// What the status means for them, and what to do.
+  public func statusDetail(currentBuild: Int?) -> String {
+    switch status {
+    case .received: return kind == .idea ? "The Dew team reads every idea." : "The Dew team reads every report."
+    case .investigating: return "The Dew team is on it. You'll see here when that changes."
+    case .needsInfo: return "The Dew team has a question. Answer it below."
+    case .planned: return "It's on the Dew team's list."
+    case .fixing: return "A fix is on its way."
+    case .fixed:
+      return fixArrivesLater(currentBuild: currentBuild) ? "It arrives with your next update." : "You have the fix."
+    case .closed:
+      switch closedReason {
+      case .duplicate: return "Someone reported this too. The team follows it there."
+      case .wontFix: return "Dew won't change this."
+      case .cantReproduce: return "The Dew team couldn't make it happen. Report it again if it's back."
+      case .worksAsDesigned: return "This is how Dew works."
+      case .done, nil: return "Done."
+      }
+    }
+  }
+}
+
+/// A message in a report's thread: the person's, or the Dew team's.
+public struct DewReportMessage: Codable, Equatable, Sendable, Identifiable {
+  public enum Author: String, Codable, Sendable { case person, dew }
+  public var author: Author
+  public var text: String
+  public var at: Double
+  public var id: String { "\(author.rawValue)-\(at)-\(text.hashValue)" }
+  public init(author: Author, text: String, at: Double) { self.author = author; self.text = text; self.at = at }
+  public var date: Date { Date(timeIntervalSince1970: at / 1000) }
+}
+
+/// What a report sends, exactly as the send sheet shows it.
+public struct DewReportSubmission: Encodable, Equatable, Sendable {
+  public struct CrashReport: Encodable, Equatable, Sendable {
+    public var name: String
+    public var text: String
+    public init(name: String, text: String) { self.name = name; self.text = text }
+  }
+
+  public var kind: DewReportKind
+  public var text: String
+  public var app: DewReport.App
+  public var mac: DewReport.Mac
+  public var crashReport: CrashReport?
+
+  public init(kind: DewReportKind, text: String, app: DewReport.App, mac: DewReport.Mac, crashReport: CrashReport? = nil) {
+    self.kind = kind; self.text = text; self.app = app; self.mac = mac; self.crashReport = crashReport
+  }
+}
+
+/// Limits the server holds reports to (its `LIMITS`), checked here first.
+public enum DewReportLimits {
+  /// The person's words, in UTF-16 code units (`length`), as the server counts them.
+  public static let text = 4000
+  public static let reply = 4000
+  /// A crash report's text, in UTF-8 bytes.
+  public static let crashReport = 2 * 1024 * 1024
+
+  /// A text's length as the server counts it (JavaScript's `length`: UTF-16 code units, so an emoji is 2).
+  public static func length(_ text: String) -> Int { text.utf16.count }
+}

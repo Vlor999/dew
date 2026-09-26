@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleDisplayName</key><string>Dew</string>
+	<key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>Dew</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+	<key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+	<key>LSEnvironment</key><dict><key>MallocNanoZone</key><string>0</string></dict>
+	<key>LSMinimumSystemVersion</key><string>15.0</string>
+	<key>NSPrincipalClass</key><string>DewApplication</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSCameraUsageDescription</key><string>Websites you visit in Dew can ask to use your camera.</string>
+	<key>NSMicrophoneUsageDescription</key><string>Websites you visit in Dew can ask to use your microphone.</string>
+	<key>NSLocationUsageDescription</key><string>Websites you visit in Dew can ask for your location.</string>
+	<key>NSLocationWhenInUseUsageDescription</key><string>Websites you visit in Dew can ask for your location.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key><string>Websites you visit in Dew can ask to connect to Bluetooth devices.</string>
+	<key>NSAudioCaptureUsageDescription</key><string>Websites you visit in Dew can ask to capture system audio while screen sharing.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key><string>Web site URL</string>
+			<key>CFBundleURLSchemes</key><array><string>http</string><string>https</string></array>
+		</dict>
+	</array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key><string>HTML document</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSItemContentTypes</key><array><string>public.html</string><string>public.xhtml</string></array>
+		</dict>
+	</array>
+</dict>
+</plist>

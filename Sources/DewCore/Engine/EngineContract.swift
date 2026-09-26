@@ -1,0 +1,329 @@
+import AppKit
+
+// MARK: - Engine contract
+//
+// The UI layer talks to the web engine exclusively through these protocols.
+// `DewEngine` (CEF/Chromium) and `MockBrowserEngine` both implement them.
+// Everything is main-actor isolated: engine callbacks are delivered on the main thread.
+
+public struct BrowserID: Hashable, Sendable, CustomStringConvertible {
+  public let rawValue: Int
+  public init(_ rawValue: Int) { self.rawValue = rawValue }
+  public var description: String { "browser#\(rawValue)" }
+}
+
+/// sRGB color value that is Sendable (NSColor is not).
+public struct RGBA: Hashable, Sendable, Codable {
+  public var r: Double, g: Double, b: Double, a: Double
+  public init(r: Double, g: Double, b: Double, a: Double = 1) { self.r = r; self.g = g; self.b = b; self.a = a }
+  public var nsColor: NSColor { NSColor(srgbRed: r, green: g, blue: b, alpha: a) }
+}
+
+/// Which Chromium profile (cookie jar, storage, extensions) a browser belongs to.
+public enum ProfileKind: Hashable, Sendable {
+  /// Default persistent profile shared by all normal workspaces. Extensions are installed here.
+  case shared
+  /// Separate persistent profile (workspace with "separate cookies"), keyed by a stable id.
+  case isolated(id: String)
+  /// Off-the-record profile (private workspace).
+  case incognito
+}
+
+public struct BrowserConfig: Sendable {
+  public var initialURL: URL?
+  public var profile: ProfileKind
+  /// Painted behind page content before first paint / for transparent pages.
+  public var backgroundColor: RGBA
+  /// Create the underlying browser hidden (background tab restore).
+  public var startsHidden: Bool
+  public init(initialURL: URL?, profile: ProfileKind = .shared, backgroundColor: RGBA = RGBA(r: 1, g: 1, b: 1), startsHidden: Bool = false) {
+    self.initialURL = initialURL
+    self.profile = profile
+    self.backgroundColor = backgroundColor
+    self.startsHidden = startsHidden
+  }
+}
+
+public struct LoadError: Hashable, Sendable {
+  public var code: Int            // Chromium net error code (e.g. -105 NAME_NOT_RESOLVED)
+  public var description: String  // e.g. "ERR_NAME_NOT_RESOLVED"
+  public var failedURL: URL?
+  public init(code: Int, description: String, failedURL: URL?) { self.code = code; self.description = description; self.failedURL = failedURL }
+}
+
+/// Snapshot of page state. `BrowserHandleDelegate.browserDidUpdateState` reports which fields changed.
+public struct BrowserState: Equatable, Sendable {
+  public var url: URL?
+  public var title: String = ""
+  public var isLoading: Bool = false
+  /// 0...1 load progress.
+  public var progress: Double = 0
+  public var canGoBack: Bool = false
+  public var canGoForward: Bool = false
+  public var faviconURL: URL?
+  public var isAudible: Bool = false
+  public var isMuted: Bool = false
+  /// HTML fullscreen (element.requestFullscreen).
+  public var isFullscreen: Bool = false
+  /// `<meta name="theme-color">` if present.
+  public var themeColor: RGBA?
+  /// Sampled color of the top rows of the rendered page ("Magic" theme input).
+  public var pageTopColor: RGBA?
+  /// Chromium zoom level (0 == 100%, each step ≈ 20%).
+  public var zoomLevel: Double = 0
+  public var isCrashed: Bool = false
+  public var lastError: LoadError?
+  public var hasVideo: Bool = false
+  public var isInPictureInPicture: Bool = false
+  public var isSecure: Bool = false
+  public init() {}
+
+  public struct Fields: OptionSet, Sendable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+    public static let url = Fields(rawValue: 1 << 0)
+    public static let title = Fields(rawValue: 1 << 1)
+    public static let loading = Fields(rawValue: 1 << 2)   // isLoading / progress / lastError
+    public static let navigation = Fields(rawValue: 1 << 3) // canGoBack / canGoForward
+    public static let favicon = Fields(rawValue: 1 << 4)
+    public static let audio = Fields(rawValue: 1 << 5)
+    public static let fullscreen = Fields(rawValue: 1 << 6)
+    public static let colors = Fields(rawValue: 1 << 7)     // themeColor / pageTopColor
+    public static let zoom = Fields(rawValue: 1 << 8)
+    public static let crash = Fields(rawValue: 1 << 9)
+    public static let media = Fields(rawValue: 1 << 10)     // hasVideo / isInPictureInPicture
+    public static let all = Fields(rawValue: ~0)
+  }
+}
+
+/// How a page asked for new content to be shown (mirrors Chromium WindowOpenDisposition).
+public enum OpenDisposition: Sendable, Equatable {
+  case currentTab
+  case newForegroundTab   // target=_blank, cmd+shift+click
+  case newBackgroundTab   // cmd+click / middle click
+  case newPopup           // window.open with features (auth popups, PiP-ish windows)
+  case newWindow          // shift+click, window.open without features in some cases
+  case other
+}
+
+public struct PopupFeatures: Sendable, Equatable {
+  public var x: Int?, y: Int?, width: Int?, height: Int?
+  public var isPopup: Bool
+  public init(x: Int? = nil, y: Int? = nil, width: Int? = nil, height: Int? = nil, isPopup: Bool = false) {
+    self.x = x; self.y = y; self.width = width; self.height = height; self.isPopup = isPopup
+  }
+}
+
+public enum PermissionKind: String, Sendable, CaseIterable {
+  case camera, microphone, screenCapture, geolocation, notifications, clipboard, midi, idleDetection
+  case multipleDownloads, storageAccess, localFonts, windowManagement, protocolHandler, other
+}
+
+public enum PermissionDecision: Sendable { case allow, deny, dismiss }
+
+/// A pending permission prompt. The app must call `respond` exactly once.
+@MainActor public protocol PermissionRequest: AnyObject {
+  var origin: URL? { get }
+  var kinds: Set<PermissionKind> { get }
+  func respond(_ decision: PermissionDecision, remember: Bool)
+}
+
+public struct FindResult: Sendable, Equatable {
+  public var matchCount: Int
+  public var activeMatchOrdinal: Int
+  public var isFinal: Bool
+  public init(matchCount: Int, activeMatchOrdinal: Int, isFinal: Bool) {
+    self.matchCount = matchCount; self.activeMatchOrdinal = activeMatchOrdinal; self.isFinal = isFinal
+  }
+}
+
+public struct NavigationEntry: Sendable, Equatable, Identifiable {
+  public var id: Int { offset }
+  public var offset: Int          // relative to current (-1 = back one)
+  public var url: URL?
+  public var title: String
+  public init(offset: Int, url: URL?, title: String) { self.offset = offset; self.url = url; self.title = title }
+}
+
+public enum DownloadState: Sendable, Equatable { case inProgress, paused, completed, cancelled, failed(String) }
+
+@MainActor public protocol DownloadItem: AnyObject {
+  var id: Int { get }
+  var url: URL? { get }
+  var suggestedFilename: String { get }
+  var destination: URL? { get }
+  var receivedBytes: Int64 { get }
+  var totalBytes: Int64 { get }   // -1 when unknown
+  var state: DownloadState { get }
+  func cancel()
+  func pause()
+  func resume()
+}
+
+public enum JSDialogKind: Sendable { case alert, confirm, prompt, beforeUnload }
+
+@MainActor public protocol JSDialogRequest: AnyObject {
+  var kind: JSDialogKind { get }
+  var origin: URL? { get }
+  var message: String { get }
+  var defaultPrompt: String { get }
+  func respond(accept: Bool, text: String?)
+}
+
+public struct ContextMenuContext: Sendable, Equatable {
+  public var linkURL: URL?
+  public var imageURL: URL?
+  public var selectionText: String?
+  public var isEditable: Bool
+  public var pageURL: URL?
+  public init(linkURL: URL? = nil, imageURL: URL? = nil, selectionText: String? = nil, isEditable: Bool = false, pageURL: URL? = nil) {
+    self.linkURL = linkURL; self.imageURL = imageURL; self.selectionText = selectionText; self.isEditable = isEditable; self.pageURL = pageURL
+  }
+}
+
+/// App-provided context menu items appended to the engine's default menu.
+public struct ContextMenuAction: Sendable, Identifiable {
+  public var id: String
+  public var title: String
+  public init(id: String, title: String) { self.id = id; self.title = title }
+}
+
+// MARK: Browser handle
+
+@MainActor public protocol BrowserHandle: AnyObject {
+  var id: BrowserID { get }
+  var profile: ProfileKind { get }
+  /// The view to embed in the UI. Stable for the handle's lifetime; the engine owns its subviews.
+  /// Size it with autoresizing/constraints; the engine keeps Chromium in sync with its frame.
+  var view: NSView { get }
+  var delegate: (any BrowserHandleDelegate)? { get set }
+  var state: BrowserState { get }
+
+  func load(_ url: URL)
+  func goBack()
+  func goForward()
+  func goToHistoryOffset(_ offset: Int)
+  func navigationHistory() async -> [NavigationEntry]
+  func reload(ignoringCache: Bool)
+  func stopLoading()
+
+  /// Foreground (visible + eligible for focus) vs background (hidden → Chromium throttles).
+  func setActive(_ active: Bool)
+  /// Give keyboard focus to the page.
+  func focusContent()
+
+  func find(_ text: String, forward: Bool, matchCase: Bool, findNext: Bool)
+  func stopFinding(clearSelection: Bool)
+
+  func setZoomLevel(_ level: Double)
+  func setAudioMuted(_ muted: Bool)
+
+  /// Evaluates JS in the main frame; returns the JSON-encoded result (or nil for undefined).
+  func evaluateJavaScript(_ script: String) async throws -> String?
+
+  func showDevTools()
+  func printPage()
+  func viewSource()
+  /// Toggle picture-in-picture for the page's primary playing video.
+  func togglePictureInPicture()
+  /// Renders the current page to an image (thumbnails, previews, tests).
+  func captureSnapshot() async -> NSImage?
+
+  /// Closes the page (runs beforeunload unless `force`). Delegate gets `browserDidClose` afterwards.
+  func close(force: Bool)
+}
+
+@MainActor public protocol BrowserHandleDelegate: AnyObject {
+  func browserDidUpdateState(_ browser: any BrowserHandle, changed: BrowserState.Fields)
+  func browser(_ browser: any BrowserHandle, didUpdateFavicon image: NSImage?)
+
+  /// Called before any new browser is created by the page. Return `.allow` to let the engine create a
+  /// child browser (it then arrives via `didOpenChild`, keeping `window.opener`), `.handled` if the app
+  /// opened the URL itself, or `.block`.
+  func browser(_ browser: any BrowserHandle, willOpen url: URL?, disposition: OpenDisposition, features: PopupFeatures, userGesture: Bool) -> OpenDecision
+  /// A child browser created by the page (window.open / target=_blank). The app decides where it lives.
+  func browser(_ browser: any BrowserHandle, didOpenChild child: any BrowserHandle, disposition: OpenDisposition, features: PopupFeatures)
+
+  func browserDidRequestClose(_ browser: any BrowserHandle)   // window.close() from the page
+  func browserDidClose(_ browser: any BrowserHandle)
+
+  func browser(_ browser: any BrowserHandle, requestsPermission request: any PermissionRequest)
+  func browser(_ browser: any BrowserHandle, requestsJSDialog request: any JSDialogRequest) -> Bool  // false → engine default UI
+  func browser(_ browser: any BrowserHandle, findResult: FindResult)
+
+  /// Key events the page did not consume (and pre-dispatch shortcuts). Return true if handled by the app.
+  func browser(_ browser: any BrowserHandle, handleKeyEvent event: NSEvent, isPreDispatch: Bool) -> Bool
+  func browser(_ browser: any BrowserHandle, didChangeFocus focused: Bool)
+
+  func browser(_ browser: any BrowserHandle, contextMenuActionsFor context: ContextMenuContext) -> [ContextMenuAction]
+  func browser(_ browser: any BrowserHandle, didSelectContextMenuAction id: String, context: ContextMenuContext)
+
+  /// Message posted by Dew-injected page scripts: `window.dew.postMessage(name, body)`.
+  func browser(_ browser: any BrowserHandle, didReceiveScriptMessage name: String, body: String)
+}
+
+public enum OpenDecision: Sendable { case allow, handled, block }
+
+// MARK: Extensions
+
+public struct ExtensionInfo: Identifiable, Hashable, Sendable {
+  public var id: String
+  public var name: String
+  public var version: String
+  public var description: String
+  public var isEnabled: Bool
+  public var iconPNG: Data?
+  public var hasPopup: Bool
+  public var optionsURL: URL?
+  public var homepageURL: URL?
+  public var isUnpacked: Bool
+  public var permissions: [String]
+  public init(id: String, name: String, version: String, description: String, isEnabled: Bool, iconPNG: Data?, hasPopup: Bool, optionsURL: URL?, homepageURL: URL?, isUnpacked: Bool, permissions: [String]) {
+    self.id = id; self.name = name; self.version = version; self.description = description; self.isEnabled = isEnabled
+    self.iconPNG = iconPNG; self.hasPopup = hasPopup; self.optionsURL = optionsURL; self.homepageURL = homepageURL
+    self.isUnpacked = isUnpacked; self.permissions = permissions
+  }
+}
+
+public enum ExtensionPopupPresentation: Sendable {
+  /// Dew-docked presentation (right panel / centered card): the engine returns a handle hosting the popup page.
+  case hosted
+  /// Chrome's native action bubble, anchored at a screen point (correct activeTab semantics).
+  case native(anchorInScreen: NSPoint)
+}
+
+@MainActor public protocol ExtensionsController: AnyObject {
+  /// Installed extensions for the shared profile.
+  var installed: [ExtensionInfo] { get }
+  /// Called on main after `installed` changes (install, uninstall, enable, update).
+  var onChange: (@MainActor () -> Void)? { get set }
+  func refresh() async
+  func setEnabled(_ id: String, enabled: Bool) async throws
+  func uninstall(_ id: String) async throws
+  func loadUnpacked(at url: URL) async throws -> String
+  /// Opens the extension's action for `tab`. `.hosted` returns a handle to embed (popup page), `.native` returns nil.
+  func openAction(_ id: String, for tab: any BrowserHandle, presentation: ExtensionPopupPresentation) async throws -> (any BrowserHandle)?
+  var webStoreURL: URL { get }
+}
+
+// MARK: Engine
+
+@MainActor public protocol BrowserEngineDelegate: AnyObject {
+  func engine(_ engine: any BrowserEngine, didStartDownload item: any DownloadItem)
+  func engine(_ engine: any BrowserEngine, downloadDidUpdate item: any DownloadItem)
+  /// A browser created outside any page's control (e.g. extension `chrome.tabs.create`). The app should adopt it as a tab.
+  func engine(_ engine: any BrowserEngine, didCreateUnparentedBrowser browser: any BrowserHandle, disposition: OpenDisposition)
+}
+
+@MainActor public protocol BrowserEngine: AnyObject {
+  var delegate: (any BrowserEngineDelegate)? { get set }
+  var extensions: any ExtensionsController { get }
+  /// e.g. "Chromium 154.0.8037.58 (CEF 154.0.28)".
+  var versionDescription: String { get }
+  func createBrowser(_ config: BrowserConfig) -> any BrowserHandle
+  func clearBrowsingData(profile: ProfileKind, since: Date?) async
+  /// Import cookies (SigmaOS / other browsers) into a profile.
+  func setCookies(_ cookies: [HTTPCookie], profile: ProfileKind) async -> Int
+  /// Flush cookies/storage and tear down. Called on quit.
+  func shutdown()
+}

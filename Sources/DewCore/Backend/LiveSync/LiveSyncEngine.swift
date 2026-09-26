@@ -1,0 +1,262 @@
+import Foundation
+
+/// A record as the server holds it (`recordView`).
+public struct LiveRow: Codable, Sendable, Equatable {
+  public var collection: String
+  public var id: String
+  public var seq: Int
+  public var device: String
+  public var deleted: Bool
+  public var fields: LiveFields
+  /// Each field's time, ms since 1970.
+  public var times: [String: Double]
+  public var deletedAt: Double?
+
+  public init(collection: String, id: String, seq: Int, device: String, deleted: Bool = false, fields: LiveFields = [:],
+              times: [String: Double] = [:], deletedAt: Double? = nil) {
+    self.collection = collection
+    self.id = id
+    self.seq = seq
+    self.device = device
+    self.deleted = deleted
+    self.fields = fields
+    self.times = times
+    self.deletedAt = deletedAt
+  }
+
+  public var key: LiveRecordKey { LiveRecordKey(collection, id) }
+}
+
+/// A change as a push sends it: fields with their times, or a delete.
+public struct LiveChange: Encodable, Sendable, Equatable {
+  public var collection: String
+  public var id: String
+  /// `field: [value, time]`.
+  public var set: [String: [LiveValue]]?
+  public var create: Bool?
+  public var delete: Double?
+}
+
+/// What live sync knows, per account and profile: the server's rows as last seen (`base`), this Mac's changes not
+/// confirmed yet (`pending`), and the fields of open pages that keep their own value (`held`). Saved between launches,
+/// so changes made offline keep their times.
+public struct LiveSyncState: Codable, Sendable, Equatable {
+  public struct Base: Codable, Sendable, Equatable {
+    public var fields: LiveFields
+    public var times: [String: Double]
+    public var deletedAt: Double?
+    public var device: String
+
+    public var isDeleted: Bool { deletedAt != nil }
+  }
+
+  public struct PendingField: Codable, Sendable, Equatable {
+    public var value: LiveValue
+    /// When this Mac first had this value (ms since 1970).
+    public var time: Double
+  }
+
+  public struct Pending: Codable, Sendable, Equatable {
+    public var fields: [String: PendingField] = [:]
+    /// The server has no live record: every field goes, and the record comes back over a tombstone older than it.
+    public var create = false
+    /// Deleted here at this time (no fields then).
+    public var delete: Double?
+
+    public var isEmpty: Bool { fields.isEmpty && delete == nil }
+  }
+
+  /// The account's epoch this state belongs to; nil before the first join.
+  public var epoch: Int?
+  /// A join is under way: the server's records are coming down (nothing goes up until they're all here).
+  public var joining = false
+  /// The join started on a Mac that had no state for any account (a new Mac).
+  public var joinedFresh = false
+  /// The last sequence number pulled.
+  public var cursor = 0
+  public var base: [String: Base] = [:]
+  public var pending: [String: Pending] = [:]
+  /// An open page's fields that kept this Mac's value over the server's: not sent while they still have it.
+  public var held: [String: LiveFields] = [:]
+  /// Records the server has that this Mac couldn't make (a page of a workspace it doesn't have): not deleted from the
+  /// server for being missing here.
+  public var absent: Set<String> = []
+
+  public init() {}
+
+  public var hasPending: Bool { !pending.isEmpty }
+}
+
+/// What to do to the model: records to make or change (only the fields given), and records to delete.
+public struct LiveApplyPlan: Sendable, Equatable {
+  public var upserts: [LiveRecordKey: LiveFields] = [:]
+  public var deletes: Set<LiveRecordKey> = []
+
+  public init(upserts: [LiveRecordKey: LiveFields] = [:], deletes: Set<LiveRecordKey> = []) {
+    self.upserts = upserts
+    self.deletes = deletes
+  }
+
+  public var isEmpty: Bool { upserts.isEmpty && deletes.isEmpty }
+}
+
+/// What the model didn't take from a plan: fields an open page kept, and records it couldn't make.
+public struct LiveApplyResult: Sendable, Equatable {
+  public var declined: [LiveRecordKey: Set<String>] = [:]
+  public var failed: Set<LiveRecordKey> = []
+  public init() {}
+}
+
+/// Live sync's merge rules, with no I/O: the service feeds it the model's records and the server's rows.
+public enum LiveSyncEngine {
+  /// Notes how the given records differ from the server's as pending changes: a record (or nil, for an item that has
+  /// none here any more) per item that changed. A field keeps the time it first had its value; a new value gets `now`.
+  /// Returns the keys whose state changed.
+  @discardableResult
+  public static func diff(_ local: [LiveRecordKey: LiveFields?], state: inout LiveSyncState, now: Double) -> Set<String> {
+    var changed = Set<String>()
+    for (key, record) in local {
+      let k = key.string
+      let before = (state.pending[k], state.held[k], state.absent.contains(k))
+      guard let fields = record else {
+        state.held[k] = nil
+        if let base = state.base[k], !base.isDeleted, !state.absent.contains(k) {
+          state.pending[k] = LiveSyncState.Pending(delete: state.pending[k]?.delete ?? now)
+        } else if state.pending[k]?.delete == nil {
+          // Made and gone again before the server heard of it.
+          state.pending[k] = nil
+        }
+        if before != (state.pending[k], state.held[k], state.absent.contains(k)) { changed.insert(k) }
+        continue
+      }
+      state.absent.remove(k)
+      let base = state.base[k]
+      var pending = state.pending[k] ?? LiveSyncState.Pending()
+      pending.delete = nil
+      if base == nil || base!.isDeleted {
+        pending.create = true
+        for (field, value) in fields { note(field, value, in: &pending, now: now) }
+        pending.fields = pending.fields.filter { fields[$0.key] != nil }
+      } else {
+        pending.create = false
+        var held = state.held[k]
+        for (field, value) in fields {
+          if let kept = held?[field] {
+            if kept == value { pending.fields[field] = nil; continue }
+            held?[field] = nil
+          }
+          if base!.fields[field] == value { pending.fields[field] = nil } else { note(field, value, in: &pending, now: now) }
+        }
+        pending.fields = pending.fields.filter { fields[$0.key] != nil }
+        state.held[k] = held?.isEmpty == false ? held : nil
+      }
+      state.pending[k] = pending.isEmpty ? nil : pending
+      if before != (state.pending[k], state.held[k], state.absent.contains(k)) { changed.insert(k) }
+    }
+    return changed
+  }
+
+  /// `diff` for every record of `collections` at once (a join, live sync turned on, a library swapped in): what the
+  /// server has of them that this Mac doesn't is deleted, except what it couldn't make (`absent`).
+  @discardableResult
+  public static func diffAll(_ all: [LiveRecordKey: LiveFields], collections: Set<String>, state: inout LiveSyncState,
+                             now: Double) -> Set<String> {
+    var local: [LiveRecordKey: LiveFields?] = all.mapValues { .some($0) }
+    for (k, base) in state.base where !base.isDeleted && !state.absent.contains(k) {
+      guard let key = LiveRecordKey(string: k), collections.contains(key.collection), local[key] == nil else { continue }
+      local[key] = .some(nil)
+    }
+    for k in state.pending.keys {
+      guard let key = LiveRecordKey(string: k), collections.contains(key.collection), local[key] == nil else { continue }
+      local[key] = .some(nil)
+    }
+    return diff(local, state: &state, now: now)
+  }
+
+  private static func note(_ field: String, _ value: LiveValue, in pending: inout LiveSyncState.Pending, now: Double) {
+    if pending.fields[field]?.value != value { pending.fields[field] = .init(value: value, time: now) }
+  }
+
+  /// Takes the server's rows in (in sequence order) and says what to apply to the model. A pending field newer than the
+  /// row's stays pending (it goes up next); one the row confirms (same time and value) is done; an older one gives way.
+  public static func receive(_ rows: [LiveRow], state: inout LiveSyncState) -> LiveApplyPlan {
+    var plan = LiveApplyPlan()
+    for row in rows.sorted(by: { $0.seq < $1.seq }) {
+      let k = row.key.string
+      state.cursor = max(state.cursor, row.seq)
+      state.base[k] = .init(fields: row.fields, times: row.times, deletedAt: row.deleted ? (row.deletedAt ?? 0) : nil, device: row.device)
+      var pending = state.pending[k]
+      if row.deleted {
+        let deletedAt = row.deletedAt ?? 0
+        if let p = pending, p.create, (p.fields.values.map(\.time).max() ?? 0) > deletedAt {
+          // Made again here after the delete: it comes back with the next push.
+          continue
+        }
+        state.pending[k] = nil
+        state.held[k] = nil
+        plan.upserts[row.key] = nil
+        plan.deletes.insert(row.key)
+        continue
+      }
+      plan.deletes.remove(row.key)
+      if let delete = pending?.delete {
+        if delete >= (row.times.values.max() ?? 0) { continue }
+        // Changed there after it was deleted here: it stays.
+        pending = nil
+      }
+      var apply = plan.upserts[row.key] ?? [:]
+      for (field, value) in row.fields {
+        let rowTime = row.times[field] ?? 0
+        if let mine = pending?.fields[field] {
+          if rowTime > mine.time || (rowTime == mine.time && mine.value != value) {
+            pending?.fields[field] = nil
+            apply[field] = value
+          } else if rowTime == mine.time {
+            pending?.fields[field] = nil
+          }
+        } else {
+          apply[field] = value
+        }
+      }
+      pending?.create = false
+      state.pending[k] = pending.flatMap { $0.isEmpty ? nil : $0 }
+      if !apply.isEmpty { plan.upserts[row.key] = apply }
+    }
+    return plan
+  }
+
+  /// Changes a push sent that came back without a row (the server had something newer, or the record was gone already):
+  /// unless they changed here since, they give way to the server's row as this Mac last saw it.
+  public static func settle(_ keys: [LiveRecordKey], sent: [String: LiveSyncState.Pending], state: inout LiveSyncState) -> LiveApplyPlan {
+    var plan = LiveApplyPlan()
+    for key in keys {
+      let k = key.string
+      guard let pending = state.pending[k], pending == sent[k] else { continue }
+      state.pending[k] = nil
+      guard let base = state.base[k] else { continue }
+      if base.isDeleted { plan.deletes.insert(key) } else { plan.upserts[key] = base.fields }
+    }
+    return plan
+  }
+
+  /// After the model took a plan: the fields an open page kept are held at its value, and records it couldn't make are
+  /// remembered as absent.
+  public static func applied(_ result: LiveApplyResult, local: [LiveRecordKey: LiveFields], state: inout LiveSyncState) {
+    for (key, fields) in result.declined {
+      guard let values = local[key] else { continue }
+      var held = state.held[key.string] ?? [:]
+      for field in fields { held[field] = values[field] ?? .null }
+      state.held[key.string] = held
+    }
+    for key in result.failed where local[key] == nil { state.absent.insert(key.string) }
+  }
+
+  /// A join (the first sync for an account, or after a reset): the server's rows win; what only this Mac has goes up
+  /// with the next diff.
+  public static func join(_ rows: [LiveRow], epoch: Int) -> (state: LiveSyncState, plan: LiveApplyPlan) {
+    var state = LiveSyncState()
+    state.epoch = epoch
+    let plan = receive(rows, state: &state)
+    return (state, plan)
+  }
+}
