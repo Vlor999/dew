@@ -168,6 +168,12 @@ public protocol CommandContext: AnyObject {
   func openURLExternally(_ url: URL)
   /// Summarize / reword / translate / Dew Agent (Dew backend features).
   func performAIAction(_ action: AIAction, tabID: UUID?)
+  /// Lazy Search Reword filter: rewrite the page with a Dew Agent prompt (backend).
+  func rewordPage(_ tabID: UUID?, prompt: String)
+  /// `chrome.omnibox.onInputChanged` of an extension (typed after "{keyword} " in Lazy Search).
+  func omniboxSuggestions(extensionID: String, text: String) async -> OmniboxResult
+  /// `chrome.omnibox.onInputEntered` (`currentTab` = Replace, else a new foreground tab; `inSide` = split screen).
+  func omniboxInputEntered(extensionID: String, text: String, currentTab: Bool, inSide: Bool)
   /// Features that need the Dew backend (account, sync, sharing, upgrade…).
   func performBackendAction(_ action: BackendAction)
   func startWalkthrough()
@@ -186,6 +192,20 @@ public protocol CommandContext: AnyObject {
 }
 
 public enum PopupAction: Sendable { case close, sendToSplitScreen, sendToMiniWindow }
+
+/// Suggestions an omnibox extension returned (`suggest(...)` results + `setDefaultSuggestion` description).
+public struct OmniboxResult: Sendable, Hashable {
+  public struct Suggestion: Sendable, Hashable {
+    public var content: String
+    public var description: String
+    public init(content: String, description: String) { self.content = content; self.description = description }
+  }
+  public var defaultDescription: String?
+  public var suggestions: [Suggestion]
+  public init(defaultDescription: String? = nil, suggestions: [Suggestion] = []) {
+    self.defaultDescription = defaultDescription; self.suggestions = suggestions
+  }
+}
 
 public enum ZoomAction: Sendable { case zoomIn, zoomOut, textIn, textOut, reset }
 
@@ -214,6 +234,9 @@ public extension CommandContext {
   func performAIAction(_ action: AIAction, tabID: UUID?) {
     showToast(ToastRequest(title: "Dew Agent is not available yet", subtitle: "This feature needs the Dew backend.", icon: "sparkles", sentiment: .negative))
   }
+  func rewordPage(_ tabID: UUID?, prompt: String) { performAIAction(.reword, tabID: tabID) }
+  func omniboxSuggestions(extensionID: String, text: String) async -> OmniboxResult { OmniboxResult() }
+  func omniboxInputEntered(extensionID: String, text: String, currentTab: Bool, inSide: Bool) {}
   func performBackendAction(_ action: BackendAction) {
     showToast(ToastRequest(title: "Not available yet", subtitle: "This feature needs the Dew backend.", icon: "icloud.slash", sentiment: .negative))
   }

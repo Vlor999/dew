@@ -1,0 +1,443 @@
+import Foundation
+import Observation
+
+/// The command bar's model: text, filter, locked modifiers, sections and execution.
+///
+/// Options are rebuilt synchronously on every change from a `LazySearchSnapshot` captured when the bar opens (the old
+/// model re-fetched Core Data on a private queue behind a debounce). Choosing re-runs the builder first, so typing
+/// ahead of a render still resolves to the right row.
+@MainActor
+@Observable
+public final class LazySearchModel {
+  public static let defaultPlaceholder = "Search or ask a question…"
+  public static let historyPageSize = 100
+
+  @ObservationIgnored public let env: CommandEnvironment
+  @ObservationIgnored private let suggestionsClient: any SearchSuggestionsFetching
+  /// Delay before asking for search suggestions (a newer keystroke cancels the request).
+  @ObservationIgnored public var suggestionsDebounce: TimeInterval = 0.08
+  @ObservationIgnored public private(set) var snapshot: LazySearchSnapshot
+  @ObservationIgnored private var visits: [HistoryVisitEntry]?
+  @ObservationIgnored private var visitInputs: [LazySearchRanking.HistoryVisitInput] = []
+  @ObservationIgnored private var suggestionsTask: Task<Void, Never>?
+  @ObservationIgnored private var omniboxTask: Task<Void, Never>?
+  /// Builder runs (tests / perf).
+  @ObservationIgnored public private(set) var computeCount = 0
+
+  public let createLastTab: Bool
+  public private(set) var text: String
+  public private(set) var filterValue: LazySearchFilter?
+  public private(set) var omniboxExtension: ExtensionSummary?
+  public var lockedModifiers: LazySearchModifiers
+  public var highlightedIndex = 0
+  public private(set) var sections: [LazySearchSection] = []
+  public private(set) var flatOptions: [LazySearchOption] = []
+  @ObservationIgnored private var flatSectionTitles: [String] = []
+  public private(set) var expandedCategories: [CommandCategory] = []
+  public private(set) var maxHistoryOptions = LazySearchModel.historyPageSize
+  public private(set) var allMatchingHistoryFound = true
+  /// Inline completion currently offered by the text field (typed prefix + remainder), reported by the field.
+  public private(set) var currentAutocompleteSuggestion: String?
+  public private(set) var searchSuggestions: [String] = []
+  public private(set) var omniboxResult = OmniboxResult()
+  public private(set) var showAllOmniboxResults = false
+  /// The secondary-action pill is hovered.
+  public var manualUseSecondaryAction = false
+  /// Set once an option ran; the field stops accepting edits.
+  public private(set) var disabled = false
+
+  public init(env: CommandEnvironment, request: LazySearchRequest = LazySearchRequest(),
+              suggestionsClient: any SearchSuggestionsFetching = NoSuggestionsClient(), snapshot: LazySearchSnapshot? = nil) {
+    self.env = env
+    self.suggestionsClient = suggestionsClient
+    self.snapshot = snapshot ?? LazySearchSnapshot.capture(env)
+    self.text = request.text ?? ""
+    self.filterValue = request.filter
+    self.lockedModifiers = request.modifiers ?? []
+    self.createLastTab = request.createLastTab
+    if filterValue == .history { loadVisits() }
+    recompute()
+    scheduleSuggestions()
+  }
+
+  // MARK: - Inputs
+
+  public var searchText: String {
+    get { text }
+    set { setSearchText(newValue) }
+  }
+
+  public var filter: LazySearchFilter? {
+    get { filterValue }
+    set {
+      guard newValue != filterValue else { return }
+      filterValue = newValue
+      if newValue == .history { loadVisits() }
+      recompute()
+    }
+  }
+
+  private func setSearchText(_ newValue: String) {
+    guard newValue != text else { return }
+    text = newValue
+    if maxHistoryOptions != Self.historyPageSize { maxHistoryOptions = Self.historyPageSize }
+    highlightedIndex = 0
+    showAllOmniboxResults = false
+    // "{keyword} " switches into that extension's omnibox.
+    if omniboxExtension == nil,
+       let ext = snapshot.extensions.first(where: { $0.omniboxKeyword.map { newValue == "\($0) " } ?? false }) {
+      setOmniboxExtension(ext)
+      text = ""
+    }
+    recompute()
+    scheduleSuggestions()
+    requestOmniboxSuggestions()
+  }
+
+  public func setAutocompleteSuggestion(_ suggestion: String?) {
+    guard suggestion != currentAutocompleteSuggestion else { return }
+    currentAutocompleteSuggestion = suggestion
+    recompute()
+  }
+
+  public func setOmniboxExtension(_ ext: ExtensionSummary?) {
+    guard ext?.id != omniboxExtension?.id else { return }
+    omniboxExtension = ext
+    omniboxResult = OmniboxResult()
+    recompute()
+  }
+
+  /// Chip click or double-tap / long-press of a modifier.
+  public func toggleLock(_ modifier: LazySearchModifiers) {
+    lockedModifiers = lockedModifiers.toggling(modifier, on: !lockedModifiers.contains(modifier))
+  }
+
+  /// Double-tap / long-press gesture (from `KeyboardModeState.modifierLockGestureCount`): toggles the lock of every
+  /// pressed modifier.
+  public func applyLockGesture(_ flags: ShortcutModifiers) {
+    for modifier in LazySearchModifiers.allCases where LazySearchModifiers.pressed(flags).contains(modifier) {
+      toggleLock(modifier)
+    }
+  }
+
+  /// History filter "View more…".
+  public func incrementHistoryOptions() {
+    maxHistoryOptions += Self.historyPageSize
+    recompute()
+  }
+
+  /// Re-reads the app state (e.g. after a tab finished loading while the bar is open).
+  public func refreshSnapshot() {
+    snapshot = LazySearchSnapshot.capture(env)
+    visits = nil
+    if filterValue == .history { loadVisits() }
+    recompute()
+  }
+
+  // MARK: - Derived state
+
+  public var selectedOption: LazySearchOption? { flatOptions[safe: highlightedIndex] }
+  public func sectionTitle(ofOptionAt index: Int) -> String { flatSectionTitles[safe: index] ?? "" }
+
+  public var pressedModifiers: LazySearchModifiers { .pressed(env.keyboard.currentModifiers) }
+
+  public func allowedModifiers(for option: LazySearchOption) -> LazySearchModifiers {
+    let side = pressedModifiers.union(lockedModifiers).contains(.side)
+    return option.allowedModifiers(hasTargetTab: (side ? snapshot.secondaryTabID : snapshot.primaryTabID) != nil)
+  }
+
+  /// (held ∪ locked) ∩ allowed-for-the-highlighted-row.
+  public var activeModifiers: LazySearchModifiers {
+    let allowed = selectedOption.map(allowedModifiers(for:)) ?? .all
+    return pressedModifiers.union(lockedModifiers).intersection(allowed)
+  }
+
+  public var openInSide: Bool { activeModifiers.contains(.side) }
+  public var openHere: Bool { activeModifiers.contains(.here) }
+
+  /// ⌘ held or the pill hovered.
+  public var useSecondaryAction: Bool { env.keyboard.currentModifiers.contains(.command) || manualUseSecondaryAction }
+
+  /// Inline-completion candidates: ranked domains, then Google suggestions (disabled under filters).
+  public var autoCompleteSuggestions: [String] {
+    filterValue?.hasSeparateStructure == true ? [] : snapshot.domains + searchSuggestions
+  }
+
+  public var placeholder: String {
+    guard let placeholder = filterValue?.placeholder, !placeholder.isEmpty else { return Self.defaultPlaceholder }
+    return placeholder
+  }
+
+  /// Modifier chips shown right of the field.
+  public var modifierChips: [LazySearchModifiers] {
+    switch filterValue {
+    case .command, .commandCategory, .newDocs: return [.side]
+    case .ai: return []
+    default: return LazySearchModifiers.allCases
+    }
+  }
+
+  /// Inline completion allowed only while a "Go to" row is highlighted.
+  public var isGoToHighlighted: Bool {
+    if case .goTo = selectedOption?.action { return true }
+    return false
+  }
+
+  public func secondaryText(_ action: LazySearchSecondaryAction) -> String {
+    "Duplicate"
+  }
+
+  public func secondaryShortDescription(_ action: LazySearchSecondaryAction) -> String {
+    "duplicate"
+  }
+
+  public func secondaryIcon(_ action: LazySearchSecondaryAction) -> IconSpec {
+    .symbol("doc.on.doc")
+  }
+
+  /// Header icon: the highlighted row's icon while typing (not for workspace rows; the ⌘ action's icon while ⌘ is
+  /// held), else the filter's icon.
+  public var headerIcon: IconSpec? {
+    if let icon = filterValue?.icon { return icon }
+    guard let option = selectedOption, !text.isEmpty else { return nil }
+    switch option.action {
+    case .workspace: return nil
+    default:
+      if useSecondaryAction, let secondary = option.secondaryAction { return secondaryIcon(secondary) }
+      return option.icon
+    }
+  }
+
+  /// Ghost text: typed text (or the inline suggestion) and the remainder completed from the
+  /// highlighted row's URL (minus scheme/www) or title (cut at " – ", " - ", " | ").
+  public var ghostText: (typed: String, completion: String) {
+    let typed = currentAutocompleteSuggestion ?? text
+    guard let option = selectedOption, !typed.isEmpty else { return (typed, "") }
+    let lowered = Self.stripScheme(typed).lowercased()
+    if let url = option.url?.absoluteString {
+      let loweredURL = Self.stripScheme(url).lowercased()
+      if loweredURL.hasPrefix(lowered) { return (typed, String(loweredURL.dropFirst(lowered.count))) }
+    }
+    var title = option.title
+    for divider in [" – ", " - ", " | "] { title = title.components(separatedBy: divider)[0] }
+    if title.lowercased().hasPrefix(lowered) { return (typed, String(title.dropFirst(typed.count))) }
+    return (typed, "")
+  }
+
+  /// Host hint after the ghost text.
+  public func ghostHint(fullText: String) -> String? {
+    guard !text.isEmpty, let option = selectedOption else { return nil }
+    if option.category != nil, option.title.lowercased() != fullText.lowercased() { return " – \(option.title)" }
+    if URL.isWebsite(fullText) { return nil }
+    if URL.isWebsite(text), let host = option.url?.host, host.contains(".") { return " - \(host)" }
+    if let secondary = option.secondaryAction, useSecondaryAction { return " - \(secondaryText(secondary))" }
+    let engine = snapshot.searchEngine
+    if case .search = option.action { return " - \(engine.name) Search" }
+    if let url = option.url, url.absoluteString.contains(engine.searchURLTemplate.replacingOccurrences(of: "[searchTerms]", with: "")) {
+      return " - \(engine.name) Search"
+    }
+    if let host = option.url?.host, host.contains(".") { return " - \(host)" }
+    return nil
+  }
+
+  /// Text after accepting the ghost completion (⇥ / →); URLs complete up to the next "/".
+  public func acceptGhostCompletion() {
+    let (typed, completion) = ghostText
+    guard !completion.isEmpty else { return }
+    let full = typed + completion
+    if URL.isWebsite(full) {
+      searchText = typed + completion.components(separatedBy: "/")[0] + "/"
+    } else {
+      searchText = full
+    }
+  }
+
+  private static func stripScheme(_ string: String) -> String {
+    string.strip(prefix: "http://").strip(prefix: "https://").strip(prefix: "www.")
+  }
+
+  // MARK: - Execution
+
+  /// ⏎ / click: re-runs the builder for the current text, then performs the row at `min(index, count − 1)`.
+  public func choose(at index: Int) {
+    recompute()
+    guard !flatOptions.isEmpty else { return }
+    let index = min(index, flatOptions.count - 1)
+    let option = flatOptions[index]
+    guard !option.disabled else { return }
+    perform(option, sectionTitle: flatSectionTitles[index], secondaryAction: useSecondaryAction ? option.secondaryAction : nil)
+  }
+
+  public func perform(_ option: LazySearchOption, sectionTitle: String = "", secondaryAction: LazySearchSecondaryAction? = nil) {
+    let ctx = env.context
+    let side = openInSide
+    let here = openHere
+    let duplicate = secondaryAction == .duplicate
+
+    func finish() {
+      disabled = true
+      if env.modals.modal?.isLazySearch == true { env.modals.dismiss() }
+    }
+
+    switch option.action {
+    case .historyVisit(let url):
+      ctx.createTab(url: url, options: TabOpenOptions(inSide: side, switchToTab: true))
+      finish()
+
+    case let .historyItem(url, openTabID, _):
+      if let tabID = openTabID, snapshot.tabByID[tabID] != nil {
+        performTab(tabID, side: side, here: here, duplicate: duplicate)
+      } else if let entry = snapshot.history.first(where: { $0.url == url }), let tab = snapshot.linkedTab(of: entry) {
+        performTab(tab.id, side: side, here: here, duplicate: duplicate)
+      } else if here && !duplicate, let tabID = side ? ctx.secondaryTabID : ctx.primaryTabID {
+        ctx.navigate(tabID: tabID, to: url)
+      } else {
+        ctx.createTab(url: url, options: TabOpenOptions(inSide: side, switchToTab: true))
+      }
+      finish()
+
+    case .tab(let id, _):
+      performTab(id, side: side, here: here, duplicate: duplicate)
+      finish()
+
+    case .workspace(let id):
+      ctx.goToWorkspace(id)
+      finish()
+
+    case .goTo(let string):
+      open(string, engine: snapshot.searchEngine, forceSearch: false, here: here && !duplicate, side: side)
+      finish()
+
+    case .search(let query):
+      open(query, engine: snapshot.searchEngine, forceSearch: true, here: here && !duplicate, side: side)
+      finish()
+
+    case .command(let id):
+      // Dismiss first: commands often present their own modal.
+      finish()
+      env.run(id)
+
+    case let .reword(prompt, inSide):
+      finish()
+      ctx.rewordPage(inSide ? ctx.secondaryTabID : ctx.primaryTabID, prompt: prompt)
+
+    case .optionFilter(let filter):
+      switch filter {
+      case .omnibox(let extensionID, _):
+        if omniboxExtension?.id == extensionID {
+          showAllOmniboxResults = true
+          recompute()
+          return
+        }
+        setOmniboxExtension(snapshot.extensions.first { $0.id == extensionID })
+        highlightedIndex = 0
+        requestOmniboxSuggestions()
+      case .commandCategory(let category):
+        expandedCategories.append(category)
+        if filterValue == .command { recompute() } else { self.filter = .command }
+      case .command:
+        highlightedIndex = 0
+        self.filter = .command
+      default:
+        self.filter = filter
+        searchText = ""
+      }
+
+    case let .omnibox(extensionID, _, string):
+      ctx.omniboxInputEntered(extensionID: extensionID, text: string, currentTab: here, inSide: side)
+      finish()
+    }
+  }
+
+  /// Old `Action.tab`: reopen closed tabs, ⌘ duplicate, ⇧ bring into split screen, else jump (switching workspace).
+  private func performTab(_ id: UUID, side: Bool, here: Bool, duplicate: Bool) {
+    let ctx = env.context
+    guard let tab = snapshot.tabByID[id] else { return }
+    if tab.isPendingDeletion || tab.workspaceID == nil || snapshot.pendingTabIDs.contains(id) {
+      if let url = tab.url { open(url.absoluteString, engine: snapshot.searchEngine, forceSearch: false, here: here, side: side) }
+    } else if duplicate {
+      ctx.duplicateTab(id, inSide: side, switchToTab: true)
+    } else if side {
+      if tab.workspaceID == snapshot.currentWorkspaceID {
+        if tab.isInSideView { ctx.goToTab(id) } else { ctx.toggleTabInSideView(id) }
+      } else if let url = tab.url {
+        ctx.createTab(url: url, options: TabOpenOptions(inSide: true, switchToTab: true, createLast: createLastTab))
+      }
+    } else {
+      ctx.goToTab(id)
+    }
+  }
+
+  /// Replace navigates the current main/split tab, else a new tab.
+  private func open(_ string: String, engine: SearchEngine, forceSearch: Bool, here: Bool, side: Bool) {
+    guard let url = SearchNavigation.url(for: string, engine: engine, forceSearch: forceSearch) else { return }
+    let ctx = env.context
+    if here, let tabID = side ? ctx.secondaryTabID : ctx.primaryTabID {
+      ctx.navigate(tabID: tabID, to: url)
+    } else {
+      ctx.createTab(url: url, options: TabOpenOptions(inSide: side, switchToTab: true, createLast: createLastTab))
+    }
+  }
+
+  // MARK: - Async sources
+
+  private func scheduleSuggestions() {
+    suggestionsTask?.cancel()
+    suggestionsTask = nil
+    let query = text
+    guard filterValue == nil, !query.trimmingCharacters(in: .whitespaces).isEmpty, !snapshot.isPrivateWorkspace else { return }
+    let client = suggestionsClient
+    let delay = suggestionsDebounce
+    suggestionsTask = Task { [weak self] in
+      do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return }
+      guard let suggestions = try? await client.suggestions(for: query), !Task.isCancelled else { return }
+      guard let self, self.text == query else { return }
+      self.searchSuggestions = suggestions
+    }
+  }
+
+  private func requestOmniboxSuggestions() {
+    omniboxTask?.cancel()
+    guard let ext = omniboxExtension else { return }
+    let query = text
+    let ctx = env.context
+    omniboxTask = Task { [weak self] in
+      let result = await ctx.omniboxSuggestions(extensionID: ext.id, text: query)
+      guard !Task.isCancelled, let self, self.omniboxExtension?.id == ext.id, self.text == query else { return }
+      self.omniboxResult = result
+      self.recompute()
+    }
+  }
+
+  private func loadVisits() {
+    guard visits == nil else { return }
+    let loaded = env.context.historyVisits().sorted { $0.visitDate > $1.visitDate }
+    visits = loaded
+    visitInputs = loaded.enumerated().map { index, visit in
+      LazySearchRanking.HistoryVisitInput(url: visit.url, title: visit.title, visitDate: visit.visitDate, payload: index)
+    }
+  }
+
+  // MARK: - Options
+
+  /// Rebuilds the sections for the current inputs.
+  public func recompute() {
+    computeCount += 1
+    let built = LazySearchOptionsBuilder(model: self, previousSelection: selectedOption).build()
+    sections = built.filter { !$0.options.isEmpty }
+    var flat: [LazySearchOption] = []
+    var titles: [String] = []
+    for section in sections {
+      flat += section.options
+      titles += Array(repeating: section.title, count: section.options.count)
+    }
+    flatOptions = flat
+    flatSectionTitles = titles
+    if highlightedIndex >= flat.count { highlightedIndex = max(0, flat.count - 1) }
+  }
+
+  // Builder accessors.
+  var visitInputList: [LazySearchRanking.HistoryVisitInput] { visitInputs }
+  var visitList: [HistoryVisitEntry] { visits ?? [] }
+  func setHistoryAllFound(_ value: Bool) { if allMatchingHistoryFound != value { allMatchingHistoryFound = value } }
+}

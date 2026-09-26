@@ -292,6 +292,13 @@ public final class PreviewCommandContext: CommandContext {
   public func openURLExternally(_ url: URL) { record("openExternally(\(url.absoluteString))") }
   public func performAIAction(_ action: AIAction, tabID: UUID?) { record("ai(\(action.rawValue))") }
   public func performBackendAction(_ action: BackendAction) { record("backend(\(action.rawValue))") }
+  public func rewordPage(_ tabID: UUID?, prompt: String) { record("reword(\(tabID?.uuidString ?? "nil"),\(prompt))") }
+  /// Canned omnibox answers per extension id.
+  public var omniboxResults: [String: OmniboxResult] = [:]
+  public func omniboxSuggestions(extensionID: String, text: String) async -> OmniboxResult { omniboxResults[extensionID] ?? OmniboxResult() }
+  public func omniboxInputEntered(extensionID: String, text: String, currentTab: Bool, inSide: Bool) {
+    record("omnibox(\(extensionID),\(text),current:\(currentTab),side:\(inSide))")
+  }
   public func startWalkthrough() { record("startWalkthrough") }
   public func endWalkthrough() { record("endWalkthrough") }
   public func handlePopup(_ popupID: UUID, action: PopupAction) { record("handlePopup(\(action))") }
