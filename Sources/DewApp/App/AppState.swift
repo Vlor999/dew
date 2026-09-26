@@ -1,0 +1,217 @@
+import AppKit
+import Observation
+import DewCore
+import SwiftUI
+
+/// The app's dependency container and top-level UI state (no singletons: built once by `AppDelegate` with
+/// the engine it is given and passed down through the SwiftUI environment).
+@MainActor
+@Observable
+final class AppState {
+  // Services
+  @ObservationIgnored let engine: any BrowserEngine
+  @ObservationIgnored let database: AppDatabase
+  @ObservationIgnored let session: SessionStore
+  @ObservationIgnored let history: HistoryStore
+  @ObservationIgnored let scheduler: ClockScheduler
+  @ObservationIgnored let defaults: UserDefaults
+  let library: BrowserLibrary
+  let preferences: Preferences
+  let actions: BrowserActions
+  @ObservationIgnored let runtime: TabRuntime
+  let palette: Palette
+  let layout: LayoutState
+  let focus: AppFocusState
+  let rightPanel: RightPanelState
+  let toasts: ToastCenter
+  let undoStack: UndoStack
+  let modals: ModalPresenter
+  let downloads: DownloadsModel
+  let sidebar: SidebarUIState
+  @ObservationIgnored private(set) var effects: AppEffects!
+  @ObservationIgnored private(set) var dragController: DragController!
+  @ObservationIgnored let keyHandlerBox = KeyHandlerBox()
+
+  // Window state
+  var isFullScreen = false
+  var isKeyWindow = true
+  var windowWidth: CGFloat = 1200
+
+  /// Debounced (0.1 s) pages shown in the main / side panes (absorbs rapid j/k switching).
+  private(set) var displayedPrimaryTab: BrowserTab?
+  private(set) var displayedSecondaryTab: BrowserTab?
+  @ObservationIgnored private var displayDebounce: Task<Void, Never>?
+
+  /// Hook for the command bar (command-bar track): open "Lazy Search", optionally editing a tab's URL.
+  @ObservationIgnored var openCommandBar: (@MainActor (_ request: CommandBarRequest) -> Void)?
+
+  init(engine: any BrowserEngine, userDataDirectory: URL, defaults: UserDefaults = .standard) throws {
+    self.engine = engine
+    self.defaults = defaults
+    let dbURL = userDataDirectory.appendingPathComponent("Dew.sqlite")
+    database = try AppDatabase.open(at: dbURL)
+    let library = try SessionStore.loadLibrary(from: database)
+    self.library = library
+    session = SessionStore(database: database, library: library)
+    history = HistoryStore(database: database)
+    scheduler = ClockScheduler()
+    preferences = Preferences(defaults: defaults)
+    actions = BrowserActions(library: library, preferences: preferences)
+    runtime = TabRuntime(engine: engine, library: library, actions: actions, preferences: preferences, history: history)
+    palette = Palette(setting: preferences.colorScheme, systemIsDark: NSApp.effectiveAppearance.isDark)
+    layout = LayoutState(defaults: defaults, autoHideTopBar: preferences.enableAutoHideTopBar)
+    focus = AppFocusState(layout: layout, scheduler: scheduler)
+    rightPanel = RightPanelState(defaults: defaults, scheduler: scheduler)
+    toasts = ToastCenter(scheduler: scheduler)
+    undoStack = UndoStack()
+    modals = ModalPresenter()
+    downloads = DownloadsModel()
+    sidebar = SidebarUIState()
+
+    rightPanel.windowWidthProvider = { [weak self] in self?.windowWidth }
+    effects = AppEffects(app: self)
+    dragController = DragController(app: self)
+    actions.effects = effects
+    runtime.host = effects
+    engine.setUserScripts(PageScripts.all)
+  }
+
+  /// First launch: seed a workspace; then restore the active pages and start autosave.
+  func start() {
+    let ws = actions.ensureWorkspaceExists()
+    if ws.tabs.isEmpty && library.workspaces.count == 1 && session.readAppState(AppStateKey.didSeedDefaultWorkspace) == nil {
+      session.writeAppState(AppStateKey.didSeedDefaultWorkspace, "1")
+    }
+    session.startAutosave()
+    refreshDisplayedTabs(immediately: true)
+    startSuspensionTimer()
+  }
+
+  func shutdown() {
+    // (Live sync's state goes with it.)
+    session.flushSynchronously()
+  }
+
+  var currentWorkspace: Workspace? { library.currentWorkspace }
+
+  /// Page shown in the focused pane (top bar title, shortcuts).
+  var focusedTab: BrowserTab? {
+    guard let ws = currentWorkspace else { return nil }
+    if ws.liveState.focusedOn == .secondary, rightPanel.showing, let s = ws.secondaryTab { return s }
+    return ws.primaryTab
+  }
+
+  var splitScreenShowsSideTab: Bool {
+    rightPanel.showing && rightPanel.sideViewType == .sideWebView && currentWorkspace?.secondaryTab != nil
+  }
+
+  // MARK: Displayed tabs (debounced) + engine visibility
+
+  func refreshDisplayedTabs(immediately: Bool = false) {
+    displayDebounce?.cancel()
+    let apply: @MainActor () -> Void = { [weak self] in
+      guard let self else { return }
+      let ws = self.currentWorkspace
+      self.displayedPrimaryTab = ws?.primaryTab
+      self.displayedSecondaryTab = self.splitScreenShowsSideTab ? ws?.secondaryTab : nil
+      self.syncEngineVisibility()
+    }
+    if immediately {
+      apply()
+      return
+    }
+    displayDebounce = Task { @MainActor in
+      do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+      apply()
+    }
+  }
+
+  func syncEngineVisibility() {
+    var visible: [BrowserTab] = []
+    if let p = displayedPrimaryTab, p.liveState.miniWindowID == nil { visible.append(p) }
+    if let s = displayedSecondaryTab, s.liveState.miniWindowID == nil { visible.append(s) }
+    visible += effects.miniWindowTabs
+    for tab in visible { runtime.ensureBrowser(for: tab) }
+    runtime.setVisibleTabs(visible)
+    if let focused = focusedTab, runtime.browser(for: focused) != nil { runtime.activate(focused) }
+    updatePalette()
+  }
+
+  func updatePalette() {
+    palette.setting = preferences.colorScheme
+    guard let tab = displayedPrimaryTab ?? focusedTab, !tab.isNewPage else {
+      palette.apply(page: nil)
+      return
+    }
+    let live = tab.liveState
+    palette.apply(page: PageColors(sampledTop: live.pageTopColor, themeColor: live.themeColor, background: live.pageBackgroundColor,
+                                   faviconAccent: live.faviconAccentColor))
+  }
+
+  private func startSuspensionTimer() {
+    Task { @MainActor [weak self] in
+      while true {
+        do { try await Task.sleep(for: .seconds(60)) } catch { return }
+        self?.runtime.runSuspensionPass()
+      }
+    }
+  }
+
+  // MARK: Undo (⌘Z / z)
+
+  func undo() {
+    if let title = undoStack.undo() {
+      toasts.dismiss(id: "undo.\(title)")
+    }
+  }
+
+  // MARK: Convenience used by views
+
+  func open(_ url: URL, in tab: BrowserTab) { runtime.navigate(tab, to: url) }
+
+  func newPage(inSide: Bool = false) {
+    actions.newPage(inSide: inSide)
+  }
+}
+
+struct CommandBarRequest: Sendable, Equatable {
+  enum Mode: Sendable, Equatable { case newPage(inSide: Bool), editURL(tabID: UUID), search }
+  var mode: Mode
+}
+
+/// Sidebar-only UI state (hover, rename, fast-switching) that isn't part of the model.
+@MainActor
+@Observable
+final class SidebarUIState {
+  /// The sidebar's frame (window top-left coordinates), registered by the sidebar view; past the window's left edge
+  /// while the sidebar is hidden, nil while it isn't shown at all (HTML fullscreen).
+  @ObservationIgnored var frameInWindow: CGRect?
+  var renamingTabID: UUID?
+  var hoveringCleanUp = false
+  var hoveredWorkspaceID: UUID?
+  var tabDrag: TabDragSession?
+  var workspaceDrag: WorkspaceDragSession?
+  /// Holding ⌘ for 0.8 s shows workspace number badges.
+  var showWorkspaceNumbers = false
+  /// Live width while the resize divider is dragged (nil otherwise).
+  var liveResizeWidth: CGFloat?
+  var isDragging: Bool { tabDrag != nil || workspaceDrag != nil }
+  /// Frames (window top-left coordinates) of non-list drop targets, registered by their views.
+  @ObservationIgnored var dropFrames = SidebarDropFrames()
+}
+
+/// O(k) registry of the few non-row drop targets (workspace tiles, "+", split-screen target).
+struct SidebarDropFrames {
+  var workspaces: [UUID: CGRect] = [:]
+  var newWorkspaceButton: CGRect?
+  var splitScreen: CGRect?
+}
+
+/// Scripts injected into every page (typing detection feeds `isEditableFocused` through the engine).
+enum PageScripts {
+  static let all: [UserScript] = []
+}
+
+extension NSAppearance {
+  var isDark: Bool { bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
+}

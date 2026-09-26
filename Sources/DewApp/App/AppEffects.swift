@@ -1,0 +1,292 @@
+import AppKit
+import Observation
+import DewCore
+import SwiftUI
+
+/// Modals owned by the UI track: confirmations ("sensitive operation"), page prompts (JS dialogs, permissions,
+/// HTTP auth, external protocol) and the popup modal. The command-bar track owns the general modal system;
+/// these present in the same layer.
+@MainActor
+@Observable
+final class ModalPresenter {
+  @MainActor enum Modal {
+    case confirmation(ConfirmationRequest)
+    case jsDialog(any JSDialogRequest, tabTitle: String?)
+    case permission(any PermissionRequest, tabTitle: String?)
+    case mediaCapture(any MediaCaptureRequest, tabTitle: String?)
+    case httpAuth(any HTTPAuthRequest)
+    case externalProtocol(any ExternalProtocolRequest)
+    case certificate(any CertificateErrorRequest)
+    case popup(any BrowserHandle, sourceTabID: UUID)
+
+    var id: String {
+      switch self {
+      case .confirmation(let c): return "confirm.\(c.title)"
+      case .jsDialog(let r, _): return "js.\(ObjectIdentifier(r).hashValue)"
+      case .permission(let r, _): return "perm.\(ObjectIdentifier(r).hashValue)"
+      case .mediaCapture(let r, _): return "media.\(ObjectIdentifier(r).hashValue)"
+      case .httpAuth(let r): return "auth.\(ObjectIdentifier(r).hashValue)"
+      case .externalProtocol(let r): return "ext.\(ObjectIdentifier(r).hashValue)"
+      case .certificate(let r): return "cert.\(ObjectIdentifier(r).hashValue)"
+      case .popup(let b, _): return "popup.\(b.id.rawValue)"
+      }
+    }
+
+    var isPopup: Bool { if case .popup = self { return true } else { return false } }
+  }
+
+  private(set) var stack: [Modal] = []
+  var current: Modal? { stack.last }
+
+  func present(_ modal: Modal) {
+    stack.removeAll { $0.id == modal.id }
+    stack.append(modal)
+  }
+
+  func dismiss() {
+    guard let top = stack.popLast() else { return }
+    Self.answerDefault(top)
+  }
+
+  /// Removes without answering (the answer was already given).
+  func remove(id: String) { stack.removeAll { $0.id == id } }
+
+  func dismissPopup(browserID: BrowserID) {
+    stack.removeAll { if case .popup(let b, _) = $0 { return b.id == browserID } else { return false } }
+  }
+
+  /// Dropping a prompt answers the safe default (cancel / deny).
+  static func answerDefault(_ modal: Modal) {
+    switch modal {
+    case .jsDialog(let r, _): r.respond(accept: false, text: nil)
+    case .permission(let r, _): r.respond(.dismiss, remember: false)
+    case .mediaCapture(let r, _): r.respond(allowed: [], remember: false)
+    case .httpAuth(let r): r.respond(username: nil, password: nil)
+    case .externalProtocol(let r): r.respond(open: false, remember: false)
+    case .certificate(let r): r.respond(proceed: false)
+    case .confirmation, .popup: break
+    }
+  }
+}
+
+/// A download row (downloads side view + top-bar progress glyph).
+@MainActor
+@Observable
+final class DownloadEntry: Identifiable {
+  let id: Int
+  let filename: String
+  var destination: URL?
+  var received: Int64 = 0
+  var total: Int64 = -1
+  var state: DownloadState = .inProgress
+  let startedAt = Date()
+  @ObservationIgnored weak var item: (any DownloadItem)?
+  init(item: any DownloadItem) {
+    id = item.id
+    filename = item.suggestedFilename
+    self.item = item
+    update(from: item)
+  }
+  func update(from item: any DownloadItem) {
+    destination = item.destination
+    received = item.receivedBytes
+    total = item.totalBytes
+    state = item.state
+  }
+  var progress: Double { total > 0 ? Double(received) / Double(total) : 0 }
+  var isActive: Bool { state == .inProgress || state == .paused }
+}
+
+@MainActor
+@Observable
+final class DownloadsModel {
+  private(set) var entries: [DownloadEntry] = []
+  var hasDownloads: Bool { !entries.isEmpty }
+  var activeEntries: [DownloadEntry] { entries.filter(\.isActive) }
+  /// Aggregate progress of running downloads (top-bar 25×2 bar), nil when none run.
+  var aggregateProgress: Double? {
+    let active = activeEntries
+    guard !active.isEmpty else { return nil }
+    let total = active.reduce(Int64(0)) { $0 + max($1.total, 0) }
+    guard total > 0 else { return 0 }
+    return Double(active.reduce(Int64(0)) { $0 + $1.received }) / Double(total)
+  }
+  @discardableResult
+  func start(_ item: any DownloadItem) -> DownloadEntry {
+    let e = DownloadEntry(item: item)
+    entries.insert(e, at: 0)
+    return e
+  }
+  func entry(for item: any DownloadItem) -> DownloadEntry? { entries.first { $0.id == item.id } }
+  func clearInactive() { entries.removeAll { !$0.isActive } }
+}
+
+/// Bridges model/runtime side effects to the UI (toasts, undo, modals, panels, mini-windows, downloads).
+@MainActor
+final class AppEffects: ActionEffects, TabRuntimeHost {
+  private unowned let app: AppState
+  let miniWindows = MiniWindowRegistry()
+
+  init(app: AppState) { self.app = app }
+
+  var miniWindowTabs: [BrowserTab] { miniWindows.tabs }
+
+  // MARK: ActionEffects
+
+  func present(toast: ActionToast) {
+    let role: Toast.IconColorRole = toast.sentiment == .negative ? .failure : (toast.primary ? .accent : .accentAlt)
+    var action: Toast.Action?
+    if toast.showsUndo {
+      action = Toast.Action(title: "Undo", shortcutHint: ["command", "Z"]) { [weak app] in app?.undo() }
+    } else if let title = toast.actionTitle, let perform = toast.action {
+      action = Toast.Action(title: title, perform: perform)
+    }
+    let id = toast.showsUndo ? "undo.\(toast.title)" : UUID().uuidString
+    app.toasts.dismiss(id: id)
+    app.toasts.post(Toast(id: id, title: toast.title, text: toast.subtitle ?? "", icon: toast.icon, iconColorRole: role,
+                          sticky: toast.sticky, showsDismissButton: toast.sticky, action: action))
+  }
+
+  func registerUndo(title: String, stack: Bool, undo: @escaping @MainActor () -> Void, cleanup: (@MainActor () -> Void)?) {
+    app.undoStack.push(title: title, stackUndo: stack, undo: undo, cleanup: cleanup ?? {})
+  }
+
+  func present(confirmation: ConfirmationRequest) { app.modals.present(.confirmation(confirmation)) }
+  func dismissModal() { app.modals.dismiss() }
+  func unload(_ tab: BrowserTab) {
+    miniWindows.close(tabID: tab.id)
+    app.runtime.unload(tab)
+  }
+
+  func setSplitScreen(open: Bool) {
+    if open { app.rightPanel.sideViewType = .sideWebView }
+    app.rightPanel.showing = open
+    app.refreshDisplayedTabs()
+  }
+
+  func showSideHome() {
+    if app.rightPanel.sideViewType == .sideWebView { app.rightPanel.sideViewType = .home }
+  }
+
+  func didActivate(_ tab: BrowserTab) { app.refreshDisplayedTabs() }
+
+  func didSwitchWorkspace(from: Workspace?, to: Workspace) {
+    if to.secondaryTab == nil, app.rightPanel.sideViewType == .sideWebView { app.rightPanel.showing = false }
+    app.refreshDisplayedTabs(immediately: true)
+  }
+
+  func openMiniWindows(for tabs: [BrowserTab]) {
+    for (i, tab) in tabs.enumerated() { miniWindows.open(tab: tab, app: app, index: i) }
+    app.refreshDisplayedTabs(immediately: true)
+  }
+
+  func openCommandBarForNewPage(inSide: Bool) {
+    app.openCommandBar?(CommandBarRequest(mode: .newPage(inSide: inSide)))
+  }
+
+  // MARK: TabRuntimeHost
+
+  func presentPopup(_ popup: any BrowserHandle, for source: BrowserTab) {
+    app.modals.present(.popup(popup, sourceTabID: source.id))
+  }
+
+  func popupDidClose(_ popup: any BrowserHandle) { app.modals.dismissPopup(browserID: popup.id) }
+
+  func presentPictureInPictureWindow(_ browser: any BrowserHandle, for source: BrowserTab?) {
+    PictureInPictureWindowController.show(browser)
+  }
+
+  func present(jsDialog: any JSDialogRequest, for tab: BrowserTab?) -> Bool {
+    guard jsDialog.kind != .beforeUnload else { return false }
+    app.modals.present(.jsDialog(jsDialog, tabTitle: tab?.overriddenTitle ?? jsDialog.origin?.host()))
+    return true
+  }
+
+  func present(permission: any PermissionRequest, for tab: BrowserTab?) {
+    app.modals.present(.permission(permission, tabTitle: tab?.titleForTabRow))
+  }
+
+  func present(mediaCapture: any MediaCaptureRequest, for tab: BrowserTab?) {
+    app.modals.present(.mediaCapture(mediaCapture, tabTitle: tab?.titleForTabRow))
+  }
+
+  func present(httpAuth: any HTTPAuthRequest, for tab: BrowserTab?) { app.modals.present(.httpAuth(httpAuth)) }
+  func present(certificateError: any CertificateErrorRequest, for tab: BrowserTab?) { app.modals.present(.certificate(certificateError)) }
+  func present(externalProtocol: any ExternalProtocolRequest, for tab: BrowserTab?) { app.modals.present(.externalProtocol(externalProtocol)) }
+
+  func present(fileChooser: any FileChooserRequest, for tab: BrowserTab?) {
+    switch fileChooser.mode {
+    case .save:
+      let panel = NSSavePanel()
+      panel.title = fileChooser.title
+      panel.nameFieldStringValue = (fileChooser.defaultPath as NSString).lastPathComponent
+      panel.begin { response in
+        MainActor.assumeIsolated { fileChooser.respond(urls: response == .OK ? panel.url.map { [$0] } : nil) }
+      }
+    default:
+      let panel = NSOpenPanel()
+      panel.title = fileChooser.title
+      panel.canChooseDirectories = fileChooser.mode == .openFolder
+      panel.canChooseFiles = fileChooser.mode != .openFolder
+      panel.allowsMultipleSelection = fileChooser.mode == .openMultiple
+      panel.level = .floating
+      panel.begin { response in
+        MainActor.assumeIsolated { fileChooser.respond(urls: response == .OK ? panel.urls : nil) }
+      }
+    }
+  }
+
+  func handleKeyEvent(_ event: NSEvent, from tab: BrowserTab?, isPreDispatch: Bool) -> Bool {
+    app.keyEventHandler?(event, isPreDispatch) ?? false
+  }
+
+  func downloadStarted(_ item: any DownloadItem) {
+    app.downloads.start(item)
+    app.toasts.post(Toast(id: "download.\(item.id)", title: "Downloading…", text: item.suggestedFilename, icon: "arrow.down.circle.fill",
+                          iconColorRole: .accent, sticky: true, showsDismissButton: true, progress: 0))
+  }
+
+  func downloadUpdated(_ item: any DownloadItem) {
+    guard let entry = app.downloads.entry(for: item) else { return }
+    entry.update(from: item)
+    let id = "download.\(item.id)"
+    switch item.state {
+    case .inProgress, .paused:
+      app.toasts.update(id: id) { $0.progress = entry.progress }
+    case .completed:
+      app.toasts.dismiss(id: id)
+      let isPDF = item.mimeType == "application/pdf" || item.suggestedFilename.lowercased().hasSuffix(".pdf")
+      let dest = item.destination
+      app.toasts.post(Toast(id: id + ".done", title: "Download complete!", text: item.suggestedFilename, icon: "arrow.down.circle.fill",
+                            iconColorRole: .success,
+                            action: Toast.Action(title: isPDF ? "Open PDF" : "Show in Finder") { [weak app] in
+        guard let dest else { return }
+        if isPDF, let app, let ws = app.currentWorkspace {
+          app.actions.createTab(in: ws, url: dest, switchToTab: true, parent: ws.primaryTab)
+        } else {
+          NSWorkspace.shared.activateFileViewerSelecting([dest])
+        }
+      }))
+    case .failed, .cancelled:
+      app.toasts.dismiss(id: id)
+      if case .failed = item.state {
+        app.toasts.post(Toast(id: id + ".failed", title: "Can’t download file…", text: item.suggestedFilename, icon: "rays", iconColorRole: .failure))
+      }
+    }
+  }
+
+  func linkHovered(_ url: URL?, in tab: BrowserTab?) {}
+}
+
+extension AppState {
+  /// Keyboard pipeline hook (command-bar track installs it).
+  var keyEventHandler: (@MainActor (NSEvent, Bool) -> Bool)? {
+    get { keyHandlerBox.handler }
+    set { keyHandlerBox.handler = newValue }
+  }
+}
+
+@MainActor
+final class KeyHandlerBox {
+  var handler: (@MainActor (NSEvent, Bool) -> Bool)?
+}

@@ -1,0 +1,358 @@
+import XCTest
+@testable import DewCore
+
+@MainActor
+final class TabDragRulesTests: XCTestCase {
+  private var library: BrowserLibrary!
+  private var ws: Workspace!
+  private var actions: BrowserActions!
+  private var effects: RecordingEffects!
+
+  override func setUp() async throws {
+    library = Fixture.library()
+    ws = Fixture.workspace("W", in: library)
+    library.currentWorkspace = ws
+    effects = RecordingEffects()
+    actions = BrowserActions(library: library, preferences: Preferences(defaults: UserDefaults(suiteName: "drag-\(UUID())")!), effects: effects)
+  }
+
+  @discardableResult
+  private func tab(_ n: String, parent: BrowserTab? = nil) -> BrowserTab { Fixture.tab("https://\(n).com", title: n, in: ws, parent: parent) }
+  private var order: [String] { ws.tabs.map { $0.title ?? "" } }
+  private func parentOf(_ n: String) -> String? { ws.tabs.first { $0.title == n }?.parent?.title }
+
+  func testInitialSlotIsNextNonSelectedTabBelowElseAbove() {
+    let a = tab("a"); let b = tab("b"); tab("b1", parent: b); let c = tab("c")
+    let s = TabDragSession(draggingTab: b)
+    XCTAssertEqual(s.selectedTabs.map(\.title), ["b", "b1"])
+    XCTAssertEqual(s.draggedPosition, DropSlot(tab: c, above: true))
+    let last = TabDragSession(draggingTab: c)
+    XCTAssertEqual(last.draggedPosition?.tab.title, "b1")
+    XCTAssertEqual(last.draggedPosition?.above, false)
+    _ = a
+  }
+
+  func testVerticalRuleMidlineAndHapticCondition() {
+    let a = tab("a"); let b = tab("b"); let c = tab("c"); let d = tab("d")
+    let s = TabDragSession(draggingTab: d)                // initial: (c, below)
+    XCTAssertTrue(s.updateVertical(over: b, fractionY: 0.8), "same side (below), different row → haptic")
+    XCTAssertEqual(s.draggedPosition, DropSlot(tab: b, above: false))
+    XCTAssertFalse(s.updateVertical(over: c, fractionY: 0.2), "below b → above c is the same gap → no haptic")
+    XCTAssertTrue(s.updateVertical(over: c, fractionY: 0.7), "flip within a row → haptic")
+    XCTAssertFalse(s.updateVertical(over: d, fractionY: 0.1), "rows in the selection are ignored")
+    XCTAssertFalse(s.updateVertical(over: c, fractionY: 0.9), "no change → no haptic")
+    _ = a
+  }
+
+  func testHorizontalHysteresisAndTopSlotRule() {
+    let a = tab("a"); let b = tab("b"); tab("c")
+    let s = TabDragSession(draggingTab: b)
+    XCTAssertTrue(s.updateHorizontal(fractionX: 0.6))
+    XCTAssertEqual(s.draggedIsSubTab, true)
+    XCTAssertFalse(s.updateHorizontal(fractionX: 0.5), "45–55 % keeps the previous value")
+    XCTAssertEqual(s.draggedIsSubTab, true)
+    XCTAssertTrue(s.updateHorizontal(fractionX: 0.4))
+    XCTAssertEqual(s.draggedIsSubTab, false)
+    s.updateVertical(over: a, fractionY: 0.1)             // top slot of the section
+    s.updateHorizontal(fractionX: 0.9)
+    XCTAssertEqual(s.draggedIsSubTab, false, "no indent at the very top slot")
+  }
+
+  func testProjectionShowsDraggedTabAtSlotAndHidesSelection() {
+    let a = tab("a"); let b = tab("b"); tab("b1", parent: b); let c = tab("c")
+    let s = TabDragSession(draggingTab: b)
+    s.updateVertical(over: a, fractionY: 0.1)
+    let rows = SidebarRowsBuilder.rows(for: ws, drag: s)
+    let tabRows = rows.compactMap(\.tab).map(\.title)
+    XCTAssertEqual(tabRows, ["b", "a", "c"], "children hidden; dragged row at the projected slot")
+    XCTAssertTrue(rows.contains { $0.id == "header.main" }, "Main divider appears while dragging")
+    XCTAssertTrue(rows.contains { $0.id == "header.side" } && rows.contains { $0.id == "empty.side" }, "Side section + empty drop area appear")
+    _ = c
+  }
+
+  func testRowsWithoutDrag() {
+    let a = tab("a"); tab("a1", parent: a); let b = tab("b"); b.displayInSideView = true
+    let rows = SidebarRowsBuilder.rows(for: ws, drag: nil).map(\.id)
+    XCTAssertEqual(rows.first, "header.main")
+    XCTAssertTrue(rows.contains("create.main"))
+    XCTAssertTrue(rows.contains("header.side"))
+    a.collapseChildren = true
+    let collapsed = SidebarRowsBuilder.rows(for: ws, drag: nil).compactMap(\.tab).map(\.title)
+    XCTAssertEqual(collapsed, ["a", "b"])
+  }
+
+  func testDropReorderTopLevelSkipsFamilies() {
+    let a = tab("a"); tab("a1", parent: a); let b = tab("b"); tab("c")
+    let s = TabDragSession(draggingTab: b)
+    s.updateVertical(over: a, fractionY: 0.9)            // "below a" → after a's family, top level
+    s.updateHorizontal(fractionX: 0.2)
+    TabDropResolver.dropOnList(s, actions: actions)
+    XCTAssertEqual(order, ["a", "a1", "b", "c"])
+    XCTAssertNil(parentOf("b"))
+  }
+
+  func testDropAboveChildAtTopLevelLandsAfterFamily() {
+    let a = tab("a"); tab("a1", parent: a); tab("a2", parent: a); tab("b"); let c = tab("c")
+    let s = TabDragSession(draggingTab: c)
+    s.updateVertical(over: ws.tabs[2], fractionY: 0.1)   // above a2 (a child) at top level
+    s.updateHorizontal(fractionX: 0.1)
+    TabDropResolver.dropOnList(s, actions: actions)
+    XCTAssertEqual(order, ["a", "a1", "a2", "c", "b"], "top-level drops never land between a parent and its children")
+  }
+
+  func testDropIndentAttachesToRowAboveTheGap() {
+    let a = tab("a"); tab("a1", parent: a); let b = tab("b"); let c = tab("c")
+    let s = TabDragSession(draggingTab: c)
+    s.updateVertical(over: b, fractionY: 0.1)            // above b → row above the gap is a1 (child of a)
+    s.updateHorizontal(fractionX: 0.9)
+    TabDropResolver.dropOnList(s, actions: actions)
+    XCTAssertEqual(order, ["a", "a1", "c", "b"])
+    XCTAssertEqual(parentOf("c"), "a", "indent attaches to the row's parent when that row is a child")
+  }
+
+  func testDropParentAsSubtabFlattensItsChildren() {
+    let a = tab("a"); let b = tab("b"); tab("b1", parent: b); tab("c")
+    let s = TabDragSession(draggingTab: b)
+    s.updateVertical(over: a, fractionY: 0.8)
+    s.updateHorizontal(fractionX: 0.9)
+    TabDropResolver.dropOnList(s, actions: actions)
+    XCTAssertEqual(parentOf("b"), "a")
+    XCTAssertEqual(parentOf("b1"), "a", "depth ≤ 1: the dragged parent's children are re-parented")
+  }
+
+  func testMultiDropAtEndKeepsSelectionOrder() {
+    tab("a"); let b = tab("b"); let c = tab("c"); let d = tab("d")
+    actions.toggleSelection(b)           // first ⌘-click adds the active tab (none here)
+    actions.toggleSelection(c)
+    let s = TabDragSession(draggingTab: b)
+    s.updateVertical(over: d, fractionY: 0.9)            // below the last tab
+    s.updateHorizontal(fractionX: 0.1)
+    TabDropResolver.dropOnList(s, actions: actions)
+    XCTAssertEqual(order, ["a", "d", "b", "c"], "no reversal at the end of the list (fixed quirk)")
+  }
+
+  func testDropNextToSideTabMovesToSideArea() {
+    let a = tab("a"); let b = tab("b"); let s1 = tab("s1"); s1.displayInSideView = true
+    actions.setPrimary(a, in: ws)
+    let s = TabDragSession(draggingTab: a)
+    s.updateVertical(over: s1, fractionY: 0.8)
+    s.updateHorizontal(fractionX: 0.1)
+    TabDropResolver.dropOnList(s, actions: actions)
+    XCTAssertTrue(a.displayInSideView)
+    XCTAssertTrue(ws.secondaryTab === a)
+    XCTAssertTrue(ws.primaryTab === b)
+  }
+
+  func testDropOnWorkspaceTileMovesRootsWithChildrenAndIsUndoable() {
+    let other = Fixture.workspace("Other", in: library)
+    let a = tab("a"); tab("a1", parent: a); tab("b")
+    let s = TabDragSession(draggingTab: a)
+    TabDropResolver.dropOnWorkspace(other, session: s, actions: actions)
+    XCTAssertEqual(other.tabs.map(\.title), ["a", "a1"])
+    XCTAssertEqual(other.tabs[1].parent?.title, "a", "children travel with their parent (fixed quirk)")
+    XCTAssertEqual(order, ["b"])
+    effects.performUndo()
+    XCTAssertEqual(order, ["a", "a1", "b"])
+    XCTAssertEqual(parentOf("a1"), "a")
+  }
+
+  /// A drop on "+" makes an ordinary workspace named for the first page's site, not a quick workspace with a random
+  /// name, gone once emptied.
+  func testDropOnPlusCreatesANamedWorkspaceWithWholeSelection() {
+    tab("x"); let a = tab("a"); let b = tab("b")
+    actions.toggleSelection(a); actions.toggleSelection(b)
+    let s = TabDragSession(draggingTab: a)
+    TabDropResolver.dropOnNewWorkspaceButton(session: s, actions: actions)
+    let created = library.currentWorkspace!
+    XCTAssertFalse(created === ws)
+    XCTAssertFalse(created.closesWhenEmpty)
+    XCTAssertFalse(created.isSpecial)
+    XCTAssertEqual(created.title, "a.com")
+    XCTAssertEqual(created.tabs.map(\.title), ["a", "b"], "multi-select branch runs (fixed bug)")
+    XCTAssertTrue(created.primaryTab === a)
+    XCTAssertTrue(ws.liveState.selection.isEmpty)
+    actions.removeTab(a)
+    actions.removeTab(b)
+    XCTAssertTrue(library.workspaces.contains(created), "emptied, it stays")
+  }
+
+  /// A private page dropped on "+" still makes an incognito workspace.
+  func testAPrivatePageDroppedOnPlusMakesAnIncognitoWorkspace() {
+    let secret = Fixture.workspace("Secret", in: library)
+    secret.isPrivate = true
+    let page = Fixture.tab("https://secret.example", title: "secret", in: secret)
+    TabDropResolver.dropOnNewWorkspaceButton(session: TabDragSession(draggingTab: page), actions: actions)
+    let created = library.currentWorkspace!
+    XCTAssertTrue(created.isPrivate && created.closesWhenEmpty)
+    XCTAssertTrue(page.workspace === created)
+  }
+
+  func testDropOutsideWindowOpensMiniWindowsOrAsks() {
+    let a = tab("a"); tab("a1", parent: a); tab("a2", parent: a); tab("a3", parent: a)
+    let s = TabDragSession(draggingTab: a)
+    TabDropResolver.dropOutsideWindow(session: s, actions: actions, effects: effects)
+    XCTAssertEqual(effects.miniWindowRequests.last?.map(\.title), ["a"], "children don't count toward the > 3 alert")
+    let many = (0..<5).map { tab("m\($0)") }
+    for t in many { actions.toggleSelection(t) }
+    let s2 = TabDragSession(draggingTab: many[0])
+    XCTAssertEqual(TabDropResolver.dropOutsideWindow(session: s2, actions: actions, effects: effects), .miniWindowConfirmationRequested)
+    effects.confirmations.last?.buttons.first?.action()
+    XCTAssertEqual(effects.miniWindowRequests.last?.count, 5, "“Open N pages” works after the drag ended (fixed bug)")
+  }
+
+  func testWorkspaceDragReorders() {
+    let w2 = Fixture.workspace("W2", in: library)
+    let w3 = Fixture.workspace("W3", in: library)
+    let s = WorkspaceDragSession(draggingWorkspace: ws, in: library)
+    s.updateVertical(over: w3, fractionY: 0.9)
+    XCTAssertEqual(s.projected(library.visibleWorkspaces).map(\.title), ["W2", "W3", "W"])
+    s.drop(actions: actions)
+    XCTAssertEqual(library.workspaces.map(\.title), ["W2", "W3", "W"])
+    _ = w2
+  }
+}
+
+@MainActor
+final class BrowserActionsTests: XCTestCase {
+  private var library: BrowserLibrary!
+  private var ws: Workspace!
+  private var actions: BrowserActions!
+  private var effects: RecordingEffects!
+
+  override func setUp() async throws {
+    library = Fixture.library()
+    ws = Fixture.workspace("W", in: library)
+    library.currentWorkspace = ws
+    effects = RecordingEffects()
+    actions = BrowserActions(library: library, preferences: Preferences(defaults: UserDefaults(suiteName: "actions-\(UUID())")!), effects: effects)
+  }
+
+  @discardableResult
+  private func tab(_ n: String, parent: BrowserTab? = nil) -> BrowserTab { Fixture.tab("https://\(n).com", title: n, in: ws, parent: parent) }
+  private var order: [String] { ws.tabs.map { $0.title ?? "" } }
+
+  func testRemoveActiveTabSelectsNextThenPreviousAndUndoRestores() {
+    let a = tab("a"); let b = tab("b"); let c = tab("c")
+    actions.goToTab(b)
+    actions.removeTab(b)
+    XCTAssertEqual(order, ["a", "c"])
+    XCTAssertTrue(ws.primaryTab === c, "voluntary removal focuses the next tab")
+    actions.removeTab(c)
+    XCTAssertTrue(ws.primaryTab === a, "…or the previous when it was last")
+    XCTAssertEqual(effects.toasts.last?.title, "Marked as done")
+    effects.performUndo()
+    XCTAssertEqual(order, ["a", "c"])
+    effects.performUndo()
+    XCTAssertEqual(order, ["a", "b", "c"])
+    XCTAssertTrue(ws.primaryTab === b)
+    XCTAssertTrue(effects.unloaded.contains(b))
+  }
+
+  func testRemoveParentTakesSameAreaChildrenAndUndoRestoresFamily() {
+    let a = tab("a"); tab("a1", parent: a); tab("b")
+    actions.removeTab(a)
+    XCTAssertEqual(order, ["b"])
+    effects.performUndo()
+    XCTAssertEqual(order, ["a", "a1", "b"])
+    XCTAssertEqual(ws.tabs[1].parent?.title, "a")
+  }
+
+  func testLockedTabAsksBeforeDone() {
+    let a = tab("a"); a.locked = true
+    actions.removeTab(a)
+    XCTAssertEqual(order, ["a"])
+    XCTAssertEqual(effects.confirmations.last?.title, "It's locked!")
+    effects.confirmations.last?.buttons.first?.action()
+    XCTAssertFalse(a.locked)
+  }
+
+  func testCleanUpIsOneUndo() {
+    let a = tab("a"); a.locked = true
+    tab("b"); tab("c"); tab("d")
+    actions.clearWorkspace(ws)
+    XCTAssertEqual(order, ["a"])
+    effects.performUndo()
+    XCTAssertEqual(order, ["a", "b", "c", "d"], "stacked undo restores the whole batch")
+  }
+
+  func testFreshNewPageIsPrunedWhenLeavingIt() {
+    let a = tab("a")
+    actions.goToTab(a)
+    let page = actions.newPage()
+    XCTAssertNotNil(page)
+    XCTAssertTrue(ws.primaryTab === page)
+    XCTAssertEqual(effects.newPageCommandBarRequests, [false])
+    actions.goToTab(a)
+    XCTAssertEqual(order, ["a"], "a fresh New Page disappears when you switch away")
+  }
+
+  /// Quick stays when a page in it closes and leaves it empty.
+  func testQuickStaysWhenEmptied() {
+    _ = actions.openQuick()
+    let quick = library.currentWorkspace!
+    XCTAssertTrue(quick.isQuick)
+    let t = actions.createTab(in: quick, url: URL(string: "https://x.com")!, switchToTab: true)!
+    XCTAssertEqual(quick.tabs, [t], "Q's New Page, left behind, goes")
+    actions.removeTab(t)
+    XCTAssertTrue(quick.tabs.isEmpty)
+    XCTAssertTrue(library.workspaces.contains(quick))
+    XCTAssertTrue(library.currentWorkspace === quick)
+  }
+
+  func testToggleSideMovesFamilyAndOpensSplitScreen() {
+    let a = tab("a"); tab("a1", parent: a); let b = tab("b")
+    actions.goToTab(a)
+    actions.toggleTabInSideView(a)
+    XCTAssertTrue(a.displayInSideView)
+    XCTAssertTrue(ws.tabs[1].displayInSideView, "children follow")
+    XCTAssertTrue(ws.secondaryTab === a)
+    XCTAssertEqual(effects.splitScreenOpen, true)
+    // Old behaviour: the successor is a's child, which moves too, so the main pane is left empty.
+    XCTAssertNil(ws.primaryTab)
+    actions.goToTab(b)
+    XCTAssertTrue(ws.primaryTab === b)
+  }
+
+  func testMoveTabToWorkspaceUndo() {
+    let other = Fixture.workspace("O", in: library)
+    let a = tab("a"); tab("b")
+    actions.moveTab(a, to: other)
+    XCTAssertEqual(other.tabs, [a])
+    effects.performUndo()
+    XCTAssertEqual(order, ["a", "b"])
+  }
+
+  func testWorkspaceNumberNavigationAndArchiveUndo() {
+    let w2 = Fixture.workspace("W2", in: library)
+    Fixture.tab("https://z.com", in: w2)
+    actions.goToWorkspace(number: 2)
+    XCTAssertTrue(library.currentWorkspace === w2)
+    actions.archiveWorkspace(w2)
+    XCTAssertTrue(library.archivedWorkspaces.contains(w2))
+    XCTAssertTrue(library.currentWorkspace === ws)
+    effects.performUndo()
+    XCTAssertTrue(library.workspaces.contains(w2))
+    XCTAssertTrue(library.currentWorkspace === w2)
+  }
+
+  func testCommandClickSelectionAddsActiveTabFirst() {
+    let a = tab("a"); let b = tab("b"); tab("b1", parent: b)
+    actions.goToTab(a)
+    actions.toggleSelection(b)
+    XCTAssertEqual(ws.liveState.selection.map(\.title), ["a", "b", "b1"])
+    actions.toggleSelection(ws.tabs[2])
+    XCTAssertEqual(ws.liveState.selection.count, 3, "a child can't be deselected while its parent is selected")
+  }
+
+  func testNextPreviousWrapAndSkipCollapsed() {
+    let a = tab("a"); tab("a1", parent: a); let b = tab("b")
+    a.collapseChildren = true
+    actions.goToTab(a)
+    actions.goToNextTab()
+    XCTAssertTrue(ws.primaryTab === b)
+    actions.goToNextTab()
+    XCTAssertTrue(ws.primaryTab === a, "wraps")
+    actions.goToPreviousTab()
+    XCTAssertTrue(ws.primaryTab === b)
+  }
+}

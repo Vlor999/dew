@@ -1,0 +1,130 @@
+import Foundation
+import Observation
+
+/// A page in the sidebar (persisted record + reference to its live state).
+///
+/// Order is NOT stored here: it is the position in `Workspace.tabs`
+/// (persisted as a fractional `sortKey`, so a move rewrites one row + its children).
+@MainActor
+@Observable
+public final class BrowserTab: Identifiable, Hashable, CustomStringConvertible {
+  public nonisolated let id: UUID
+
+  // MARK: Persisted fields (each change is recorded in the change log → write-behind store)
+  public var url: URL? { didSet { if oldValue != url { touch() } } }
+  public var title: String? { didSet { if oldValue != title { touch() } } }
+  public var overriddenTitle: String? { didSet { if oldValue != overriddenTitle { touch() } } }
+  public var faviconURL: URL? { didSet { if oldValue != faviconURL { touch() } } }
+  public var displayInSideView: Bool = false { didSet { if oldValue != displayInSideView { touch() } } }
+  public var locked: Bool = false { didSet { if oldValue != locked { touch() } } }
+  public var lockedURL: URL? { didSet { if oldValue != lockedURL { touch() } } }
+  public var collapseChildren: Bool = false { didSet { if oldValue != collapseChildren { touch() } } }
+  public var lastAccessed: Date? { didSet { if oldValue != lastAccessed { touch() } } }
+  public var createdAt: Date
+
+  /// One level of nesting (depth ≤ 1 is enforced by the use cases). Children are contiguous after
+  /// their parent in `Workspace.tabs`.
+  public var parent: BrowserTab? {
+    didSet {
+      guard oldValue !== parent else { return }
+      oldValue?.children.removeAll { $0 === self }
+      parent?.children.append(self)
+      touch()
+    }
+  }
+
+  /// Unordered set semantics (sibling order comes from `Workspace.tabs`).
+  /// Includes pending-deletion children (callers filter).
+  public private(set) var children: [BrowserTab] = []
+
+  /// Owner workspace; nil while the tab is out of any list (pending deletion / popup / being moved).
+  public internal(set) weak var workspace: Workspace?
+
+  /// Fractional position inside `workspace.tabs` (persisted). Maintained by `Workspace`.
+  @ObservationIgnored public internal(set) var sortKey: Double = 0
+
+  /// Live, non-persisted state (engine state, pending deletion, …) — see `TabLiveState`.
+  public let liveState: TabLiveState
+
+  public init(id: UUID = UUID(), url: URL?, title: String? = nil, createdAt: Date = Date()) {
+    self.id = id
+    self.url = url
+    self.title = title
+    self.createdAt = createdAt
+    self.liveState = TabLiveState()
+  }
+
+  // MARK: Identity
+  public nonisolated static func == (lhs: BrowserTab, rhs: BrowserTab) -> Bool { lhs === rhs }
+  public nonisolated func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
+  public nonisolated var description: String { "Tab(\(id.uuidString.prefix(8)))" }
+
+  // MARK: Change tracking
+  private func touch() {
+    workspace?.library?.changeLog.touch(self)
+  }
+
+  // MARK: Derived
+  public var childTabs: [BrowserTab] { children }
+  public var isSubTab: Bool { parent != nil }
+  public var urlString: String { url?.absoluteString ?? "" }
+  public var isNewPage: Bool { urlString.hasPrefix(BrowserTab.newPageURLPrefix) }
+
+  public var isFreshNewPage: Bool { isNewPage }
+  public var isPrimary: Bool { workspace?.primaryTab === self }
+  public var isSecondary: Bool { workspace?.secondaryTab === self }
+  public var isActiveInTabList: Bool { workspace?.liveState.focusedOn == .secondary ? isSecondary : isPrimary }
+  public var isPrivate: Bool { workspace?.isPrivate ?? true }
+
+  public var canGoBackToLockedURL: Bool {
+    guard locked, let lockedURL, let url else { return false }
+    var lockedComponents = URLComponents(url: lockedURL, resolvingAgainstBaseURL: false)
+    lockedComponents?.fragment = ""
+    var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+    components?.fragment = ""
+    return lockedComponents != components
+  }
+
+  /// `userFacingTitle`: New Page → override → search terms → page title.
+  public var userFacingTitle: String? {
+    if isNewPage { return "New Page" }
+    if let overriddenTitle, !overriddenTitle.isEmpty { return overriddenTitle }
+    if let terms = SearchTerms.extract(from: url) { return terms }
+    if let title, !title.isEmpty { return title }
+    return nil
+  }
+  public var userFacingURLString: String? {
+    guard let s = url?.host() ?? url?.absoluteString, !s.isEmpty else { return nil }
+    return s
+  }
+  public var userFacingTitleOrURLString: String? { userFacingTitle ?? userFacingURLString }
+  public var titleForTabRow: String { userFacingTitleOrURLString ?? "Unnamed page" }
+  public var titleForWindow: String { userFacingTitleOrURLString ?? "Dew" }
+
+  public var isLoaded: Bool { liveState.hasBrowser }
+
+  public nonisolated static let newPageURLPrefix = "dew://newpage"
+  public nonisolated static let newPageURL = URL(string: "dew://newpage")!
+
+  // MARK: Internal (used by Workspace)
+  func _setWorkspace(_ workspace: Workspace?) { self.workspace = workspace }
+}
+
+/// Search-result URL → search terms (for row titles), matching `SearchEngine`'s prefix rule.
+public enum SearchTerms {
+  /// Prefixes of the supported search engines' result pages (query parameter `q`).
+  public static let resultPrefixes: [String] = [
+    "https://www.google.com/search?", "https://google.com/search?",
+    "https://duckduckgo.com/?", "https://www.bing.com/search?", "https://search.brave.com/search?",
+    "https://www.ecosia.org/search?", "https://kagi.com/search?", "https://you.com/search?",
+    "https://search.yahoo.com/search?", "https://www.perplexity.ai/search?"
+  ]
+
+  public static func extract(from url: URL?) -> String? {
+    guard let url else { return nil }
+    let s = url.absoluteString
+    guard resultPrefixes.contains(where: { s.hasPrefix($0) }) else { return nil }
+    guard let encoded = URLComponents(string: s)?.percentEncodedQueryItems?.first(where: { $0.name == "q" })?.value else { return nil }
+    return encoded.replacingOccurrences(of: "+", with: " ").removingPercentEncoding
+  }
+}

@@ -1,0 +1,177 @@
+import AppKit
+import DewCore
+import SwiftUI
+
+/// The main content card: the displayed page (browser view, error page, new-page wallpaper or mini-window
+/// placeholder) clipped to the rounded hole (r8 circular, 1 pt inset), 1 pt primary@5 % outline, typing ring.
+struct PaneCard: View {
+  enum Pane { case main, side }
+  let pane: Pane
+  let hole: CGRect
+  let content: CGRect
+  let cornerRadius: CGFloat
+  @Environment(AppState.self) private var app
+  @Environment(Palette.self) private var palette
+
+  var body: some View {
+    let tab = pane == .main ? app.displayedPrimaryTab : app.displayedSecondaryTab
+    let inset: CGFloat = cornerRadius > 0 ? 1 : 0
+    let clip = hole.insetBy(dx: inset, dy: inset)
+    let contentInClip = CGRect(x: content.minX - clip.minX, y: content.minY - clip.minY, width: content.width - 2 * inset, height: content.height - 2 * inset)
+    ZStack(alignment: .topLeading) {
+      PaneContent(tab: tab, contentFrame: contentInClip, cornerRadius: cornerRadius)
+    }
+    .frame(width: max(0, clip.width), height: max(0, clip.height), alignment: .topLeading)
+    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .circular))
+    .overlay {
+      let typing = tab?.liveState.isEditableFocused == true && isFocusedPane(tab)
+      RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        .inset(by: typing ? 1 : 0.5)
+        .stroke(typing ? palette.accent : Color.primary.opacity(0.05), lineWidth: typing ? 2 : 1)
+        .shadow(color: typing ? palette.accent.opacity(0.12) : .clear, radius: 4)
+        .allowsHitTesting(false)
+    }
+    .background {
+      RoundedRectangle(cornerRadius: cornerRadius, style: .circular)
+        .fill(Color(white: 0.1).opacity(0.03))
+        .shadow(color: Color(white: 0.1).opacity(0.03), radius: 3, y: 1)
+    }
+    .offset(x: clip.minX, y: clip.minY)
+  }
+
+  private func isFocusedPane(_ tab: BrowserTab?) -> Bool {
+    guard let tab, let ws = tab.workspace else { return false }
+    return (ws.liveState.focusedOn == .secondary) == tab.displayInSideView
+  }
+}
+
+/// Split-screen / side-view card: a side page, or one of the side views (home, downloads, extensions…).
+struct SidePaneCard: View {
+  let hole: CGRect
+  let content: CGRect
+  let cornerRadius: CGFloat
+  let isOverlay: Bool
+  @Environment(AppState.self) private var app
+  @Environment(Palette.self) private var palette
+
+  var body: some View {
+    switch app.rightPanel.sideViewType {
+    case .sideWebView where app.displayedSecondaryTab != nil:
+      PaneCard(pane: .side, hole: hole, content: content, cornerRadius: cornerRadius)
+        .overlay { if isOverlay { SplitScreenDropTargets(hole: hole) } }
+    default:
+      ZStack {
+        switch app.rightPanel.sideViewType {
+        case .downloadManager: DownloadsSideView()
+        case .extensions: ExtensionsSideView()
+        default: SplitScreenHomeView()
+        }
+        if isOverlay { SplitScreenDropTargets(hole: hole) }
+      }
+      .frame(width: max(0, hole.width), height: max(0, hole.height))
+      .background(palette.background)
+      .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .circular))
+      .offset(x: hole.minX, y: hole.minY)
+    }
+  }
+}
+
+/// What a pane shows for a tab.
+struct PaneContent: View {
+  let tab: BrowserTab?
+  let contentFrame: CGRect
+  let cornerRadius: CGFloat
+  @Environment(AppState.self) private var app
+  @Environment(Palette.self) private var palette
+
+  var body: some View {
+    if let tab, !tab.isNewPage {
+      if tab.liveState.miniWindowID != nil {
+        PoppedOutPlaceholderView(tab: tab)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .background(palette.background)
+      } else if let error = tab.liveState.loadState.error {
+        ErrorPageView(tab: tab, error: error)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .background(palette.background)
+      } else {
+        ZStack(alignment: .top) {
+          BrowserHostView(tab: tab, runtime: app.runtime, contentFrame: contentFrame, cornerRadius: cornerRadius)
+          if !tab.liveState.startedFirstLoad {
+            palette.titleBar.allowsHitTesting(false)
+          }
+          if tab.liveState.isFinding {
+            FindBarView(tab: tab).transition(.move(edge: .top))
+          }
+        }
+      }
+    } else {
+      NewPageBackgroundView()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+  }
+}
+
+/// Embeds the tab's `BrowserHandle.view`. The browser view is framed at the pane's CONTENT frame (which may
+/// extend under a floating sidebar/top bar) while this container is the clipped hole.
+struct BrowserHostView: NSViewRepresentable {
+  let tab: BrowserTab
+  let runtime: TabRuntime
+  let contentFrame: CGRect
+  let cornerRadius: CGFloat
+
+  func makeNSView(context: Context) -> BrowserContainerView {
+    BrowserContainerView()
+  }
+
+  func updateNSView(_ view: BrowserContainerView, context: Context) {
+    view.layer?.cornerRadius = cornerRadius
+    let browser = runtime.ensureBrowser(for: tab)
+    view.show(browser?.view, frame: contentFrame)
+  }
+
+  static func dismantleNSView(_ view: BrowserContainerView, coordinator: ()) {
+    view.hideAll()
+  }
+}
+
+/// Clip container for browser views (layer-clipped so Chromium's compositor layers are rounded too).
+final class BrowserContainerView: NSView {
+  private var lru: [NSView] = []
+  private let keep = 6
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    layer?.masksToBounds = true
+    layer?.cornerCurve = .circular
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { fatalError() }
+
+  override var isFlipped: Bool { true }
+
+  func show(_ browserView: NSView?, frame: CGRect) {
+    for sub in subviews where sub !== browserView { sub.isHidden = true }
+    guard let browserView else { return }
+    if browserView.superview !== self {
+      browserView.removeFromSuperview()
+      addSubview(browserView)
+    }
+    browserView.autoresizingMask = []
+    if browserView.frame != frame { browserView.frame = frame }
+    browserView.isHidden = false
+    lru.removeAll { $0 === browserView }
+    lru.append(browserView)
+    while lru.count > keep {
+      let old = lru.removeFirst()
+      if old.superview === self && old.isHidden { old.removeFromSuperview() }
+    }
+    lru.removeAll { $0.superview !== self }
+  }
+
+  func hideAll() {
+    for sub in subviews { sub.isHidden = true }
+  }
+}

@@ -1,0 +1,269 @@
+import CoreGraphics
+import Foundation
+import Observation
+
+/// Left sidebar + top bar layout state.
+///
+/// Includes the `toggleLeftPanel` command rules and the
+/// "keep the floating sidebar open while dragging" rule.
+///
+/// Sidebar states:
+/// - **A. Docked**: `leftPanelFloatingEnabled == false`, `leftPanelWidth ∈ [210, 350]` (content is inset).
+/// - **B. Floating, hidden**: `leftPanelFloatingEnabled == true`, `leftPanelWidth == 0` (edge-hover reveals it).
+/// - **C. Floating, shown**: `leftPanelFloatingEnabled == true`, `leftPanelWidth == savedLeftPanelWidth`
+///   (sidebar overlays the page; the page is not resized).
+///
+/// There is no onboarding walkthrough gate: widths below the minimum always collapse the sidebar.
+///
+/// Persisted keys (native plist values): `leftPanelWidth` (Double), `showLeftPanel` (Bool),
+/// `leftPanelFloatingEnabled` (Bool), `isSmallWindow` (Bool).
+@MainActor
+@Observable
+public final class LayoutState {
+  // MARK: - Metrics
+
+  /// Narrowest visible sidebar. Anything below collapses to 0 (hidden, floating).
+  public static let minLeftPanelWidth: CGFloat = 210
+  /// Widest sidebar; larger widths are clamped (drags rubber-band past it, see `rubberBandedWidth`).
+  public static let maxLeftPanelWidth: CGFloat = 350
+  /// Width used before the user ever resized the sidebar (0.9 × max = 315).
+  public static let defaultLeftPanelWidth: CGFloat = maxLeftPanelWidth * 0.9
+  /// Frame margin around the content cards.
+  public static let appMargin: CGFloat = 8
+  /// Content card corner radius (equals the margin).
+  public static let appCornerRadius: CGFloat = appMargin
+  /// Windows narrower than this are "small": the sidebar is forced floating.
+  public static let smallWindowWidthThreshold: CGFloat = 1000
+  /// Full-screen menu-bar reveal shift of a floating top bar, on notched / non-notched screens.
+  public static let topBarShiftWithNotch: CGFloat = 30
+  public static let topBarShiftWithoutNotch: CGFloat = 52
+
+  enum DefaultsKey {
+    static let leftPanelWidth = "leftPanelWidth"
+    static let showLeftPanel = "showLeftPanel"
+    static let leftPanelFloatingEnabled = "leftPanelFloatingEnabled"
+    static let isSmallWindow = "isSmallWindow"
+  }
+
+  @ObservationIgnored private let defaults: UserDefaults
+
+  // MARK: - Init
+
+  /// - Parameters:
+  ///   - defaults: store for the persisted keys (inject a named suite in tests).
+  ///   - autoHideTopBar: initial value of the "always show top bar" preference, inverted
+  ///     (`AppPreference.enableAutoHideTopbar`). Keep `autoHideTopBar` in sync afterwards.
+  public init(defaults: UserDefaults, autoHideTopBar: Bool = false) {
+    self.defaults = defaults
+
+    let saved = ShellDefaults.double(defaults, DefaultsKey.leftPanelWidth).map { CGFloat($0) }
+    let savedWidth = Self.clampSavedWidth(saved ?? Self.defaultLeftPanelWidth)
+    let showLeftPanel = ShellDefaults.bool(defaults, DefaultsKey.showLeftPanel) ?? true
+    let floating = ShellDefaults.bool(defaults, DefaultsKey.leftPanelFloatingEnabled) ?? !showLeftPanel
+
+    self.savedLeftPanelWidth = savedWidth
+    self.leftPanelFloatingEnabled = floating
+    self.storedLeftPanelWidth = (!floating && showLeftPanel) ? savedWidth : 0
+    self.isSmallWindow = ShellDefaults.bool(defaults, DefaultsKey.isSmallWindow) ?? false
+    self.autoHideTopBar = autoHideTopBar
+    self.currentShowTopBar = !autoHideTopBar
+  }
+
+  // MARK: - Left panel
+
+  /// Last persisted visible width, clamped to `[minLeftPanelWidth, maxLeftPanelWidth]`.
+  /// Restored when the sidebar is shown again.
+  public private(set) var savedLeftPanelWidth: CGFloat
+
+  private var storedLeftPanelWidth: CGFloat
+
+  /// Current sidebar width. 0 = hidden; ≥ 210 = shown.
+  ///
+  /// Setting it clamps to 350; anything below 210 snaps to 0 **and forces
+  /// `leftPanelFloatingEnabled = true`** (hiding a docked sidebar turns it into the hover-reveal one).
+  public var leftPanelWidth: CGFloat {
+    get { storedLeftPanelWidth }
+    set { applyLeftPanelWidth(newValue) }
+  }
+
+  /// `leftPanelWidth ≥ 210`. Setting `true` restores `savedLeftPanelWidth`, `false` sets the width to 0.
+  /// Setting the current value is a no-op.
+  public var showLeftPanel: Bool {
+    get { storedLeftPanelWidth >= Self.minLeftPanelWidth }
+    set {
+      guard showLeftPanel != newValue else { return }
+      leftPanelWidth = newValue ? savedLeftPanelWidth : 0
+    }
+  }
+
+  /// `true` = overlay sidebar revealed on edge hover; `false` = docked (pushes content).
+  public var leftPanelFloatingEnabled: Bool {
+    didSet { ShellDefaults.set(leftPanelFloatingEnabled, defaults, DefaultsKey.leftPanelFloatingEnabled) }
+  }
+
+  /// Small-window mode (window narrower than `smallWindowWidthThreshold`): hides the sidebar and forces
+  /// floating, caching whether it was docked; leaving it re-docks the sidebar only if it was docked.
+  public var isSmallWindow: Bool {
+    didSet {
+      guard oldValue != isSmallWindow else { return }
+      ShellDefaults.set(isSmallWindow, defaults, DefaultsKey.isSmallWindow)
+
+      if isSmallWindow {
+        showLeftPanelCached = showLeftPanel && !leftPanelFloatingEnabled
+        showLeftPanel = false
+        leftPanelFloatingEnabled = true
+      } else if let cached = showLeftPanelCached {
+        if cached {
+          showLeftPanel = true
+          leftPanelFloatingEnabled = false
+        }
+        showLeftPanelCached = nil
+      }
+    }
+  }
+
+  /// Whether the sidebar was docked when the window became small (`nil` when not in small-window mode).
+  public private(set) var showLeftPanelCached: Bool?
+
+  /// Pointer is over the (floating) sidebar.
+  public var hoveringLeftPanel: Bool = false
+
+  /// A popover anchored in the sidebar is open (keeps a floating sidebar open).
+  public var showingLeftPanelPopover: Bool = false
+
+  /// A tab or workspace drag is in progress (keeps a floating sidebar open, commit 01e530caf).
+  public var isDraggingSidebarItem: Bool = false
+
+  /// `true` while a tab/workspace drag or a sidebar popover is active: a hidden floating sidebar is laid
+  /// out at `savedLeftPanelWidth` instead of collapsing under the drag/popover.
+  public var keepsFloatingSidebarOpen: Bool {
+    isDraggingSidebarItem || showingLeftPanelPopover
+  }
+
+  /// Width the sidebar should be laid out at right now (no live drag).
+  public var effectiveLeftPanelWidth: CGFloat {
+    effectiveLeftPanelWidth(dragOffset: 0)
+  }
+
+  /// Width the sidebar should be laid out at during a live resize drag of `dragOffset` points:
+  /// `leftPanelWidth + dragOffset`, rubber-banded past the maximum, and `savedLeftPanelWidth` when it
+  /// would be 0 while `keepsFloatingSidebarOpen`.
+  public func effectiveLeftPanelWidth(dragOffset: CGFloat) -> CGFloat {
+    var width = Self.rubberBandedWidth(storedLeftPanelWidth + dragOffset)
+    if keepsFloatingSidebarOpen && width == 0 {
+      width = savedLeftPanelWidth
+    }
+    return max(0, width)
+  }
+
+  /// Sidebar drag rubber band: widths past `maxLeftPanelWidth` grow as `max + sqrt(overshoot)`.
+  public static func rubberBandedWidth(_ proposed: CGFloat) -> CGFloat {
+    rubberBandedWidth(proposed, limit: maxLeftPanelWidth)
+  }
+
+  /// Rubber band against an arbitrary `limit` (also used by the right panel): `limit + sqrt(overshoot)`.
+  public static func rubberBandedWidth(_ proposed: CGFloat, limit: CGFloat) -> CGFloat {
+    let overshoot = proposed - limit
+    guard overshoot > 0 else { return proposed }
+    return limit + overshoot.squareRoot()
+  }
+
+  /// ⌘← "Toggle left panel":
+  /// - small window, or focus mode: toggle B ↔ C (stays floating);
+  /// - floating (B or C): dock it, shown (→ A, the "Lock left panel" branch);
+  /// - docked A: hide (→ B; hiding forces floating).
+  public func toggleLeftPanel(focusMode: Bool) {
+    if isSmallWindow {
+      showLeftPanel.toggle()
+    } else if leftPanelFloatingEnabled && !focusMode {
+      leftPanelFloatingEnabled = false
+      showLeftPanel = true
+    } else {
+      showLeftPanel.toggle()
+    }
+  }
+
+  /// Feeds the window width (on resize) into small-window mode.
+  public func updateWindowWidth(_ width: CGFloat) {
+    let small = width < Self.smallWindowWidthThreshold
+    if small != isSmallWindow {
+      isSmallWindow = small
+    }
+  }
+
+  private func applyLeftPanelWidth(_ proposed: CGFloat) {
+    var width = min(Self.maxLeftPanelWidth, proposed)
+    if !(width >= Self.minLeftPanelWidth) {
+      // No walkthrough gate, so there is no "stay at min width" branch.
+      width = 0
+    }
+
+    let shown = width >= Self.minLeftPanelWidth
+    ShellDefaults.set(shown, defaults, DefaultsKey.showLeftPanel)
+    if shown {
+      // The clamped value: a drag released past 350 must not save e.g. 450 and later restore or keep open a sidebar
+      // wider than the maximum.
+      ShellDefaults.set(Double(width), defaults, DefaultsKey.leftPanelWidth)
+      savedLeftPanelWidth = width
+    }
+
+    storedLeftPanelWidth = width
+    if width == 0 && !leftPanelFloatingEnabled {
+      leftPanelFloatingEnabled = true
+    }
+  }
+
+  private static func clampSavedWidth(_ width: CGFloat) -> CGFloat {
+    min(max(width, minLeftPanelWidth), maxLeftPanelWidth)
+  }
+
+  // MARK: - Top bar
+
+  /// Hover-driven request to show a floating top bar (top-edge hover / hovering the bar).
+  public var showTopBar: Bool = false {
+    didSet { recalculateCurrentShowTopBar() }
+  }
+
+  /// "Always show top bar" unchecked (`AppPreference.enableAutoHideTopbar`).
+  public var autoHideTopBar: Bool {
+    didSet { recalculateCurrentShowTopBar() }
+  }
+
+  /// Mirror of `AppFocusState.focusMode`, maintained by `AppFocusState`. Feeds `topBarFloating`.
+  public internal(set) var focusModeActive: Bool = false {
+    didSet { recalculateCurrentShowTopBar() }
+  }
+
+  /// The page translator popover (anchored on the top bar) is open; forces the top bar visible.
+  public var showingTranslatorPopover: Bool = false {
+    didSet { recalculateCurrentShowTopBar() }
+  }
+
+  /// Top bar overlays the page and is hidden until hovered: `focusMode || autoHideTopBar`.
+  public var topBarFloating: Bool {
+    focusModeActive || autoHideTopBar
+  }
+
+  /// Whether the top bar is visible: `!topBarFloating || showTopBar || showingTranslatorPopover`.
+  /// Recomputed whenever an input changes. (Never written directly to force-hide the bar; set `showTopBar = false`
+  /// instead.)
+  public private(set) var currentShowTopBar: Bool
+
+  /// Re-derives `currentShowTopBar`. Only writes (and so only notifies observers) when the value changes.
+  public func recalculateCurrentShowTopBar() {
+    let newValue = !topBarFloating || showTopBar || showingTranslatorPopover
+    if currentShowTopBar != newValue {
+      currentShowTopBar = newValue
+    }
+  }
+
+  /// Full-screen menu bar is revealed: a floating top bar shifts down by `shiftTopBarAmount(hasNotch:)`.
+  public var shiftTopBar: Bool = false
+
+  /// 30 pt on notched screens, 52 pt otherwise, 0 when not shifted.
+  /// `hasNotch` is `NSScreen.safeAreaInsets.top != 0`, read by the UI layer.
+  public func shiftTopBarAmount(hasNotch: Bool) -> CGFloat {
+    guard shiftTopBar else { return 0 }
+    return hasNotch ? Self.topBarShiftWithNotch : Self.topBarShiftWithoutNotch
+  }
+}

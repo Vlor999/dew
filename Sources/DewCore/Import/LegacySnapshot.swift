@@ -1,0 +1,390 @@
+import Foundation
+
+// MARK: - SigmaOS snapshot
+//
+// Plain, flat, UUID-keyed value types describing what `LegacyStoreReader` extracted from SigmaOS's
+// Core Data store, already normalised by the import mapping rules,
+// so the importer that writes them into the new GRDB store does not need to know anything
+// about Core Data.
+//
+// Everything here is `Sendable`, `Codable` and `Equatable`, so a snapshot can be produced off the
+// main actor, handed to the UI for a preview ("Import 12 workspaces, 340 tabs…"), persisted as JSON
+// (it doubles as a test-fixture format), and compared in tests.
+//
+// URLs are kept as the raw strings Core Data stored (`URI` attributes are VARCHAR): the
+// conversion to `URL` is left to the consumer so nothing is lost on odd SigmaOS values.
+
+/// Everything imported from one SigmaOS store, for one `UserData` row (one signed-in account).
+public struct LegacySnapshot: Sendable, Codable, Equatable {
+  /// `NSStoreUUID` of the source store (`Z_METADATA`). Record it with the imported data so a re-run
+  /// updates instead of duplicating.
+  public var sourceStoreUUID: String?
+  /// Backend user UUID (`UserData.userId`). Also the directory name of the user's WebKit data store
+  /// (`Documents/DataStores/<userId>/`), which holds the cookies to import.
+  public var userID: UUID?
+  /// `UserData.currentWorkspace`, if it is one of `workspaces`.
+  public var currentWorkspaceID: UUID?
+  /// Sidebar order: the ordered `UserData.workspaces` first, then archived workspaces
+  /// (`isArchived == true`, most recently archived first).
+  public var workspaces: [LegacyWorkspace]
+  /// Most recently visited first; capped (see `LegacyStoreReader.read`). URLs are unique.
+  public var history: [LegacyHistoryItem]
+  /// `UserData.allTags`, in the user's tag order.
+  public var tags: [LegacyTag]
+  /// The default preference (`host == nil`) first, then per-host preferences sorted by host.
+  public var pagePreferences: [LegacyPagePreference]
+  /// Chrome Web Store extension IDs pinned in the toolbar globally (`UserData.pinnedExtensionsData`).
+  public var globalPinnedExtensionIDs: [String]
+  /// Chrome Web Store extension IDs active globally (`UserData.activeExtensionsData`).
+  public var globalActiveExtensionIDs: [String]
+  public var stats: LegacyImportStats
+  /// Human-readable notes about skipped or repaired parts. Never contain user data (no URLs,
+  /// titles or names), only table/column names and counts, so they are safe to log.
+  public var warnings: [String]
+
+  public init(
+    sourceStoreUUID: String? = nil,
+    userID: UUID? = nil,
+    currentWorkspaceID: UUID? = nil,
+    workspaces: [LegacyWorkspace] = [],
+    history: [LegacyHistoryItem] = [],
+    tags: [LegacyTag] = [],
+    pagePreferences: [LegacyPagePreference] = [],
+    globalPinnedExtensionIDs: [String] = [],
+    globalActiveExtensionIDs: [String] = [],
+    stats: LegacyImportStats = LegacyImportStats(),
+    warnings: [String] = []
+  ) {
+    self.sourceStoreUUID = sourceStoreUUID
+    self.userID = userID
+    self.currentWorkspaceID = currentWorkspaceID
+    self.workspaces = workspaces
+    self.history = history
+    self.tags = tags
+    self.pagePreferences = pagePreferences
+    self.globalPinnedExtensionIDs = globalPinnedExtensionIDs
+    self.globalActiveExtensionIDs = globalActiveExtensionIDs
+    self.stats = stats
+    self.warnings = warnings
+  }
+}
+
+/// A SigmaOS `Workspace` row with its tabs.
+public struct LegacyWorkspace: Sendable, Codable, Equatable, Identifiable {
+  /// Fixed id of the special "Shared with me" workspace (`Workspace.id`).
+  public static let sharedWithMeID = UUID(uuidString: "7CE2513D-2C5F-4A49-977C-5FB1382DCEA4")!
+
+  public var id: UUID
+  /// Empty or nil was shown as "Unnamed workspace".
+  public var title: String?
+  /// Emoji or SF Symbol name (e.g. `n.circle.fill`).
+  public var icon: String?
+  /// Remote custom icon image URL.
+  public var iconURL: String?
+  /// Private workspace (non-persistent data store; no cookies to import).
+  public var isPrivate: Bool
+  /// Own persistent cookie jar (`Documents/DataStores/<userId>/<workspaceId>/`).
+  public var separateCookies: Bool
+  /// "Ephemeral" workspace, auto-deleted when its last tab closes.
+  public var autoClosing: Bool
+  /// Came from `UserData.archivedWorkspaces`.
+  public var isArchived: Bool
+  public var archivedTimestamp: Date?
+  /// Unread dot.
+  public var showBadge: Bool
+  public var pinnedExtensionIDs: [String]
+  public var activeExtensionIDs: [String]
+  /// Active tab of the main pane (`Workspace.primaryTab`), if it was imported and is not snoozed.
+  public var primaryTabID: UUID?
+  /// Active tab of the side pane (`Workspace.secondaryTab`), if it was imported and is not snoozed.
+  public var secondaryTabID: UUID?
+  /// `id == LegacyWorkspace.sharedWithMeID`.
+  public var isSharedWithMe: Bool
+  /// `Workspace.tabs` order (the single source of order for all four lists), repaired so every
+  /// child sits contiguously after its parent.
+  public var tabs: [LegacyTab]
+
+  public init(
+    id: UUID,
+    title: String? = nil,
+    icon: String? = nil,
+    iconURL: String? = nil,
+    isPrivate: Bool = false,
+    separateCookies: Bool = false,
+    autoClosing: Bool = false,
+    isArchived: Bool = false,
+    archivedTimestamp: Date? = nil,
+    showBadge: Bool = false,
+    pinnedExtensionIDs: [String] = [],
+    activeExtensionIDs: [String] = [],
+    primaryTabID: UUID? = nil,
+    secondaryTabID: UUID? = nil,
+    isSharedWithMe: Bool? = nil,
+    tabs: [LegacyTab] = []
+  ) {
+    self.id = id
+    self.title = title
+    self.icon = icon
+    self.iconURL = iconURL
+    self.isPrivate = isPrivate
+    self.separateCookies = separateCookies
+    self.autoClosing = autoClosing
+    self.isArchived = isArchived
+    self.archivedTimestamp = archivedTimestamp
+    self.showBadge = showBadge
+    self.pinnedExtensionIDs = pinnedExtensionIDs
+    self.activeExtensionIDs = activeExtensionIDs
+    self.primaryTabID = primaryTabID
+    self.secondaryTabID = secondaryTabID
+    self.isSharedWithMe = isSharedWithMe ?? (id == Self.sharedWithMeID)
+    self.tabs = tabs
+  }
+}
+
+/// Which sidebar list a SigmaOS page belongs to. SigmaOS saved every list of a workspace in one ordered
+/// `Workspace.tabs` set, with flags on each page.
+/// Precedence when several flags apply: shared, then snoozed, then side, then primary.
+public enum LegacyTabList: String, Sendable, Codable, CaseIterable {
+  /// Not snoozed, not in the side view, not shared.
+  case primary
+  /// `displayInSideView` (secondary pane).
+  case side
+  /// `snoozeDate` in the future (relative to the read time).
+  case snoozed
+  /// `isShared` (collaborative workspace's shared section). Becomes a regular tab after import.
+  case shared
+}
+
+/// A SigmaOS `BrowserTab` row.
+public struct LegacyTab: Sendable, Codable, Equatable, Identifiable {
+  public var id: UUID
+  /// Current URL. History-restore wrappers (`sigmaos-history://…`) are already unwrapped.
+  public var url: String?
+  /// Title from the engine.
+  public var title: String?
+  /// User or AI ("magic rename") title; takes precedence over `title`.
+  public var overriddenTitle: String?
+  public var faviconURL: String?
+  public var displayInSideView: Bool
+  public var isShared: Bool
+  /// Locked ("pinned") page.
+  public var locked: Bool
+  /// Home URL of a locked page.
+  public var lockedURL: String?
+  /// Subtree collapsed in the sidebar.
+  public var collapseChildren: Bool
+  /// Snoozed until this date. Only set when it is in the future at read time (expired snoozes are
+  /// cleared, so `snoozeDate != nil` ⇔ the tab is snoozed).
+  public var snoozeDate: Date?
+  /// Parent tab in the same workspace and the same list; depth is at most 1 (a parent never has a
+  /// parent), and the parent always precedes the child in `LegacyWorkspace.tabs`.
+  public var parentID: UUID?
+  public var list: LegacyTabList
+
+  public init(
+    id: UUID,
+    url: String? = nil,
+    title: String? = nil,
+    overriddenTitle: String? = nil,
+    faviconURL: String? = nil,
+    displayInSideView: Bool = false,
+    isShared: Bool = false,
+    locked: Bool = false,
+    lockedURL: String? = nil,
+    collapseChildren: Bool = false,
+    snoozeDate: Date? = nil,
+    parentID: UUID? = nil,
+    list: LegacyTabList = .primary
+  ) {
+    self.id = id
+    self.url = url
+    self.title = title
+    self.overriddenTitle = overriddenTitle
+    self.faviconURL = faviconURL
+    self.displayInSideView = displayInSideView
+    self.isShared = isShared
+    self.locked = locked
+    self.lockedURL = lockedURL
+    self.collapseChildren = collapseChildren
+    self.snoozeDate = snoozeDate
+    self.parentID = parentID
+    self.list = list
+  }
+}
+
+/// A SigmaOS `HistoryItem` (one per URL) with its visits.
+public struct LegacyHistoryItem: Sendable, Codable, Equatable {
+  public var id: UUID?
+  public var url: String
+  /// Title carried over from a tagged tab.
+  public var overriddenTitle: String?
+  public var faviconURL: String?
+  /// Frecency input: `100 × visitCount` when the item has visits (recomputed), otherwise the
+  /// stored value (0 for bookmark-imported items).
+  public var visitCountScore: Double
+  /// Total number of visits in the store (may exceed `visits.count`, which is capped).
+  public var visitCount: Int
+  public var lastVisitTime: Date?
+  /// Chronological (oldest first); the most recent visits when capped.
+  public var visits: [LegacyVisit]
+  /// Tags attach to URLs, not tabs. In the item's tag order.
+  public var tagIDs: [UUID]
+
+  public init(
+    id: UUID? = nil,
+    url: String,
+    overriddenTitle: String? = nil,
+    faviconURL: String? = nil,
+    visitCountScore: Double = 0,
+    visitCount: Int = 0,
+    lastVisitTime: Date? = nil,
+    visits: [LegacyVisit] = [],
+    tagIDs: [UUID] = []
+  ) {
+    self.id = id
+    self.url = url
+    self.overriddenTitle = overriddenTitle
+    self.faviconURL = faviconURL
+    self.visitCountScore = visitCountScore
+    self.visitCount = visitCount
+    self.lastVisitTime = lastVisitTime
+    self.visits = visits
+    self.tagIDs = tagIDs
+  }
+}
+
+/// A SigmaOS `HistoryVisit`.
+public struct LegacyVisit: Sendable, Codable, Equatable {
+  public var time: Date?
+  /// Page title at visit time (history search matched on it).
+  public var title: String?
+  /// Always 100 when created by navigation.
+  public var score: Double
+
+  public init(time: Date?, title: String? = nil, score: Double = 100) {
+    self.time = time
+    self.title = title
+    self.score = score
+  }
+}
+
+/// A SigmaOS `Tag`.
+public struct LegacyTag: Sendable, Codable, Equatable, Identifiable {
+  public var id: UUID
+  public var name: String?
+  /// One of `red, orange, yellow, green, teal, blue, purple, pink, quick`.
+  public var color: String?
+
+  public init(id: UUID, name: String? = nil, color: String? = nil) {
+    self.id = id
+    self.name = name
+    self.color = color
+  }
+}
+
+/// A SigmaOS `PagePreference` (per-host site settings) with the `-1` "inherit"
+/// sentinels translated to `nil` and the inverted pop-out encoding undone.
+public struct LegacyPagePreference: Sendable, Codable, Equatable {
+  /// Permission values as SigmaOS saved them.
+  public enum Permission {
+    public static let deny = 0
+    public static let always = 1
+    public static let ask = 2
+    /// Autoplay only.
+    public static let denyWithSound = 3
+  }
+
+  public var id: UUID?
+  /// Exact host (SigmaOS compared after stripping `www.`). `nil` = the default preference.
+  public var host: String?
+  /// `Permission` raw values (0 deny, 1 always, 2 ask, 3 deny-with-sound for autoplay); nil = inherit.
+  public var camera: Int?
+  public var microphone: Int?
+  public var location: Int?
+  public var notifications: Int?
+  public var autoplay: Int?
+  /// 0 = off, 1 = on, nil = inherit.
+  public var adBlocker: Int?
+  /// Already un-inverted (SigmaOS stored 0 = on, 1 = off). nil = inherit.
+  public var popOutsEnabled: Bool?
+  /// 1.0 = 100 %. nil = inherit.
+  public var zoomFactor: Double?
+  /// The name of the user agent SigmaOS saved for the site. nil = no override.
+  public var userAgent: String?
+  /// Workspace UUID string or `"sharedWithMe"` (SigmaOS's older `"quickSearch"` is normalised). Links to
+  /// this host were moved into that workspace.
+  public var openIn: String?
+
+  public var isDefault: Bool { host == nil }
+
+  /// Chromium zoom level for `zoomFactor` (log base 1.2 of the factor; 1.0 → 0).
+  public var chromiumZoomLevel: Double? {
+    guard let zoomFactor, zoomFactor > 0 else { return nil }
+    return log(zoomFactor) / log(1.2)
+  }
+
+  public init(
+    id: UUID? = nil,
+    host: String? = nil,
+    camera: Int? = nil,
+    microphone: Int? = nil,
+    location: Int? = nil,
+    notifications: Int? = nil,
+    autoplay: Int? = nil,
+    adBlocker: Int? = nil,
+    popOutsEnabled: Bool? = nil,
+    zoomFactor: Double? = nil,
+    userAgent: String? = nil,
+    openIn: String? = nil
+  ) {
+    self.id = id
+    self.host = host
+    self.camera = camera
+    self.microphone = microphone
+    self.location = location
+    self.notifications = notifications
+    self.autoplay = autoplay
+    self.adBlocker = adBlocker
+    self.popOutsEnabled = popOutsEnabled
+    self.zoomFactor = zoomFactor
+    self.userAgent = userAgent
+    self.openIn = openIn
+  }
+}
+
+/// Counts describing what the reader did. Safe to log (no user data).
+public struct LegacyImportStats: Sendable, Codable, Equatable {
+  /// `ZUSERDATA` rows in the store (one is imported).
+  public var userDataRows = 0
+  /// Regular (non-archived) workspaces imported.
+  public var workspaces = 0
+  public var archivedWorkspaces = 0
+  /// Tabs imported, across all workspaces.
+  public var tabs = 0
+  /// `sigma://newpage…` tabs without report data.
+  public var skippedFreshNewPages = 0
+  /// History-restore tabs whose real URL could not be recovered.
+  public var skippedUnresolvableTabs = 0
+  /// `sigmaos-history://…` URLs replaced by the page they restore.
+  public var unwrappedHistoryRestoreURLs = 0
+  /// Children whose parent was missing, skipped, in another list or part of a cycle.
+  public var detachedChildren = 0
+  /// Grandchildren re-attached to their root ancestor (depth ≤ 1).
+  public var flattenedChildren = 0
+  /// Children moved so they sit contiguously after their parent.
+  public var reorderedChildren = 0
+  /// History items (with a URL) owned by the imported user.
+  public var historyItemsInStore = 0
+  /// History items in the snapshot (after the cap and URL de-duplication).
+  public var historyItems = 0
+  /// Items with the same URL merged into one.
+  public var mergedDuplicateHistoryItems = 0
+  /// Visits in the snapshot (after the per-item cap).
+  public var visits = 0
+  public var tags = 0
+  public var pagePreferences = 0
+  /// Rows without a (unique) UUID that received a deterministic synthesized one.
+  public var synthesizedIDs = 0
+
+  public init() {}
+}

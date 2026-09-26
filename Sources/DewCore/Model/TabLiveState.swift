@@ -1,0 +1,84 @@
+import AppKit
+import Foundation
+import Observation
+
+/// Live, in-memory per-tab state, separated from the persisted `BrowserTab` fields.
+/// One instance per logical tab
+/// (owned by the `BrowserTab`, keyed by its id through `TabRuntime`). Nothing here is persisted.
+@MainActor
+@Observable
+public final class TabLiveState {
+  /// Where Q was pressed, for the New Page it opened in Quick (`BrowserActions.openQuick`): Esc on it goes back there,
+  /// its workspace (and window) and the applet open over it. Only that page has one, and only while it's unused: a New
+  /// Page made in Quick any other way has none.
+  public struct QuickSource {
+    public weak var workspace: Workspace?
+    public weak var applet: BrowserTab?
+    public init(workspace: Workspace?, applet: BrowserTab?) { self.workspace = workspace; self.applet = applet }
+  }
+  @ObservationIgnored public var quickSource: QuickSource?
+  public enum LoadState: Equatable, Sendable {
+    case notLoaded
+    case loading(Double)
+    case loaded(LoadError?)
+
+    public var isLoading: Bool { if case .loading = self { return true } else { return false } }
+    public var progress: Double {
+      switch self {
+      case .notLoaded: return 0
+      case .loading(let p): return p
+      case .loaded: return 1
+      }
+    }
+    public var error: LoadError? { if case .loaded(let e) = self { return e } else { return nil } }
+    public var hasError: Bool { error != nil }
+  }
+
+  // Deletion (undo "limbo")
+  public var pendingDeletion = false { didSet { timeDeleted = pendingDeletion ? Date() : nil } }
+  public private(set) var timeDeleted: Date?
+
+  // Engine
+  /// A `BrowserHandle` exists for this tab (loaded). Unloaded tabs render desaturated icons.
+  public var hasBrowser = false
+  public var loadState: LoadState = .notLoaded
+  public var canGoBack = false
+  public var canGoForward = false
+  public var isAudible = false
+  public var isMuted = false
+  public var hasVideo = false
+  public var isInPictureInPicture = false
+  public var isCrashed = false
+  public var isEditableFocused = false
+  public var isFullscreen = false
+  public var zoomLevel: Double = 0
+  public var isSecure = false
+  /// First navigation committed (hides the pre-paint colour overlay).
+  public var startedFirstLoad = false
+
+  // Page theming inputs (Magic theme)
+  public var themeColor: RGBA?
+  public var pageTopColor: RGBA?
+  public var pageBackgroundColor: RGBA?
+  public var faviconAccentColor: RGBA?
+
+  public var faviconImage: NSImage?
+
+  // Windows / presentation
+  /// Non-nil while the tab lives in a mini-window (pop-out); the value identifies that window.
+  public var miniWindowID: UUID?
+  /// A page-initiated popup presented modally for this (source) tab (window.open with features).
+  public var popupBrowserID: BrowserID?
+  /// The tab was opened by another tab (window.open/_blank): "back" closes it and returns to the opener.
+  public weak var opener: BrowserTab?
+
+  // Find in page
+  public var findQuery: String = ""
+  public var findResult: FindResult?
+  public var isFinding = false
+
+  public init() {}
+
+  public var isLoading: Bool { loadState.isLoading }
+  public var isPlayingAudio: Bool { isAudible && !isMuted }
+}

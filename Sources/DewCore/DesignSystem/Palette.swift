@@ -1,0 +1,408 @@
+import AppKit
+import Observation
+import SwiftUI
+
+/// The user's theme setting. Persist the raw value; default `.magic`.
+public enum ColorSchemeSetting: String, CaseIterable, Codable, Sendable {
+  case light, dark, system, magic
+
+  public static let `default`: ColorSchemeSetting = .magic
+
+  public var icon: String {
+    switch self {
+    case .light: return "☀️"
+    case .dark: return "🌙"
+    case .system: return "💻"
+    case .magic: return "🔮"
+    }
+  }
+
+  public var title: String {
+    switch self {
+    case .light: return "Light"
+    case .dark: return "Dark"
+    case .system: return "System"
+    case .magic: return "Magic"
+    }
+  }
+
+  /// Markdown (`*Light*`), as in the old preferences UI.
+  public var subtitle: String {
+    switch self {
+    case .light, .dark: return ""
+    case .system: return "Automatically switch between *Light* and *Dark* to match your system theme."
+    case .magic: return "Magically matches the active webpage. It was custom built by the Dew team to help you focus!"
+    }
+  }
+
+  /// "🔮 Magic" etc.
+  public var displayTitle: String { "\(icon) \(title)" }
+
+  /// Appearance forced on web content: light/dark force it, system and magic follow the system
+  /// (magic does not force pages dark). nil = follow system.
+  public var webViewColorScheme: ColorScheme? {
+    switch self {
+    case .light: return .light
+    case .dark: return .dark
+    case .system, .magic: return nil
+    }
+  }
+}
+
+/// The page tint that drives the magic theme: either the brand static background (dynamic light/dark
+/// asset) or a concrete, already quantised colour.
+public enum PageColor: Hashable, Sendable {
+  case staticBackground
+  case color(RGBA)
+}
+
+/// Raw colour inputs of the active page, as reported by the engine.
+public struct PageColors: Equatable, Sendable {
+  /// Sampled colour of the page's top rows (`BrowserState.pageTopColor`; old `_sampledPageTopColor`).
+  public var sampledTop: RGBA?
+  /// `<meta name="theme-color">` (`BrowserState.themeColor`).
+  public var themeColor: RGBA?
+  /// Page / under-page background colour.
+  public var background: RGBA?
+  /// Favicon key colour (`KeyColorExtraction.colors(of:precision: .low, adjustAccent: true).accent`).
+  public var faviconAccent: RGBA?
+  /// Site-specific accent override, raw (old: Slack sidebar theme colour).
+  public var accentOverride: RGBA?
+
+  public init(sampledTop: RGBA? = nil, themeColor: RGBA? = nil, background: RGBA? = nil, faviconAccent: RGBA? = nil, accentOverride: RGBA? = nil) {
+    self.sampledTop = sampledTop
+    self.themeColor = themeColor
+    self.background = background
+    self.faviconAccent = faviconAccent
+    self.accentOverride = accentOverride
+  }
+
+  /// Inputs from the engine's page state (`pageTopColor`, `themeColor`); background and favicon
+  /// accent come from elsewhere (under-page colour, `KeyColorExtraction` on the favicon).
+  public init(state: BrowserState, background: RGBA? = nil, faviconAccent: RGBA? = nil, accentOverride: RGBA? = nil) {
+    self.init(sampledTop: state.pageTopColor, themeColor: state.themeColor, background: background, faviconAccent: faviconAccent, accentOverride: accentOverride)
+  }
+
+  /// `BrowserTab.pageColor`: sampled top ?? theme ?? background (each `roundedToHPLuv`); near-white or
+  /// unsaturated light pages → static background, light pages on a dark system → static
+  /// background, otherwise the colour `.highlighted(.low)`.
+  public func pageColor(systemIsDark: Bool) -> PageColor? {
+    guard let raw = sampledTop ?? themeColor ?? background else { return nil }
+    let color = raw.roundedToHPLuv()
+    let hp = color.hpluv
+    if hp.lightness > 98 || hp.pastelSaturation < 10 && hp.lightness > 30 { return .staticBackground }
+    if hp.lightness > 65 && systemIsDark { return .staticBackground }
+    return .color(color.highlighted(.low))
+  }
+
+  /// Title-bar colour: sampled top ?? background (both `roundedToHPLuv`). Theme colour is not used.
+  public var pageTitleColor: RGBA? {
+    (sampledTop ?? background)?.roundedToHPLuv()
+  }
+
+  /// `BrowserTab.updatePageAccentColor`: override ?? theme colour → accent ?? sampled top → accent ??
+  /// favicon accent (each `roundedToAccent(failable: true)`; raw inputs, not quantised).
+  public func accentCandidate(targetSaturation: Double = ColorMath.defaultColorfulTargetSaturation) -> RGBA? {
+    if let override = accentOverride?.roundedToAccent(failable: true, targetSaturation: targetSaturation) { return override }
+    if let theme = themeColor?.roundedToAccent(failable: true, targetSaturation: targetSaturation) { return theme }
+    if let top = sampledTop?.roundedToAccent(failable: true, targetSaturation: targetSaturation) { return top }
+    return faviconAccent
+  }
+
+  /// `Palette.pageAccentColor` for this page (without the previous-page memory): monochrome
+  /// candidates (only possible from the favicon) are dropped unless `includeFaviconColor`.
+  public func pageAccentColor(includeFaviconColor: Bool, targetSaturation: Double = ColorMath.defaultColorfulTargetSaturation) -> RGBA? {
+    guard let candidate = accentCandidate(targetSaturation: targetSaturation) else { return nil }
+    return !includeFaviconColor && candidate.isBasicallyMonochrome ? nil : candidate
+  }
+}
+
+/// Colours derived from the new-page wallpaper. See `KeyColorExtraction.colors(of:)`.
+public struct WallpaperColors: Equatable, Sendable {
+  /// Image average colour, `roundedToHPLuv` → palette background.
+  public var average: RGBA?
+  /// Best light-appearance background colour among the key colours (`roundedToHPLuv`).
+  public var neutral: RGBA?
+  /// Best dark-appearance background colour (the dark half of `neutral`).
+  public var neutralDark: RGBA?
+  /// Most colourful key colour (lightness/saturation adjusted) → palette accent.
+  public var accent: RGBA?
+  /// 5th key colour.
+  public var mid: RGBA?
+
+  public init(average: RGBA? = nil, neutral: RGBA? = nil, neutralDark: RGBA? = nil, accent: RGBA? = nil, mid: RGBA? = nil) {
+    self.average = average
+    self.neutral = neutral
+    self.neutralDark = neutralDark
+    self.accent = accent
+    self.mid = mid
+  }
+
+  /// `ImageColors.isBasicallyMonochrome`.
+  public var isBasicallyMonochrome: Bool {
+    accent == mid && accent?.isBasicallyMonochrome == true
+  }
+}
+
+/// The app theme, with no singleton: the owner feeds it the active page's colours
+/// (`apply(page:)`), the wallpaper
+/// (`apply(wallpaper:)`) and a few UI states, and views read the resulting colours. Inject with
+/// `.environment(palette)`; read with `@Environment(Palette.self)`.
+///
+/// Outputs are computed once per input change and cached, so view bodies never run HSLuv
+/// (dynamic colours are additionally memoised per appearance).
+@MainActor
+@Observable
+public final class Palette {
+  // MARK: Inputs
+
+  /// Theme setting (`UserPreferences.preferredColorScheme`).
+  public var setting: ColorSchemeSetting {
+    didSet { if oldValue != setting { recompute() } }
+  }
+
+  /// Whether the system appearance is dark (`ColorSchemeSetting.systemColorScheme`). Update it
+  /// from `NSApp.effectiveAppearance`; it affects the page-colour rules.
+  public var systemIsDark: Bool {
+    didSet { if oldValue != systemIsDark { updatePageState(); recompute() } }
+  }
+
+  /// Old `includeFaviconColor`: magic + focus mode + no sidebar + no top bar (+ not animating).
+  /// Allows monochrome (favicon) accents.
+  public var includeFaviconColor: Bool {
+    didSet { if oldValue != includeFaviconColor { recompute() } }
+  }
+
+  /// Old `showBackground` / onboarding: the new-page wallpaper drives the colours.
+  public var showsWallpaper: Bool {
+    didSet { if oldValue != showsWallpaper { recompute() } }
+  }
+
+  // MARK: Outputs
+
+  /// Window frame colour (behind cards, sidebar and top bar).
+  public private(set) var background: Color = .staticBackground
+  /// Title-bar pill colour.
+  public private(set) var titleBar: Color = .staticBackground
+  /// Accent (mandarin unless magic found a page/wallpaper accent).
+  public private(set) var accent: Color = .accentMain
+  /// Secondary accent (fig, or the accent re-hued to 273.2).
+  public private(set) var accentAlt: Color = .accentSide
+  /// Raspberry, or the accent in magic mode.
+  public private(set) var accentComplement: Color = .accentComplement
+  /// Accent for "here" modifiers (pink fallback).
+  public private(set) var accentHereModifier: Color = Swatch.pink
+  /// Window appearance; nil = follow the system.
+  public private(set) var preferredColorScheme: ColorScheme?
+  /// Title-bar appearance; nil = follow the system.
+  public private(set) var titleBarColorScheme: ColorScheme?
+
+  /// Appearance forced on web content (nil = follow system; magic never forces it).
+  public var webContentColorScheme: ColorScheme? { setting.webViewColorScheme }
+
+  // MARK: State
+
+  @ObservationIgnored private var page: PageColors?
+  @ObservationIgnored private var wallpaper: WallpaperColors?
+  @ObservationIgnored private var pageColor: PageColor?
+  @ObservationIgnored private var pageTitleColor: RGBA?
+  @ObservationIgnored private var pageAccentColor: RGBA?
+  @ObservationIgnored private var lastPageColor: PageColor?
+  @ObservationIgnored private var lastPageTitleColor: RGBA?
+  @ObservationIgnored private var lastPageAccentColor: RGBA?
+  @ObservationIgnored private var lastInputs: Inputs?
+  /// The colourful target saturation, fixed at creation.
+  @ObservationIgnored public let colorfulTargetSaturation: Double
+
+  public init(setting: ColorSchemeSetting = .magic, systemIsDark: Bool = false, includeFaviconColor: Bool = false, showsWallpaper: Bool = false) {
+    self.setting = setting
+    self.systemIsDark = systemIsDark
+    self.includeFaviconColor = includeFaviconColor
+    self.showsWallpaper = showsWallpaper
+    self.colorfulTargetSaturation = ColorMath.colorfulTargetSaturation(systemIsDark: systemIsDark)
+    recompute()
+  }
+
+  /// Convenience for the `NSApp.effectiveAppearance` observer.
+  public func updateSystemAppearance(_ appearance: NSAppearance) {
+    systemIsDark = ColorMath.isDark(appearance)
+  }
+
+  /// Feed the active page's colours. `nil` = no active tab or a new page: clears the page colours
+  /// *and* the previous-page memory. A page with no colours yet keeps showing the previous
+  /// page's colours until its own arrive.
+  public func apply(page: PageColors?) {
+    self.page = page
+    updatePageState()
+    recompute()
+  }
+
+  /// Feed the wallpaper colours (used while `showsWallpaper`).
+  public func apply(wallpaper: WallpaperColors?) {
+    self.wallpaper = wallpaper
+    recompute()
+  }
+
+  // MARK: Page state
+
+  private func updatePageState() {
+    guard let page else {
+      pageColor = nil
+      pageTitleColor = nil
+      pageAccentColor = nil
+      lastPageColor = nil
+      lastPageTitleColor = nil
+      lastPageAccentColor = nil
+      return
+    }
+    let newPageColor = page.pageColor(systemIsDark: systemIsDark)
+    if newPageColor != pageColor {
+      if let pageColor { lastPageColor = pageColor }
+      pageColor = newPageColor
+    }
+    let newTitleColor = page.pageTitleColor
+    if newTitleColor != pageTitleColor {
+      if let pageTitleColor { lastPageTitleColor = pageTitleColor }
+      pageTitleColor = newTitleColor
+    }
+    let newAccent = page.accentCandidate(targetSaturation: colorfulTargetSaturation)
+    if newAccent != pageAccentColor {
+      if let pageAccentColor { lastPageAccentColor = pageAccentColor }
+      pageAccentColor = newAccent
+    }
+  }
+
+  // MARK: Derivation
+
+  private struct Inputs: Equatable {
+    var setting: ColorSchemeSetting
+    var systemIsDark: Bool
+    var pageColor: PageColor?
+    var titleSource: TitleSource?
+    var accentSource: RGBA?
+  }
+
+  /// Title colour: a concrete colour, or the wallpaper's light/dark neutral pair.
+  private enum TitleSource: Equatable {
+    case color(RGBA)
+    case neutral(light: RGBA, dark: RGBA)
+  }
+
+  private func recompute() {
+    let activeWallpaper = showsWallpaper ? wallpaper : nil
+    let effectivePageColor: PageColor? = activeWallpaper?.average.map(PageColor.color) ?? pageColor ?? lastPageColor
+
+    var titleSource: TitleSource?
+    if let neutral = activeWallpaper?.neutral {
+      titleSource = .neutral(light: neutral, dark: activeWallpaper?.neutralDark ?? neutral)
+    } else if let title = pageTitleColor ?? lastPageTitleColor {
+      titleSource = .color(title)
+    }
+
+    var pageAccent = pageAccentColor ?? lastPageAccentColor
+    if !includeFaviconColor, pageAccent?.isBasicallyMonochrome == true {
+      pageAccent = nil
+    }
+    let accentSource = pageAccent ?? activeWallpaper?.accent
+
+    // Non-magic outputs don't depend on the page, so page changes don't republish them.
+    let isMagic = setting == .magic
+    let inputs = Inputs(setting: setting, systemIsDark: isMagic && systemIsDark, pageColor: isMagic ? effectivePageColor : nil, titleSource: isMagic ? titleSource : nil, accentSource: isMagic ? accentSource : nil)
+    guard inputs != lastInputs else { return }
+    lastInputs = inputs
+
+    guard setting == .magic else {
+      background = .staticBackground
+      titleBar = Self.staticTitleBar
+      accent = .accentMain
+      accentAlt = .accentSide
+      accentComplement = .accentComplement
+      accentHereModifier = Swatch.pink
+      preferredColorScheme = setting == .light ? .light : setting == .dark ? .dark : nil
+      titleBarColorScheme = preferredColorScheme
+      return
+    }
+
+    // accent / accentHereModifier: (page accent ?? wallpaper accent)?.monoChromeSafe ?? fallback
+    let magicAccent: Color? = accentSource.map(Self.monoChromeSafeColor)
+    accent = magicAccent ?? .accentMain
+    accentHereModifier = magicAccent ?? Swatch.pink
+    accentComplement = accent
+
+    // accentAlt: fig when the accent is monochrome, else the accent re-hued to 273.2
+    if let accentSource {
+      accentAlt = Self.accentAlt(for: accentSource)
+    } else {
+      accentAlt = Self.mandarinAlt
+    }
+
+    // background: page colour; the static background is hue-matched to the accent
+    switch effectivePageColor {
+    case nil:
+      background = .staticBackground
+    case .staticBackground?:
+      background = Color.staticBackground.matchHue(to: accent)
+    case .color(let color)?:
+      background = Self.isStaticBackground(color) ? Color.staticBackground.matchHue(to: accent) : Color(rgba: color)
+    }
+
+    // titleBar: page title colour ?? background.highlighted(.low)
+    switch titleSource {
+    case nil:
+      titleBar = background.highlighted(.low)
+    case .color(let color)?:
+      titleBar = Color(rgba: color)
+    case let .neutral(light, dark)?:
+      titleBar = .dynamic(light: light.highlighted(.low), dark: dark.highlighted(.low))
+    }
+
+    // Appearance: from page colour lightness; static background (or none) follows the system.
+    switch effectivePageColor {
+    case .color(let color)?:
+      preferredColorScheme = color.prefersLightScheme ? .light : .dark
+    case .staticBackground?, nil:
+      preferredColorScheme = nil
+    }
+    switch titleSource {
+    case nil:
+      titleBarColorScheme = nil
+    case .color(let color)?:
+      titleBarColorScheme = color.prefersLightScheme ? .light : .dark
+    case let .neutral(light, dark)?:
+      let resolved = (systemIsDark ? dark : light).highlighted(.low)
+      titleBarColorScheme = resolved.prefersLightScheme ? .light : .dark
+    }
+  }
+
+  private static let staticTitleBar = Color.staticBackground.highlighted(.low)
+  private static let mandarinAlt = Color.accentMain.withHue(273.2)
+  private static let staticBackgroundHexes: Set<String> = [RGBA(r: 1, g: 252 / 255, b: 250 / 255).hex, RGBA(r: 21 / 255, g: 23 / 255, b: 30 / 255).hex]
+
+  /// Old code compared `pageColor.hex` with `staticBackground.hex` (either appearance).
+  private static func isStaticBackground(_ color: RGBA) -> Bool {
+    staticBackgroundHexes.contains(color.hex)
+  }
+
+  private static func monoChromeSafeColor(_ color: RGBA) -> Color {
+    guard color.isBasicallyMonochrome else { return Color(rgba: color) }
+    return .dynamic(light: color.monoChromeSafe(isDark: false), dark: color.monoChromeSafe(isDark: true))
+  }
+
+  private static func accentAlt(for source: RGBA) -> Color {
+    let light = source.monoChromeSafe(isDark: false)
+    let dark = source.monoChromeSafe(isDark: true)
+    let lightAlt = light.isBasicallyMonochrome ? nil : light.withHue(273.2)
+    let darkAlt = dark.isBasicallyMonochrome ? nil : dark.withHue(273.2)
+    switch (lightAlt, darkAlt) {
+    case let (l?, d?):
+      return .dynamic(light: l, dark: d)
+    case (nil, nil):
+      return .accentSide
+    default:
+      let fig = BrandColor.fig.nsColor
+      let lightColor = lightAlt.map(NSColor.init(themeRGBA:)) ?? fig
+      let darkColor = darkAlt.map(NSColor.init(themeRGBA:)) ?? fig
+      return .dynamic { ColorMath.isDark($0) ? darkColor : lightColor }
+    }
+  }
+}

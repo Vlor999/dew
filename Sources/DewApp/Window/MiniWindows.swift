@@ -1,0 +1,144 @@
+import AppKit
+import DewCore
+import SwiftUI
+
+/// Pop-out "mini-windows": 600×600 default (persisted size, min 400×400), borderless with a
+/// 35 pt header over a frosted background, page card inset 8 (r8), whole window masked to r10 continuous,
+/// cascaded from the centre by (+20, −44)·index. The tab's browser view moves into the window (no reload).
+@MainActor
+final class MiniWindowRegistry {
+  private var controllers: [UUID: MiniWindowController] = [:]
+  static let sizeKey = "popoutInitialFrameSize"
+
+  var tabs: [BrowserTab] { controllers.values.compactMap(\.tab) }
+
+  func open(tab: BrowserTab, app: AppState, index: Int) {
+    if let existing = controllers[tab.id] {
+      existing.window?.makeKeyAndOrderFront(nil)
+      return
+    }
+    let controller = MiniWindowController(tab: tab, app: app, index: index) { [weak self, weak app] in
+      guard let self else { return }
+      self.controllers[tab.id] = nil
+      tab.liveState.miniWindowID = nil
+      app?.refreshDisplayedTabs(immediately: true)
+    }
+    controllers[tab.id] = controller
+    tab.liveState.miniWindowID = controller.id
+    controller.showWindow(nil)
+  }
+
+  func close(tabID: UUID) {
+    controllers[tabID]?.close()
+  }
+
+  func isOpen(_ tab: BrowserTab) -> Bool { controllers[tab.id] != nil }
+}
+
+@MainActor
+final class MiniWindowController: NSWindowController, NSWindowDelegate {
+  let id = UUID()
+  weak var tab: BrowserTab?
+  private let onClose: () -> Void
+  private unowned let app: AppState
+
+  init(tab: BrowserTab, app: AppState, index: Int, onClose: @escaping () -> Void) {
+    self.tab = tab
+    self.app = app
+    self.onClose = onClose
+    let saved = app.defaults.string(forKey: MiniWindowRegistry.sizeKey).map(NSSizeFromString) ?? Metrics.miniWindowDefault
+    let size = NSSize(width: max(saved.width, Metrics.miniWindowMin.width), height: max(saved.height, Metrics.miniWindowMin.height))
+    let window = MiniWindow(contentRect: NSRect(origin: .zero, size: size),
+                            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                            backing: .buffered, defer: false)
+    window.titlebarAppearsTransparent = true
+    window.titleVisibility = .hidden
+    window.isOpaque = false
+    window.backgroundColor = .clear
+    window.hasShadow = true
+    window.isMovableByWindowBackground = true
+    window.contentMinSize = Metrics.miniWindowMin
+    window.tabbingMode = .disallowed
+    for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] { window.standardWindowButton(kind)?.isHidden = true }
+    super.init(window: window)
+    window.delegate = self
+    let root = MiniWindowRootView(tab: tab, close: { [weak self] in self?.close() })
+      .environment(app)
+      .environment(app.palette)
+    let hosting = NSHostingView(rootView: root)
+    hosting.sizingOptions = []
+    window.contentView = hosting
+    window.center()
+    var origin = window.frame.origin
+    origin.x += CGFloat(20 * index)
+    origin.y -= CGFloat(44 * index)
+    window.setFrameOrigin(origin)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { fatalError() }
+
+  func windowWillClose(_ notification: Notification) { onClose() }
+
+  func windowDidResize(_ notification: Notification) {
+    guard let window else { return }
+    app.defaults.set(NSStringFromSize(window.frame.size), forKey: MiniWindowRegistry.sizeKey)
+  }
+}
+
+final class MiniWindow: NSWindow {
+  override var canBecomeKey: Bool { true }
+}
+
+struct MiniWindowRootView: View {
+  let tab: BrowserTab
+  let close: () -> Void
+  @Environment(AppState.self) private var app
+  @Environment(Palette.self) private var palette
+
+  var body: some View {
+    GeometryReader { proxy in
+      let cardFrame = CGRect(x: 8, y: 35, width: proxy.size.width - 16, height: proxy.size.height - 35 - 8)
+      ZStack(alignment: .topLeading) {
+        VisualEffectBackground(material: .fullScreenUI, blending: .behindWindow)
+        Color.staticBackground.opacity(0.6)
+        MiniWindowHeaderView(tab: tab, onClose: close)
+          .frame(width: proxy.size.width, height: 35)
+        BrowserHostView(tab: tab, runtime: app.runtime, contentFrame: CGRect(origin: .zero, size: cardFrame.size), cornerRadius: 8)
+          .frame(width: cardFrame.width, height: cardFrame.height)
+          .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
+          .withElevation(.low)
+          .offset(x: cardFrame.minX, y: cardFrame.minY)
+      }
+      .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+    .ignoresSafeArea()
+    .onAppear { app.refreshDisplayedTabs(immediately: true) }
+  }
+}
+
+/// Floating window for Document Picture-in-Picture (`documentPictureInPicture.requestWindow()`).
+@MainActor
+enum PictureInPictureWindowController {
+  private static var panels: [BrowserID: NSPanel] = [:]
+
+  static func show(_ browser: any BrowserHandle) {
+    let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                        styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel], backing: .buffered, defer: false)
+    panel.isFloatingPanel = true
+    panel.level = .floating
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    panel.title = browser.state.title.isEmpty ? "Picture in Picture" : browser.state.title
+    let container = BrowserContainerView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+    container.autoresizingMask = [.width, .height]
+    browser.view.autoresizingMask = [.width, .height]
+    panel.contentView = container
+    container.show(browser.view, frame: container.bounds)
+    browser.setVisible(true)
+    if let screen = NSScreen.main {
+      panel.setFrameOrigin(NSPoint(x: screen.visibleFrame.maxX - 420, y: screen.visibleFrame.minY + 20))
+    }
+    panel.orderFrontRegardless()
+    panels[browser.id] = panel
+  }
+}

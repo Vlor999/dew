@@ -1,35 +1,83 @@
 import AppKit
 
 /// In-memory engine for UI development, previews and unit tests (owned by the UI track; keep contract-complete).
+///
+/// Pages are drawn natively (title, URL and three "links"), loads animate progress, favicons and theme colours
+/// are generated per host, and popups / downloads / dialogs / permission prompts can be triggered either by
+/// clicking the fake links or through the `simulate…` hooks (tests, E2E).
+///
+/// Special URLs: `https://error.test/<code>` fails with that Chromium net error (e.g. -105); a path containing
+/// `audio` makes the page audible; `https://slow.test/…` loads slowly (2 s).
 @MainActor
 public final class MockBrowserEngine: BrowserEngine {
   public weak var delegate: (any BrowserEngineDelegate)?
-  public let extensions: any ExtensionsController = MockExtensionsController()
+  public let mockExtensions = MockExtensionsController()
+  public var extensions: any ExtensionsController { mockExtensions }
   public var versionDescription: String { "Mock engine" }
-  public init() {}
-  public func createBrowser(_ config: BrowserConfig) -> any BrowserHandle { MockBrowserHandle(config: config) }
-  public func setUserScripts(_ scripts: [UserScript]) {}
+  /// Total simulated load time (0 = synchronous commit; tests use 0).
+  public var loadDuration: Duration
+  public private(set) var browsers: [BrowserID: MockBrowserHandle] = [:]
+  public private(set) var userScripts: [UserScript] = []
+  public private(set) var contentSettings: [String: ContentSettingValue] = [:]
+  private var downloads: [MockDownloadItem] = []
+
+  public init(loadDuration: Duration = .milliseconds(350)) {
+    self.loadDuration = loadDuration
+  }
+
+  public func createBrowser(_ config: BrowserConfig) -> any BrowserHandle {
+    let handle = MockBrowserHandle(config: config, engine: self)
+    browsers[handle.id] = handle
+    handle.start()
+    return handle
+  }
+
+  func forget(_ handle: MockBrowserHandle) { browsers[handle.id] = nil }
+
+  func makeChild(of parent: MockBrowserHandle, url: URL?) -> MockBrowserHandle {
+    let child = MockBrowserHandle(config: BrowserConfig(initialURL: url, profile: parent.profile), engine: self)
+    browsers[child.id] = child
+    return child
+  }
+
+  public func setUserScripts(_ scripts: [UserScript]) { userScripts = scripts }
   public func clearBrowsingData(profile: ProfileKind, since: Date?) async {}
   public func setCookies(_ cookies: [HTTPCookie], profile: ProfileKind) async -> Int { cookies.count }
-  public func setContentSetting(_ kind: ContentSettingKind, origin: URL, value: ContentSettingValue, profile: ProfileKind) {}
+  public func setContentSetting(_ kind: ContentSettingKind, origin: URL, value: ContentSettingValue, profile: ProfileKind) {
+    contentSettings["\(kind.rawValue)|\(origin.absoluteString)"] = value
+  }
   public func deleteProfileData(_ profile: ProfileKind) async {}
-  public func shutdown() async {}
+  public func shutdown() async {
+    for b in browsers.values { b.close(force: true) }
+  }
+
+  /// Starts a fake download that progresses to completion (or failure) over `duration`.
+  @discardableResult
+  public func simulateDownload(filename: String, totalBytes: Int64 = 5_000_000, duration: Duration = .seconds(2),
+                               fails: Bool = false, from browser: BrowserID? = nil) -> MockDownloadItem {
+    let item = MockDownloadItem(id: downloads.count + 1, filename: filename, totalBytes: totalBytes, originatingBrowser: browser)
+    let dest = delegate?.engine(self, destinationFor: filename, mimeType: item.mimeType)
+      ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].appendingPathComponent(filename)
+    item.destination = dest
+    downloads.append(item)
+    delegate?.engine(self, didStartDownload: item)
+    item.run(duration: duration, fails: fails) { [weak self] in
+      guard let self else { return }
+      self.delegate?.engine(self, downloadDidUpdate: item)
+    }
+    return item
+  }
+
+  /// A browser created outside any page (extension `chrome.tabs.create`).
+  public func simulateUnparentedBrowser(url: URL) {
+    let handle = MockBrowserHandle(config: BrowserConfig(initialURL: url), engine: self)
+    browsers[handle.id] = handle
+    handle.start()
+    delegate?.engine(self, didCreateUnparentedBrowser: handle, disposition: .newForegroundTab)
+  }
 }
 
-@MainActor
-public final class MockExtensionsController: ExtensionsController {
-  public var installed: [ExtensionInfo] = []
-  public var onChange: (@MainActor () -> Void)?
-  public init() {}
-  public func refresh() async {}
-  public func setEnabled(_ id: String, enabled: Bool) async throws {}
-  public func uninstall(_ id: String) async throws {}
-  public func loadUnpacked(at url: URL) async throws -> String { url.lastPathComponent }
-  public func actionState(_ id: String, for tab: any BrowserHandle) -> ExtensionActionState? { nil }
-  public var onInstallRequest: (@MainActor (any ExtensionInstallRequest) -> Void)?
-  public func openAction(_ id: String, for tab: any BrowserHandle, presentation: ExtensionPopupPresentation) async throws -> (any BrowserHandle)? { nil }
-  public var webStoreURL: URL { URL(string: "https://chromewebstore.google.com/")! }
-}
+// MARK: - Browser
 
 @MainActor
 public final class MockBrowserHandle: BrowserHandle {
@@ -39,59 +87,554 @@ public final class MockBrowserHandle: BrowserHandle {
   public let view: NSView
   public weak var delegate: (any BrowserHandleDelegate)?
   public private(set) var state = BrowserState()
-  private var history: [URL] = []
+  private weak var engine: MockBrowserEngine?
+  private var history: [(url: URL, title: String)] = []
   private var index = -1
+  private var loadTask: Task<Void, Never>?
+  private let initialURL: URL?
+  public private(set) var isVisible = true
+  public private(set) var isActive = false
+  public private(set) var ignoresMouseMoves = false
+  public private(set) var isClosed = false
+  public private(set) var evaluatedScripts: [String] = []
+  private var findText = ""
+  private var findOrdinal = 0
 
-  public init(config: BrowserConfig) {
+  init(config: BrowserConfig, engine: MockBrowserEngine) {
     id = BrowserID(Self.nextID); Self.nextID += 1
     profile = config.profile
-    let v = NSView()
-    v.wantsLayer = true
-    v.layer?.backgroundColor = config.backgroundColor.nsColor.cgColor
-    view = v
-    if let url = config.initialURL { load(url) }
+    self.engine = engine
+    initialURL = config.initialURL
+    let page = MockPageView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+    page.backgroundColorValue = config.backgroundColor
+    view = page
+    page.handle = self
+    isVisible = !config.startsHidden
+    page.isHidden = config.startsHidden
   }
 
-  public func load(_ url: URL) {
-    history = Array(history.prefix(index + 1)) + [url]
-    index = history.count - 1
-    commit()
+  func start() {
+    if let initialURL { load(initialURL) }
   }
-  private func commit() {
-    let url = history[index]
+
+  // MARK: Navigation
+
+  public func load(_ url: URL) {
+    let request = NavigationRequest(url: url, isMainFrame: true, userGesture: true, isRedirect: false, transition: "typed")
+    let policy = delegate?.browser(self, decidePolicyFor: request) ?? .allow
+    guard policy == .allow else { return }
+    history = Array(history.prefix(index + 1)) + [(url, MockPage.title(for: url))]
+    index = history.count - 1
+    startLoad(url)
+  }
+
+  private func startLoad(_ url: URL) {
+    loadTask?.cancel()
+    state.isLoading = true
+    state.progress = 0.1
+    state.lastError = nil
+    state.isCrashed = false
     state.url = url
-    state.title = url.host() ?? url.absoluteString
+    notify([.loading, .url])
+    let duration = url.host() == "slow.test" ? Duration.seconds(2) : (engine?.loadDuration ?? .zero)
+    if duration == .zero {
+      finishLoad(url)
+      return
+    }
+    loadTask = Task { @MainActor [weak self] in
+      for p in [0.3, 0.55, 0.8] {
+        do { try await Task.sleep(for: duration / 4) } catch { return }
+        guard let self else { return }
+        self.state.progress = p
+        self.notify(.loading)
+      }
+      do { try await Task.sleep(for: duration / 4) } catch { return }
+      self?.finishLoad(url)
+    }
+  }
+
+  private func finishLoad(_ url: URL) {
+    let entry = history[safe: index] ?? (url, MockPage.title(for: url))
+    state.url = entry.url
     state.canGoBack = index > 0
     state.canGoForward = index < history.count - 1
     state.isLoading = false
     state.progress = 1
-    delegate?.browserDidUpdateState(self, changed: [.url, .title, .navigation, .loading])
+    state.isSecure = url.scheme == "https"
+    if let code = MockPage.errorCode(for: url) {
+      state.lastError = LoadError(code: code, description: MockPage.errorName(code), failedURL: url)
+      state.title = ""
+      notify([.url, .title, .navigation, .loading])
+      (view as? MockPageView)?.render(title: "", url: url, error: code)
+      return
+    }
+    state.title = entry.title
+    state.faviconURL = MockPage.faviconURL(for: url)
+    state.themeColor = MockPage.themeColor(for: url)
+    state.pageTopColor = state.themeColor
+    state.isAudible = url.path.contains("audio")
+    state.hasVideo = url.path.contains("video")
+    (view as? MockPageView)?.render(title: entry.title, url: url, error: nil)
+    notify([.url, .title, .navigation, .loading, .favicon, .colors, .audio, .media])
+    delegate?.browser(self, didUpdateFavicon: MockPage.favicon(for: url))
   }
-  public func goBack() { if index > 0 { index -= 1; commit() } }
-  public func goForward() { if index < history.count - 1 { index += 1; commit() } }
-  public func goToHistoryOffset(_ offset: Int) { let t = index + offset; if history.indices.contains(t) { index = t; commit() } }
+
+  private func notify(_ fields: BrowserState.Fields) {
+    delegate?.browserDidUpdateState(self, changed: fields)
+  }
+
+  public func goBack() { if index > 0 { index -= 1; startLoad(history[index].url) } }
+  public func goForward() { if index < history.count - 1 { index += 1; startLoad(history[index].url) } }
+  public func goToHistoryOffset(_ offset: Int) {
+    let t = index + offset
+    if history.indices.contains(t) { index = t; startLoad(history[t].url) }
+  }
   public func navigationHistory() async -> [NavigationEntry] {
-    history.enumerated().map { NavigationEntry(offset: $0.offset - index, url: $0.element, title: $0.element.host() ?? "") }
+    history.enumerated().map { NavigationEntry(offset: $0.offset - index, url: $0.element.url, title: $0.element.title) }
   }
-  public func reload(ignoringCache: Bool) { if index >= 0 { commit() } }
-  public func stopLoading() {}
-  public func setVisible(_ visible: Bool) { view.isHidden = !visible }
-  public func activate() {}
-  public func setIgnoresMouseMoves(_ ignore: Bool) {}
-  public func exitFullscreen() {}
+  public func reload(ignoringCache: Bool) { if let url = history[safe: index]?.url { startLoad(url) } }
+  public func stopLoading() {
+    loadTask?.cancel()
+    loadTask = nil
+    if state.isLoading {
+      state.isLoading = false
+      state.progress = 1
+      notify(.loading)
+    }
+  }
+
+  // MARK: Presentation
+
+  public func setVisible(_ visible: Bool) {
+    isVisible = visible
+    view.isHidden = !visible
+  }
+  public func activate() {
+    isActive = true
+    engine?.browsers.values.forEach { if $0 !== self && $0.profile == profile { $0.isActive = false } }
+  }
+  public func setIgnoresMouseMoves(_ ignore: Bool) { ignoresMouseMoves = ignore }
+  public func exitFullscreen() {
+    guard state.isFullscreen else { return }
+    state.isFullscreen = false
+    notify(.fullscreen)
+  }
   public func focusContent() { view.window?.makeFirstResponder(view) }
+
+  // MARK: Find
+
   public func find(_ text: String, forward: Bool, matchCase: Bool, findNext: Bool) {
-    delegate?.browser(self, findResult: FindResult(matchCount: 0, activeMatchOrdinal: 0, isFinal: true))
+    let haystack = MockPage.bodyText(title: state.title, url: state.url)
+    let options: String.CompareOptions = matchCase ? [] : [.caseInsensitive]
+    var count = 0
+    var range = haystack.startIndex..<haystack.endIndex
+    while !text.isEmpty, let r = haystack.range(of: text, options: options, range: range) {
+      count += 1
+      range = r.upperBound..<haystack.endIndex
+    }
+    if text != findText {
+      findOrdinal = count > 0 ? 1 : 0
+      findText = text
+    } else if findNext && count > 0 {
+      findOrdinal = forward ? (findOrdinal % count) + 1 : ((findOrdinal - 2 + count) % count) + 1
+    }
+    delegate?.browser(self, findResult: FindResult(matchCount: count, activeMatchOrdinal: findOrdinal, isFinal: true))
   }
-  public func stopFinding(clearSelection: Bool) {}
-  public func setZoomLevel(_ level: Double) { state.zoomLevel = level; delegate?.browserDidUpdateState(self, changed: .zoom) }
-  public func setAudioMuted(_ muted: Bool) { state.isMuted = muted; delegate?.browserDidUpdateState(self, changed: .audio) }
-  public func evaluateJavaScript(_ script: String) async throws -> String? { nil }
-  public func evaluateJavaScript(_ script: String, userGesture: Bool) async throws -> String? { nil }
+  public func stopFinding(clearSelection: Bool) { findText = ""; findOrdinal = 0 }
+
+  public func setZoomLevel(_ level: Double) { state.zoomLevel = level; notify(.zoom) }
+  public func setAudioMuted(_ muted: Bool) { state.isMuted = muted; notify(.audio) }
+  public func evaluateJavaScript(_ script: String) async throws -> String? { try await evaluateJavaScript(script, userGesture: false) }
+  public func evaluateJavaScript(_ script: String, userGesture: Bool) async throws -> String? {
+    evaluatedScripts.append(script)
+    if script.contains("document.title") { return "\"\(state.title)\"" }
+    if script.contains("location.href") { return "\"\(state.url?.absoluteString ?? "")\"" }
+    return nil
+  }
   public func showDevTools() {}
   public func printPage() {}
   public func viewSource() {}
-  public func togglePictureInPicture() {}
-  public func captureSnapshot() async -> NSImage? { nil }
-  public func close(force: Bool) { delegate?.browserDidClose(self) }
+  public func togglePictureInPicture() {
+    guard state.hasVideo else { return }
+    state.isInPictureInPicture.toggle()
+    notify(.media)
+  }
+  public func captureSnapshot() async -> NSImage? {
+    let bounds = view.bounds
+    guard bounds.width > 0, bounds.height > 0, let rep = view.bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
+    view.cacheDisplay(in: bounds, to: rep)
+    let image = NSImage(size: bounds.size)
+    image.addRepresentation(rep)
+    return image
+  }
+
+  public func close(force: Bool) {
+    guard !isClosed else { return }
+    isClosed = true
+    loadTask?.cancel()
+    view.removeFromSuperview()
+    engine?.forget(self)
+    delegate?.browserDidClose(self)
+  }
+
+  // MARK: Simulation hooks
+
+  /// Page-initiated new window (window.open / target=_blank / ⌘-click). Mirrors CEF: `willOpen` first, then the
+  /// child arrives via `didOpenChild` on the next main-actor turn.
+  public func simulateWindowOpen(url: URL?, disposition: OpenDisposition, features: PopupFeatures = PopupFeatures(), userGesture: Bool = true) {
+    guard let engine else { return }
+    let decision = delegate?.browser(self, willOpen: url, disposition: disposition, features: features, userGesture: userGesture) ?? .allow
+    guard decision == .allow else { return }
+    let child = engine.makeChild(of: self, url: url)
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      self.delegate?.browser(self, didOpenChild: child, disposition: disposition, features: features)
+      child.start()
+    }
+  }
+
+  /// `window.close()` from the page.
+  public func simulateWindowClose() { delegate?.browserDidRequestClose(self) }
+
+  @discardableResult
+  public func simulateJSDialog(_ kind: JSDialogKind, message: String, defaultPrompt: String = "") -> MockJSDialogRequest {
+    let req = MockJSDialogRequest(kind: kind, origin: state.url, message: message, defaultPrompt: defaultPrompt)
+    if delegate?.browser(self, requestsJSDialog: req) != true { req.respond(accept: kind == .alert, text: nil) }
+    return req
+  }
+
+  @discardableResult
+  public func simulatePermissionRequest(_ kinds: Set<PermissionKind>) -> MockPermissionRequest {
+    let req = MockPermissionRequest(origin: state.url, kinds: kinds)
+    delegate?.browser(self, requestsPermission: req)
+    return req
+  }
+
+  @discardableResult
+  public func simulateMediaCapture(_ kinds: Set<MediaCaptureKind>) -> MockMediaCaptureRequest {
+    let req = MockMediaCaptureRequest(origin: state.url, kinds: kinds)
+    delegate?.browser(self, requestsMediaCapture: req)
+    return req
+  }
+
+  public func simulateEditableFocus(_ focused: Bool) {
+    state.isEditableFocused = focused
+    notify(.focus)
+  }
+
+  public func simulateCrash() {
+    state.isCrashed = true
+    notify(.crash)
+    delegate?.browser(self, renderProcessTerminated: "crashed")
+  }
+
+  public func simulateHTMLFullscreen(_ on: Bool) {
+    state.isFullscreen = on
+    notify(.fullscreen)
+  }
+
+  /// Clicks one of the fake links drawn on the page (0: same tab, 1: target=_blank, 2: popup with features).
+  func clickLink(_ index: Int, modifiers: NSEvent.ModifierFlags) {
+    guard let base = state.url else { return }
+    let next = MockPage.linkURL(from: base, index: index)
+    if modifiers.contains(.command) {
+      simulateWindowOpen(url: next, disposition: modifiers.contains(.shift) ? .newForegroundTab : .newBackgroundTab)
+      return
+    }
+    if modifiers.contains(.shift) {
+      simulateWindowOpen(url: next, disposition: .newWindow)
+      return
+    }
+    switch index {
+    case 1: simulateWindowOpen(url: next, disposition: .newForegroundTab)
+    case 2: simulateWindowOpen(url: URL(string: "https://accounts.example.com/signin"), disposition: .newPopup,
+                               features: PopupFeatures(width: 480, height: 560, isPopup: true))
+    default: load(next)
+    }
+  }
+
+  func keyDown(_ event: NSEvent) -> Bool {
+    delegate?.browser(self, handleKeyEvent: event, isPreDispatch: false) ?? false
+  }
+
+  func focusChanged(_ focused: Bool) {
+    delegate?.browser(self, didChangeFocus: focused)
+  }
+}
+
+// MARK: - Page view
+
+/// Native stand-in for web content: white page, theme-coloured header strip, big title, URL, three clickable "links".
+@MainActor
+final class MockPageView: NSView {
+  weak var handle: MockBrowserHandle?
+  var backgroundColorValue = RGBA(r: 1, g: 1, b: 1)
+  private var title = ""
+  private var url: URL?
+  private var errorCode: Int?
+  static let linkTitles = ["Next page →", "Open in new tab ↗", "Sign in with popup"]
+
+  override var isFlipped: Bool { true }
+  override var acceptsFirstResponder: Bool { true }
+
+  func render(title: String, url: URL?, error: Int?) {
+    self.title = title
+    self.url = url
+    self.errorCode = error
+    needsDisplay = true
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    let theme = url.map(MockPage.themeColor(for:)) ?? backgroundColorValue
+    NSColor.white.setFill()
+    bounds.fill()
+    NSColor(srgbRed: theme.r, green: theme.g, blue: theme.b, alpha: 1).setFill()
+    NSRect(x: 0, y: 0, width: bounds.width, height: 64).fill()
+    guard errorCode == nil else { return }
+    let titleAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 30, weight: .bold), .foregroundColor: NSColor.black]
+    (title as NSString).draw(at: NSPoint(x: 40, y: 96), withAttributes: titleAttrs)
+    let urlAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular), .foregroundColor: NSColor.darkGray]
+    ((url?.absoluteString ?? "") as NSString).draw(at: NSPoint(x: 40, y: 142), withAttributes: urlAttrs)
+    let body = MockPage.loremIpsum as NSString
+    body.draw(in: NSRect(x: 40, y: 250, width: max(100, bounds.width - 80), height: max(0, bounds.height - 270)),
+              withAttributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.gray])
+    for (i, text) in Self.linkTitles.enumerated() {
+      (text as NSString).draw(at: Self.linkRect(i).origin, withAttributes: [.font: NSFont.systemFont(ofSize: 15, weight: .medium),
+                                                                           .foregroundColor: NSColor.linkColor, .underlineStyle: 1])
+    }
+  }
+
+  static func linkRect(_ i: Int) -> NSRect { NSRect(x: 40 + CGFloat(i) * 200, y: 190, width: 180, height: 24) }
+
+  override func mouseDown(with event: NSEvent) {
+    window?.makeFirstResponder(self)
+    let p = convert(event.locationInWindow, from: nil)
+    for i in 0..<Self.linkTitles.count where Self.linkRect(i).contains(p) {
+      handle?.clickLink(i, modifiers: event.modifierFlags)
+      return
+    }
+  }
+
+  override func otherMouseDown(with event: NSEvent) {
+    let p = convert(event.locationInWindow, from: nil)
+    for i in 0..<Self.linkTitles.count where Self.linkRect(i).contains(p) {
+      handle?.clickLink(i, modifiers: [.command])
+      return
+    }
+  }
+
+  override func keyDown(with event: NSEvent) {
+    if handle?.keyDown(event) == true { return }
+    super.keyDown(with: event)
+  }
+
+  override func becomeFirstResponder() -> Bool { handle?.focusChanged(true); return true }
+  override func resignFirstResponder() -> Bool { handle?.focusChanged(false); return true }
+}
+
+/// Deterministic fake page data derived from the URL.
+public enum MockPage {
+  public static let loremIpsum = "Dew mock page. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat."
+
+  public static func title(for url: URL) -> String {
+    guard let host = url.host(), !host.isEmpty else { return url.absoluteString }
+    var name = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    if let dot = name.firstIndex(of: ".") { name = String(name[..<dot]) }
+    let base = name.prefix(1).uppercased() + name.dropFirst()
+    let last = url.lastPathComponent
+    return (last.isEmpty || last == "/") ? base : "\(base) – \(last)"
+  }
+
+  public static func bodyText(title: String, url: URL?) -> String { "\(title) \(url?.absoluteString ?? "") \(loremIpsum)" }
+
+  public static func faviconURL(for url: URL) -> URL? {
+    guard let host = url.host() else { return nil }
+    return URL(string: "https://\(host)/favicon.ico")
+  }
+
+  public static func hue(for url: URL) -> Double {
+    let s = url.host() ?? url.absoluteString
+    let sum = s.unicodeScalars.reduce(UInt32(7)) { ($0 &* 31) &+ $1.value }
+    return Double(sum % 360) / 360
+  }
+
+  public static func themeColor(for url: URL) -> RGBA {
+    let c = NSColor(calibratedHue: hue(for: url), saturation: 0.55, brightness: 0.92, alpha: 1).usingColorSpace(.sRGB)!
+    return RGBA(r: c.redComponent, g: c.greenComponent, b: c.blueComponent)
+  }
+
+  public static func favicon(for url: URL) -> NSImage {
+    let letter = String(title(for: url).prefix(1))
+    let color = NSColor(calibratedHue: hue(for: url), saturation: 0.7, brightness: 0.8, alpha: 1)
+    return NSImage(size: NSSize(width: 32, height: 32), flipped: false) { rect in
+      color.setFill()
+      NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7).fill()
+      let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 20, weight: .bold), .foregroundColor: NSColor.white]
+      let size = (letter as NSString).size(withAttributes: attrs)
+      (letter as NSString).draw(at: NSPoint(x: (rect.width - size.width) / 2, y: (rect.height - size.height) / 2), withAttributes: attrs)
+      return true
+    }
+  }
+
+  public static func errorCode(for url: URL) -> Int? {
+    guard url.host() == "error.test" else { return nil }
+    return Int(url.lastPathComponent) ?? -105
+  }
+
+  public static func errorName(_ code: Int) -> String {
+    switch code {
+    case -105: return "ERR_NAME_NOT_RESOLVED"
+    case -106: return "ERR_INTERNET_DISCONNECTED"
+    case -102: return "ERR_CONNECTION_REFUSED"
+    case -118: return "ERR_CONNECTION_TIMED_OUT"
+    case -200: return "ERR_CERT_COMMON_NAME_INVALID"
+    default: return "ERR_FAILED"
+    }
+  }
+
+  static func linkURL(from base: URL, index: Int) -> URL {
+    var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) ?? URLComponents()
+    let n = (Int(base.lastPathComponent.replacingOccurrences(of: "page", with: "")) ?? 0) + 1
+    comps.path = "/page\(n)"
+    comps.query = nil
+    return comps.url ?? base
+  }
+}
+
+// MARK: - Prompts / downloads / extensions
+
+@MainActor
+public final class MockJSDialogRequest: JSDialogRequest {
+  public let kind: JSDialogKind
+  public let origin: URL?
+  public let message: String
+  public let defaultPrompt: String
+  public private(set) var response: (accept: Bool, text: String?)?
+  init(kind: JSDialogKind, origin: URL?, message: String, defaultPrompt: String) {
+    self.kind = kind; self.origin = origin; self.message = message; self.defaultPrompt = defaultPrompt
+  }
+  public func respond(accept: Bool, text: String?) { if response == nil { response = (accept, text) } }
+}
+
+@MainActor
+public final class MockPermissionRequest: PermissionRequest {
+  public let origin: URL?
+  public let kinds: Set<PermissionKind>
+  public private(set) var decision: PermissionDecision?
+  public private(set) var remembered = false
+  init(origin: URL?, kinds: Set<PermissionKind>) { self.origin = origin; self.kinds = kinds }
+  public func respond(_ decision: PermissionDecision, remember: Bool) {
+    guard self.decision == nil else { return }
+    self.decision = decision; remembered = remember
+  }
+}
+
+@MainActor
+public final class MockMediaCaptureRequest: MediaCaptureRequest {
+  public let origin: URL?
+  public let kinds: Set<MediaCaptureKind>
+  public private(set) var allowed: Set<MediaCaptureKind>?
+  init(origin: URL?, kinds: Set<MediaCaptureKind>) { self.origin = origin; self.kinds = kinds }
+  public func respond(allowed: Set<MediaCaptureKind>, remember: Bool) { if self.allowed == nil { self.allowed = allowed } }
+}
+
+@MainActor
+public final class MockDownloadItem: DownloadItem {
+  public let id: Int
+  public let url: URL?
+  public let suggestedFilename: String
+  public var destination: URL?
+  public private(set) var receivedBytes: Int64 = 0
+  public let totalBytes: Int64
+  public private(set) var state: DownloadState = .inProgress
+  public var mimeType: String { suggestedFilename.hasSuffix(".pdf") ? "application/pdf" : "application/octet-stream" }
+  public let originatingBrowser: BrowserID?
+  private var task: Task<Void, Never>?
+  private var onUpdate: (@MainActor () -> Void)?
+
+  init(id: Int, filename: String, totalBytes: Int64, originatingBrowser: BrowserID?) {
+    self.id = id
+    self.suggestedFilename = filename
+    self.totalBytes = totalBytes
+    self.url = URL(string: "https://downloads.example.com/\(filename)")
+    self.originatingBrowser = originatingBrowser
+  }
+
+  func run(duration: Duration, fails: Bool, onUpdate: @escaping @MainActor () -> Void) {
+    self.onUpdate = onUpdate
+    task = Task { @MainActor [weak self] in
+      for step in 1...10 {
+        do { try await Task.sleep(for: duration / 10) } catch { return }
+        guard let self, self.state == .inProgress else { return }
+        if fails && step == 6 { self.state = .failed("NETWORK_FAILED"); onUpdate(); return }
+        self.receivedBytes = self.totalBytes * Int64(step) / 10
+        if step == 10 { self.state = .completed }
+        onUpdate()
+      }
+    }
+  }
+
+  public func cancel() { task?.cancel(); state = .cancelled; onUpdate?() }
+  public func pause() { if state == .inProgress { state = .paused; onUpdate?() } }
+  public func resume() { if state == .paused { state = .inProgress; onUpdate?() } }
+}
+
+@MainActor
+public final class MockExtensionsController: ExtensionsController {
+  public var installed: [ExtensionInfo]
+  public var onChange: (@MainActor () -> Void)?
+  public var onInstallRequest: (@MainActor (any ExtensionInstallRequest) -> Void)?
+  public private(set) var openedActions: [String] = []
+
+  public init(sample: Bool = true) {
+    installed = sample ? [
+      ExtensionInfo(id: "aeblfdkhhhdcdjpifhhbdiojplfjncoa", name: "1Password – Password Manager", version: "8.10.40",
+                    description: "The best way to experience 1Password in your browser.", isEnabled: true,
+                    iconPNG: MockExtensionsController.icon(hue: 0.6), hasPopup: true, optionsURL: nil, homepageURL: nil,
+                    isUnpacked: false, permissions: ["storage", "tabs"]),
+      ExtensionInfo(id: "ddkjiahejlhfcafbddmgiahcphecmpfh", name: "uBlock Origin Lite", version: "2025.1",
+                    description: "An efficient content blocker.", isEnabled: true, iconPNG: MockExtensionsController.icon(hue: 0.0),
+                    hasPopup: true, optionsURL: nil, homepageURL: nil, isUnpacked: false, permissions: ["declarativeNetRequest"]),
+      ExtensionInfo(id: "mock.unpacked.example", name: "Grammar Helper", version: "0.1", description: "Unpacked test extension.",
+                    isEnabled: false, iconPNG: MockExtensionsController.icon(hue: 0.33), hasPopup: false, optionsURL: nil,
+                    homepageURL: nil, isUnpacked: true, permissions: [])
+    ] : []
+  }
+
+  static func icon(hue: Double) -> Data? {
+    let image = NSImage(size: NSSize(width: 32, height: 32), flipped: false) { rect in
+      NSColor(calibratedHue: hue, saturation: 0.7, brightness: 0.85, alpha: 1).setFill()
+      NSBezierPath(ovalIn: rect.insetBy(dx: 2, dy: 2)).fill()
+      return true
+    }
+    guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { return nil }
+    return rep.representation(using: .png, properties: [:])
+  }
+
+  public func refresh() async {}
+  public func setEnabled(_ id: String, enabled: Bool) async throws {
+    guard let i = installed.firstIndex(where: { $0.id == id }) else { return }
+    installed[i].isEnabled = enabled
+    onChange?()
+  }
+  public func uninstall(_ id: String) async throws {
+    installed.removeAll { $0.id == id }
+    onChange?()
+  }
+  public func loadUnpacked(at url: URL) async throws -> String {
+    let id = "unpacked.\(url.lastPathComponent)"
+    installed.append(ExtensionInfo(id: id, name: url.lastPathComponent, version: "1.0", description: "Unpacked", isEnabled: true,
+                                   iconPNG: Self.icon(hue: 0.8), hasPopup: false, optionsURL: nil, homepageURL: nil, isUnpacked: true, permissions: []))
+    onChange?()
+    return id
+  }
+  public func actionState(_ id: String, for tab: any BrowserHandle) -> ExtensionActionState? {
+    guard let ext = installed.first(where: { $0.id == id }) else { return nil }
+    return ExtensionActionState(title: ext.name, iconPNG: ext.iconPNG, badgeText: "", badgeBackground: nil, hasPopup: ext.hasPopup, isEnabled: ext.isEnabled)
+  }
+  public func openAction(_ id: String, for tab: any BrowserHandle, presentation: ExtensionPopupPresentation) async throws -> (any BrowserHandle)? {
+    openedActions.append(id)
+    return nil
+  }
+  public var webStoreURL: URL { URL(string: "https://chromewebstore.google.com/")! }
 }

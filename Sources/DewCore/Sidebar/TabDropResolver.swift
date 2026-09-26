@@ -1,0 +1,217 @@
+import Foundation
+
+/// Applies a finished drag, through `BrowserActions`, in one pass.
+///
+/// Multi-drops are applied as a batch that keeps selection order (never reversed at the end of a list); workspace-tile
+/// and "+" drops move ROOTS only (children travel with their parent instead of being flattened) and clear the SOURCE
+/// selection; the "> 3 mini-windows" alert counts roots and its "Open N pages" button works (selection captured before
+/// reset).
+@MainActor
+public enum TabDropResolver {
+  public enum Outcome: Equatable {
+    case reordered
+    case sectionChanged
+    case movedToWorkspace
+    case createdWorkspace
+    case splitScreenToggled
+    case miniWindows(count: Int)
+    case miniWindowConfirmationRequested
+    case cancelled
+  }
+
+  /// Drop on a tab row / "New Page" target (uses the session's projected slot and indent state).
+  @discardableResult
+  public static func dropOnList(_ session: TabDragSession, actions: BrowserActions) -> Outcome {
+    let roots = session.roots
+    var slot = session.draggedPosition
+    for (i, tab) in roots.enumerated() {
+      let sub = session.draggedIsSubTab ?? tab.isSubTab
+      drop(tab, slot: slot, sub: sub, actions: actions, excluded: { session.isSelected($0) })
+      if actions.preferences.orderedLockedTabList { actions.reorderForLockedList(tab, activelyFix: true) }
+      tab.collapseChildren = false
+      // Batch: each following root lands right after the previous one (keeps selection order).
+      if i < roots.count - 1, tab.workspace != nil { slot = DropSlot(tab: tab, above: false) }
+    }
+    return .reordered
+  }
+
+  /// One root's list drop.
+  static func drop(_ tab: BrowserTab, slot: DropSlot?, sub: Bool, actions: BrowserActions, excluded: (BrowserTab) -> Bool = { _ in false }) {
+    guard let slot, var overTab = Optional(slot.tab), let ws = overTab.workspace else {
+      if sub && !tab.isSubTab { actions.makeSubtab(tab, canUndo: false) }
+      if !sub && tab.isSubTab { actions.removeSubtab(tab, canUndo: false) }
+      return
+    }
+    let list = ws.tabList(for: overTab)
+    guard let overIndex = list.firstIndex(of: overTab) else { return }
+
+    if sub {
+      if slot.above {
+        // The visual row above the gap (skipping the dragged tab and its selection — fix fded02b09, generalised).
+        guard let above = list[..<overIndex].last(where: { $0 !== tab && !excluded($0) }) else {
+          if list[safe: overIndex - 1] == nil { actions.moveTab(tab, relativeTo: overTab, isAbove: true) }
+          return
+        }
+        overTab = above
+      }
+      guard overTab !== tab else { return }
+      let realParent = overTab.parent ?? overTab
+      guard realParent !== tab else { return }
+      actions.removeSubtab(tab, canUndo: false)
+      actions.moveTab(tab, relativeTo: overTab, isAbove: false)
+      tab.parent = realParent
+      for child in tab.childTabs { child.parent = realParent }
+    } else {
+      var moveAbove = true
+      if !slot.above || (overTab.isSubTab && !overTab.displayInSideView) {
+        if let next = list.dropFirst(overIndex + 1).first(where: { !$0.isSubTab && $0 !== tab && !excluded($0) }) {
+          overTab = next
+        } else {
+          moveAbove = false
+          if let last = list.dropFirst(overIndex + 1).last(where: { $0 !== tab && !excluded($0) }) { overTab = last }
+        }
+      }
+      actions.removeSubtab(tab, canUndo: false)
+      guard overTab !== tab else { return }
+      actions.moveTab(tab, relativeTo: overTab, isAbove: moveAbove)
+    }
+  }
+
+  /// Drop on an empty section area: toggle shared / side for every root (position unchanged).
+  @discardableResult
+  public static func dropOnSection(_ section: TabListSection, session: TabDragSession, actions: BrowserActions) -> Outcome {
+    for tab in session.roots {
+      if tab.displayInSideView != (section == .side) {
+        actions.toggleTabInSideView(tab)
+      }
+      tab.collapseChildren = false
+    }
+    return .sectionChanged
+  }
+
+  /// Drop on another workspace's tile: move the roots (children travel), stacked undo.
+  @discardableResult
+  public static func dropOnWorkspace(_ target: Workspace, session: TabDragSession, actions: BrowserActions) -> Outcome {
+    guard let source = session.draggingTab.workspace, source !== target else { return .cancelled }
+    for (i, tab) in session.roots.enumerated() {
+      tab.collapseChildren = false
+      actions.moveTab(tab, to: target, stackUndo: i != 0)
+    }
+    source.liveState.selection = []
+    return .movedToWorkspace
+  }
+
+  /// Drop on the "+" workspace button: a new workspace holding the roots (and their children), named for them
+  /// (`BrowserActions.createWorkspace(movingIn:)`).
+  @discardableResult
+  public static func dropOnNewWorkspaceButton(session: TabDragSession, actions: BrowserActions) -> Outcome {
+    let roots = session.roots
+    let source = session.draggingTab.workspace
+    actions.createWorkspace(movingIn: roots)
+    source?.liveState.selection = []
+    if let first = roots.first { actions.goToTab(first, userInitiated: false) }
+    return .createdWorkspace
+  }
+
+  /// Drop on the split-screen target: toggles the dragged tab only.
+  @discardableResult
+  public static func dropOnSplitScreen(session: TabDragSession, actions: BrowserActions) -> Outcome {
+    actions.toggleTabInSideView(session.draggingTab)
+    return .splitScreenToggled
+  }
+
+  /// Released outside the main window → mini-windows (alert when more than 3 roots).
+  @discardableResult
+  public static func dropOutsideWindow(session: TabDragSession, actions: BrowserActions, effects: (any ActionEffects)?) -> Outcome {
+    let roots = session.roots
+    let workspace = session.draggingTab.workspace
+    guard roots.count > 3 else {
+      effects?.openMiniWindows(for: roots)
+      workspace?.liveState.selection = []
+      return .miniWindows(count: roots.count)
+    }
+    let dragged = session.draggingTab
+    effects?.present(confirmation: .init(
+      title: "Open mini-windows",
+      message: "\(roots.count) pages will open in their own mini-window",
+      icon: "pip",
+      buttons: [
+        .init(title: "Open \(roots.count) pages", style: .main) { [weak effects] in
+          effects?.openMiniWindows(for: roots)
+          workspace?.liveState.selection = []
+          effects?.dismissModal()
+        },
+        .init(title: "Open \(dragged.userFacingTitle ?? "dragged page") in mini-window", style: .secondary) { [weak effects] in
+          effects?.openMiniWindows(for: [dragged])
+          workspace?.liveState.selection = []
+          effects?.dismissModal()
+        }
+      ]))
+    return .miniWindowConfirmationRequested
+  }
+}
+
+/// Workspace tile drag: vertical midline rule, no indent; special workspaces excluded.
+@MainActor
+@Observable
+public final class WorkspaceDragSession {
+  public let draggingWorkspace: Workspace
+  public var draggedPosition: (workspace: Workspace, above: Bool)?
+  public var isOutsideWindow = false
+
+  public init(draggingWorkspace ws: Workspace, in library: BrowserLibrary) {
+    self.draggingWorkspace = ws
+    let list = library.workspaces
+    if let i = list.firstIndex(of: ws) {
+      if let below = list.dropFirst(i + 1).first(where: { !$0.isSpecial }) {
+        draggedPosition = (below, true)
+      } else if let above = list.prefix(i).last {
+        draggedPosition = (above, false)
+      }
+    }
+  }
+
+  /// Returns true when a haptic should fire.
+  @discardableResult
+  public func updateVertical(over ws: Workspace, fractionY: Double) -> Bool {
+    guard ws !== draggingWorkspace, !ws.isSpecial else { return false }
+    let above = fractionY < 0.5
+    if let pos = draggedPosition, pos.workspace === ws, pos.above == above { return false }
+    let haptic = draggedPosition.map { $0.workspace === ws || $0.above == above } ?? true
+    draggedPosition = (ws, above)
+    return haptic
+  }
+
+  public func drop(actions: BrowserActions) {
+    guard let (over, above) = draggedPosition else { return }
+    let list = actions.library.workspaces
+    guard let overIndex = list.firstIndex(of: over) else { return }
+    var target = over
+    var moveAbove = true
+    if !above {
+      if let next = list.dropFirst(overIndex + 1).first(where: { $0 !== draggingWorkspace }) {
+        target = next
+      } else {
+        moveAbove = false
+      }
+    }
+    actions.moveWorkspace(draggingWorkspace, relativeTo: target, isAbove: moveAbove)
+  }
+
+  /// Projection of the visible workspace list with the dragged tile at its slot.
+  public func projected(_ visible: [Workspace]) -> [Workspace] {
+    var out: [Workspace] = []
+    for ws in visible where ws !== draggingWorkspace {
+      if let pos = draggedPosition, pos.workspace === ws {
+        out += pos.above ? [draggingWorkspace, ws] : [ws, draggingWorkspace]
+      } else {
+        out.append(ws)
+      }
+    }
+    if !out.contains(draggingWorkspace) {
+      let specialsStart = out.firstIndex(where: \.isSpecial) ?? out.count
+      out.insert(draggingWorkspace, at: specialsStart)
+    }
+    return out
+  }
+}

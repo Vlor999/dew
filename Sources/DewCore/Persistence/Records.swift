@@ -1,0 +1,339 @@
+import Foundation
+import GRDB
+
+/// Row types (Sendable value snapshots of the model, written by the write-behind actor).
+
+public struct WorkspaceRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "workspace"
+  public var id: String
+  public var sortKey: Double
+  public var title: String?
+  public var icon: String?
+  public var iconURL: String?
+  public var isPrivate: Bool
+  public var autoClosing: Bool
+  public var archivedAt: Date?
+  public var showBadge: Bool
+  public var pinnedExtensionIds: String?
+  public var activeExtensionIds: String?
+  public var primaryTabId: String?
+  public var secondaryTabId: String?
+  public var createdAt: Date
+}
+
+/// A workspace's folder (`PageFolder`). A folder shows where its pages are; `sortKey` keeps the workspace's list of them
+/// in its order.
+public struct FolderRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "folder"
+  public var id: String
+  public var workspaceId: String
+  public var sortKey: Double
+  public var name: String
+  public var icon: String?
+  public var collapsed: Bool
+  /// `FolderAnchor`: where it shows while it has no pages.
+  public var anchorBefore: String?
+  public var anchorAfter: String?
+
+  public init(id: String, workspaceId: String, sortKey: Double, name: String, icon: String? = nil, collapsed: Bool = false,
+              anchorBefore: String? = nil, anchorAfter: String? = nil) {
+    self.id = id; self.workspaceId = workspaceId; self.sortKey = sortKey; self.name = name; self.icon = icon; self.collapsed = collapsed
+    self.anchorBefore = anchorBefore; self.anchorAfter = anchorAfter
+  }
+}
+
+/// A folder's divider (`PageDivider`), in its folder's order (`sortKey`).
+public struct DividerRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "divider"
+  public var id: String
+  public var folderId: String
+  public var sortKey: Double
+  public var name: String
+  public var icon: String?
+  public var collapsed: Bool
+  public var anchorBefore: String?
+  public var anchorAfter: String?
+
+  public init(id: String, folderId: String, sortKey: Double, name: String, icon: String? = nil, collapsed: Bool = false,
+              anchorBefore: String? = nil, anchorAfter: String? = nil) {
+    self.id = id; self.folderId = folderId; self.sortKey = sortKey; self.name = name; self.icon = icon; self.collapsed = collapsed
+    self.anchorBefore = anchorBefore; self.anchorAfter = anchorAfter
+  }
+}
+
+public struct TabRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "tab"
+  public var id: String
+  public var workspaceId: String
+  public var sortKey: Double
+  public var parentId: String?
+  public var url: String?
+  public var title: String?
+  public var overriddenTitle: String?
+  public var faviconURL: String?
+  public var displayInSideView: Bool
+  public var locked: Bool
+  public var lockedURL: String?
+  public var collapseChildren: Bool
+  public var lastAccessed: Date?
+  public var createdAt: Date
+}
+
+/// A profile (`BrowserProfile`), Personal's included, in order (`sortKey`).
+public struct ProfileRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "profile"
+  public var id: String
+  public var sortKey: Double
+  public var name: String
+  /// `ProfileColor`'s raw value.
+  public var color: String
+  public var createdAt: Date
+  /// `BrowserProfile.sites` (JSON array; nil: none).
+  public var sites: String?
+}
+
+/// A deleted profile's id (`BrowserLibrary.deletedProfileIDs`): it never comes back.
+public struct DeletedProfileRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "deletedProfile"
+  public var id: String
+}
+
+/// An "always open in" rule (`LinkRule`), in the list's order (`sortKey`).
+public struct LinkRuleRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "linkRule"
+  public var id: String
+  public var sortKey: Double
+  /// `LinkRule.Match`'s raw value.
+  public var match: String
+  public var text: String
+  public var workspaceId: String
+}
+
+/// A setting the library keeps (`SettingKey`): its value as JSON.
+public struct SettingRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "setting"
+  public var key: String
+  public var value: String?
+}
+
+/// The settings the library keeps in `setting` (the Mac's own state is in `appState`).
+public enum SettingKey {
+  public static let defaultProfileId = "defaultProfileId"
+  public static let linkPreviewMode = "linkPreviewMode"
+  public static let globalPinnedExtensionIds = "globalPinnedExtensionIds"
+  public static let all = [defaultProfileId, linkPreviewMode, globalPinnedExtensionIds]
+}
+
+public struct AppStateRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "appState"
+  public var key: String
+  public var value: String?
+}
+
+/// A site's settings (`PagePreference`), keyed by its normalized host (`SiteRecord.defaultHost` for the default row).
+/// Values by name (`SiteRecord.Value`), nil: the default's.
+public struct SiteRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "site"
+  /// The default row's key.
+  public static let defaultHost = ""
+  public var host: String
+  public var camera: String?
+  public var microphone: String?
+  public var location: String?
+  public var notifications: String?
+  public var autoPlay: String?
+  /// "on" / "off".
+  public var adBlock: String?
+  public var popOuts: String?
+  public var zoomFactor: Double?
+  public var userAgent: String?
+  public var openIn: String?
+}
+
+extension SiteRecord {
+  public static let on = "on"
+  public static let off = "off"
+
+  /// A row's key: its host without "www.", lowercased; the default row's is `defaultHost`.
+  public static func key(for host: String?) -> String {
+    guard let host = PagePreference.normalizedHost(host)?.lowercased(), !host.isEmpty else { return defaultHost }
+    return host
+  }
+}
+
+extension PagePreference.Permission {
+  /// As stored (`SiteRecord`).
+  public var storageName: String {
+    switch self {
+    case .deny: "deny"
+    case .always: "always"
+    case .ask: "ask"
+    case .denyWithSound: "denyWithSound"
+    }
+  }
+
+  public init?(storageName: String?) {
+    guard let match = Self.allCases.first(where: { $0.storageName == storageName }) else { return nil }
+    self = match
+  }
+}
+
+public struct HistoryItemRecord: Codable, Sendable, Equatable, FetchableRecord, MutablePersistableRecord {
+  public static let databaseTableName = "historyItem"
+  public var id: Int64?
+  public var url: String
+  public var title: String?
+  public var overriddenTitle: String?
+  public var faviconURL: String?
+  public var visitCountScore: Double
+  public var visitCount: Int
+  public var lastVisitAt: Date?
+
+  public mutating func didInsert(_ inserted: InsertionSuccess) { id = inserted.rowID }
+}
+
+public struct HistoryVisitRecord: Codable, Sendable, Equatable, FetchableRecord, MutablePersistableRecord {
+  public static let databaseTableName = "historyVisit"
+  public var id: Int64?
+  public var itemId: Int64
+  public var visitedAt: Date
+  public var title: String?
+  public var score: Double
+  public var workspaceId: String?
+  public var tabId: String?
+  /// The visit's own id, the same on every Mac (rows are numbered on each Mac).
+  public var uuid: String = UUID().uuidString
+
+  public mutating func didInsert(_ inserted: InsertionSuccess) { id = inserted.rowID }
+}
+
+public struct HistoryItemTagRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "historyItemTag"
+  public var itemId: Int64
+  public var tagId: String
+}
+
+/// One coalesced write (produced on the main actor from the change log, applied off-main): the rows of the items that
+/// changed, and the ids of the ones that went.
+public struct ChangeBatch: Sendable, Equatable {
+  public var upsertWorkspaces: [WorkspaceRecord] = []
+  public var deleteWorkspaceIds: [String] = []
+  public var upsertTabs: [TabRecord] = []
+  public var deleteTabIds: [String] = []
+  public var upsertFolders: [FolderRecord] = []
+  public var deleteFolderIds: [String] = []
+  public var upsertDividers: [DividerRecord] = []
+  public var deleteDividerIds: [String] = []
+  public var upsertApplets: [AppletRecord] = []
+  public var deleteAppletIds: [String] = []
+  public var upsertProfiles: [ProfileRecord] = []
+  public var deleteProfileIds: [String] = []
+  public var deletedProfiles: [DeletedProfileRecord] = []
+  public var upsertSites: [SiteRecord] = []
+  public var deleteSiteHosts: [String] = []
+  public var upsertLinkRules: [LinkRuleRecord] = []
+  public var deleteLinkRuleIds: [String] = []
+  public var settings: [SettingRecord] = []
+  public var appState: [AppStateRecord] = []
+  /// When non-nil, replaces every row the library holds besides the workspaces' (`ModelChangeLog.touchLibrary`).
+  public var libraryRows: LibraryRows?
+  /// Live sync's state that changed with these items (`LiveSyncLedger`).
+  public var live: LiveStateWrites?
+
+  public struct LibraryRows: Sendable, Equatable {
+    public var applets: [AppletRecord]
+    public var profiles: [ProfileRecord]
+    public var deletedProfiles: [DeletedProfileRecord]
+    public var sites: [SiteRecord]
+    public var linkRules: [LinkRuleRecord]
+    public var settings: [SettingRecord]
+
+    public func replace(_ db: Database) throws {
+      _ = try AppletRecord.deleteAll(db)
+      _ = try ProfileRecord.deleteAll(db)
+      _ = try DeletedProfileRecord.deleteAll(db)
+      _ = try SiteRecord.deleteAll(db)
+      _ = try LinkRuleRecord.deleteAll(db)
+      _ = try SettingRecord.deleteAll(db)
+      for row in applets { try row.insert(db) }
+      for row in profiles { try row.insert(db) }
+      for row in deletedProfiles { try row.insert(db) }
+      for row in sites { try row.insert(db) }
+      for row in linkRules { try row.insert(db) }
+      for row in settings { try row.insert(db) }
+    }
+  }
+
+  public init() {}
+  public var isEmpty: Bool { self == ChangeBatch() }
+
+  /// Applies the batch in one transaction (deletes first so cascades never remove re-homed rows; a workspace's folders
+  /// go with it, a folder's dividers with it).
+  public func apply(_ db: Database) throws {
+    for id in deleteWorkspaceIds { _ = try WorkspaceRecord.deleteOne(db, key: id) }
+    for id in deleteTabIds { _ = try TabRecord.deleteOne(db, key: id) }
+    for id in deleteFolderIds { _ = try FolderRecord.deleteOne(db, key: id) }
+    for id in deleteDividerIds { _ = try DividerRecord.deleteOne(db, key: id) }
+    for id in deleteAppletIds { _ = try AppletRecord.deleteOne(db, key: id) }
+    for id in deleteProfileIds { _ = try ProfileRecord.deleteOne(db, key: id) }
+    for host in deleteSiteHosts { _ = try SiteRecord.deleteOne(db, key: host) }
+    for id in deleteLinkRuleIds { _ = try LinkRuleRecord.deleteOne(db, key: id) }
+    for ws in upsertWorkspaces { try ws.upsert(db) }
+    for tab in upsertTabs { try tab.upsert(db) }
+    for folder in upsertFolders { try folder.upsert(db) }
+    for divider in upsertDividers { try divider.upsert(db) }
+    for applet in upsertApplets { try applet.upsert(db) }
+    for profile in upsertProfiles { try profile.upsert(db) }
+    for profile in deletedProfiles { try profile.upsert(db) }
+    for site in upsertSites { try site.upsert(db) }
+    for rule in upsertLinkRules { try rule.upsert(db) }
+    for setting in settings { try setting.upsert(db) }
+    for s in appState { try s.upsert(db) }
+    try libraryRows?.replace(db)
+    try live?.apply(db)
+  }
+}
+
+/// This Mac's own state, kept in `appState` (the library's settings are in `setting`, `SettingKey`).
+public enum AppStateKey {
+  public static let currentWorkspaceId = "currentWorkspaceId"
+  public static let legacyImportMarker = "legacyImport.sourceStoreUUID"
+  public static let didSeedDefaultWorkspace = "didSeedDefaultWorkspace"
+}
+
+/// An applet (`BrowserLibrary.applets(in:)`): applets belong to no workspace, so they have no `tab` row. In its set's
+/// order (`sortKey`).
+public struct AppletRecord: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
+  public static let databaseTableName = "applet"
+  public var id: String
+  /// `AppletScope.storageKey`: nil for the shared set, else the id of the profile whose set it is in.
+  public var scope: String?
+  public var sortKey: Double
+  public var url: String?
+  public var title: String?
+  public var overriddenTitle: String?
+  public var faviconURL: String?
+  public var lastAccessed: Date?
+  public var createdAt: Date
+  /// `AppletOrigin`: the workspace it was pinned from and the page it followed there; a subpage's parent and the subpage
+  /// it followed.
+  public var originWorkspaceId: String?
+  public var originPreviousTabId: String?
+  public var originParentTabId: String?
+  public var originPreviousSiblingId: String?
+  /// A pinned page keeps its lock (and locked URL) for when it's unpinned.
+  public var locked: Bool
+  public var lockedURL: String?
+  public var dewAgentReport: String?
+
+  public init(id: String, scope: String? = nil, sortKey: Double = 0, url: String?, title: String?, overriddenTitle: String? = nil,
+              faviconURL: String? = nil, lastAccessed: Date? = nil, createdAt: Date, originWorkspaceId: String? = nil,
+              originPreviousTabId: String? = nil, originParentTabId: String? = nil, originPreviousSiblingId: String? = nil,
+              locked: Bool = false, lockedURL: String? = nil, dewAgentReport: String? = nil) {
+    self.id = id; self.scope = scope; self.sortKey = sortKey; self.url = url; self.title = title; self.overriddenTitle = overriddenTitle
+    self.faviconURL = faviconURL; self.lastAccessed = lastAccessed; self.createdAt = createdAt
+    self.originWorkspaceId = originWorkspaceId; self.originPreviousTabId = originPreviousTabId
+    self.originParentTabId = originParentTabId; self.originPreviousSiblingId = originPreviousSiblingId
+    self.locked = locked; self.lockedURL = lockedURL; self.dewAgentReport = dewAgentReport
+  }
+}

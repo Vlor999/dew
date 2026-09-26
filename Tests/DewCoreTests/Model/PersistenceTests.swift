@@ -1,0 +1,215 @@
+import GRDB
+import XCTest
+@testable import DewCore
+
+@MainActor
+final class SessionStoreTests: XCTestCase {
+  private func makeStore() throws -> (SessionStore, BrowserLibrary, AppDatabase) {
+    let db = try AppDatabase.inMemory()
+    let library = BrowserLibrary()
+    let store = SessionStore(database: db, library: library)
+    store.startAutosave()
+    return (store, library, db)
+  }
+
+  func testRoundTripRestoresOrderTreeAndPointers() async throws {
+    let (store, library, db) = try makeStore()
+    let work = Fixture.workspace("Work", in: library)
+    work.icon = "💼"
+    let home = Fixture.workspace("Home", in: library)
+    home.separateCookies = true
+    let a = Fixture.tab("https://a.com", in: work)
+    let a1 = Fixture.tab("https://a.com/1", in: work, parent: a)
+    let b = Fixture.tab("https://b.com", in: work)
+    b.displayInSideView = true
+    b.locked = true
+    b.lockedURL = URL(string: "https://b.com")
+    work.primaryTab = a1
+    work.secondaryTab = b
+    library.currentWorkspace = home
+    await store.waitForWrites()
+
+    let restored = try SessionStore.loadLibrary(from: db)
+    XCTAssertEqual(restored.workspaces.map(\.title), ["Work", "Home"])
+    XCTAssertEqual(restored.currentWorkspace?.id, home.id)
+    let rw = try XCTUnwrap(restored.workspace(withID: work.id))
+    XCTAssertEqual(rw.icon, "💼")
+    XCTAssertEqual(rw.tabs.map(\.id), [a.id, a1.id, b.id])
+    XCTAssertEqual(rw.tabs[1].parent?.id, a.id)
+    XCTAssertEqual(rw.primaryTab?.id, a1.id)
+    XCTAssertEqual(rw.secondaryTab?.id, b.id)
+    XCTAssertTrue(rw.tabs[2].displayInSideView)
+    XCTAssertTrue(rw.tabs[2].locked)
+    XCTAssertEqual(restored.workspace(withID: home.id)?.profileKind, .isolated(id: home.id.uuidString))
+  }
+
+  func testMoveWritesOneRowPlusChildren() async throws {
+    let (store, library, _) = try makeStore()
+    let ws = Fixture.workspace("W", in: library)
+    let tabs = (0..<50).map { Fixture.tab("https://t\($0).com", in: ws) }
+    let child = Fixture.tab("https://child.com", in: ws, parent: tabs[40])
+    ws.removeFromTabs(child); ws.insertIntoTabs(child, at: 41)
+    await store.waitForWrites()
+
+    let moves = try XCTUnwrap(MoveTabUseCase.plan(moving: tabs[40], relativeTo: tabs[2], isAbove: true, in: ws))
+    for m in moves { ws.removeFromTabs(m.tab); ws.insertIntoTabs(m.tab, at: m.toIndex) }
+    let batch = store.makeBatch()
+    XCTAssertEqual(Set(batch.upsertTabs.map(\.id)), [tabs[40].id.uuidString, child.id.uuidString])
+    XCTAssertTrue(batch.deleteTabIds.isEmpty)
+  }
+
+  func testRemovingTabDeletesRowAndUndoReinserts() async throws {
+    let (store, library, db) = try makeStore()
+    let ws = Fixture.workspace("W", in: library)
+    let a = Fixture.tab("https://a.com", in: ws)
+    let b = Fixture.tab("https://b.com", in: ws)
+    await store.waitForWrites()
+    b.liveState.pendingDeletion = true
+    ws.removeFromTabs(b)
+    await store.waitForWrites()
+    let rowCount = try await db.writer.read { try TabRecord.fetchCount($0) }
+    XCTAssertEqual(rowCount, 1)
+    b.liveState.pendingDeletion = false
+    ws.insertIntoTabs(b, at: 1)
+    await store.waitForWrites()
+    let restored = try SessionStore.loadLibrary(from: db)
+    XCTAssertEqual(restored.workspaces[0].tabs.map(\.id), [a.id, b.id])
+  }
+
+  func testDeletingWorkspaceCascadesAndMovingTabOutSurvives() async throws {
+    let (store, library, db) = try makeStore()
+    let w1 = Fixture.workspace("W1", in: library)
+    let w2 = Fixture.workspace("W2", in: library)
+    let keep = Fixture.tab("https://keep.com", in: w1)
+    _ = Fixture.tab("https://gone.com", in: w1)
+    await store.waitForWrites()
+    w2.addToTabs(keep)
+    library.removeFromWorkspaces(w1)
+    await store.waitForWrites()
+    let restored = try SessionStore.loadLibrary(from: db)
+    XCTAssertEqual(restored.workspaces.map(\.title), ["W2"])
+    XCTAssertEqual(restored.workspaces[0].tabs.map(\.id), [keep.id])
+  }
+
+  func testArchivedWorkspacesRestoreIntoArchivedList() async throws {
+    let (store, library, db) = try makeStore()
+    let a = Fixture.workspace("A", in: library)
+    Fixture.workspace("B", in: library)
+    WorkspaceArchivalUseCase.archive(a, in: library)
+    await store.waitForWrites()
+    let restored = try SessionStore.loadLibrary(from: db)
+    XCTAssertEqual(restored.workspaces.map(\.title), ["B"])
+    XCTAssertEqual(restored.archivedWorkspaces.map(\.title), ["A"])
+  }
+
+  func testTreeRepairFlattensAndDetaches() {
+    let library = Fixture.library()
+    let ws = Fixture.workspace("W", in: library)
+    let a = BrowserTab(url: nil), b = BrowserTab(url: nil), c = BrowserTab(url: nil), d = BrowserTab(url: nil)
+    // b → a (ok), c → b (grandchild → flattened to a), d → a but after a side-area switch
+    d.displayInSideView = true
+    let parents: [BrowserTab: BrowserTab] = [b: a, c: b, d: a]
+    TabTreeRepair.link([a, b, c, d], parentID: { parents[$0] })
+    ws.restoreTabs([a, b, c, d])
+    XCTAssertTrue(b.parent === a)
+    XCTAssertTrue(c.parent === a)
+    XCTAssertNil(d.parent, "child in a different area than its parent is detached")
+  }
+
+  func testPagePreferencesPersist() async throws {
+    let (store, library, db) = try makeStore()
+    let p = PagePreference(host: "meet.google.com")
+    p.camera = .always
+    p.popOutSetting = .off
+    p.zoomFactor = 1.25
+    library.addPagePreference(p)
+    await store.waitForWrites()
+    let restored = try SessionStore.loadLibrary(from: db)
+    let r = try XCTUnwrap(restored.pagePreference(for: URL(string: "https://www.meet.google.com/x")))
+    XCTAssertEqual(r.camera, .always)
+    XCTAssertEqual(r.popOutSetting, .off)
+    XCTAssertEqual(r.zoomFactor, 1.25)
+    XCTAssertEqual(restored.defaultPagePreference.autoPlay, .always)
+  }
+}
+
+final class HistoryStoreTests: XCTestCase {
+  private func makeStore() throws -> (HistoryStore, AppDatabase) {
+    let db = try AppDatabase.inMemory()
+    return (HistoryStore(database: db), db)
+  }
+
+  // Adding to history
+  func testNewUrl_createsItemWithVisitScore() async throws {
+    let (store, _) = try makeStore()
+    let url = URL(string: "https://a.com")!
+    let result = try await store.recordVisit(.init(url: url, title: "T"))
+    XCTAssertEqual(result?.item.url, url.absoluteString)
+    XCTAssertEqual(result?.item.visitCountScore, AddToHistoryUseCase.visitScore)
+    XCTAssertNotNil(result?.item.id)
+    let count = try await store.itemCount()
+    XCTAssertEqual(count, 1)
+  }
+
+  func testRepeatVisitToSameUrl_dedupesAndAccumulatesScore() async throws {
+    let (store, _) = try makeStore()
+    let url = URL(string: "https://a.com")!
+    let first = try await store.recordVisit(.init(url: url, title: "T"))
+    let second = try await store.recordVisit(.init(url: url, title: "T"))
+    XCTAssertEqual(first?.item.id, second?.item.id)
+    XCTAssertEqual(second?.item.visitCountScore, AddToHistoryUseCase.visitScore * 2)
+    let count = try await store.itemCount()
+    XCTAssertEqual(count, 1)
+  }
+
+  func testExistingItem_accumulatesOntoItsScore() async throws {
+    let (store, db) = try makeStore()
+    let url = URL(string: "https://a.com")!
+    try await db.writer.write { db in
+      var item = HistoryItemRecord(id: nil, url: url.absoluteString, title: nil, overriddenTitle: nil, faviconURL: nil, visitCountScore: 50, visitCount: 0, lastVisitAt: nil)
+      try item.insert(db)
+    }
+    let result = try await store.recordVisit(.init(url: url, title: "T"))
+    XCTAssertEqual(result?.item.visitCountScore, 50 + AddToHistoryUseCase.visitScore)
+  }
+
+  func testVisit_isLinkedToItemAndTab() async throws {
+    let (store, _) = try makeStore()
+    let url = URL(string: "https://a.com")!
+    let tabID = UUID(), wsID = UUID()
+    try await store.recordVisit(.init(url: url, title: "Page", workspaceId: wsID, tabId: tabID))
+    let visits = try await store.visits(for: url)
+    XCTAssertEqual(visits.last?.title, "Page")
+    XCTAssertEqual(visits.last?.tabId, tabID.uuidString)
+    XCTAssertEqual(visits.last?.workspaceId, wsID.uuidString)
+  }
+
+  func testInternalURLsAreNotRecorded() async throws {
+    let (store, _) = try makeStore()
+    let r = try await store.recordVisit(.init(url: BrowserTab.newPageURL, title: "New Page"))
+    XCTAssertNil(r)
+  }
+
+  func testFullTextSearchRanksFrecentFirst() async throws {
+    let (store, _) = try makeStore()
+    let now = Date()
+    try await store.recordVisit(.init(url: URL(string: "https://swift.org/documentation")!, title: "Swift Documentation", visitTime: now))
+    for _ in 0..<5 { try await store.recordVisit(.init(url: URL(string: "https://www.swift.org")!, title: "Swift.org", visitTime: now)) }
+    try await store.recordVisit(.init(url: URL(string: "https://kotlinlang.org")!, title: "Kotlin", visitTime: now))
+    let results = try await store.search("swi", now: now)
+    XCTAssertEqual(results.count, 2)
+    XCTAssertEqual(results.first?.url.host(), "www.swift.org")
+    let empty = try await store.search("zzzz", now: now)
+    XCTAssertTrue(empty.isEmpty)
+  }
+
+  /// Clear history takes every page (it kept tagged ones until tags became shelves).
+  func testClearTakesEveryPage() async throws {
+    let (store, _) = try makeStore()
+    try await store.recordVisit(.init(url: URL(string: "https://a.com")!, title: "A"))
+    try await store.recordVisit(.init(url: URL(string: "https://b.com")!, title: "B"))
+    try await store.clear()
+    let count = try await store.itemCount()
+    XCTAssertEqual(count, 0)
+  }
+}

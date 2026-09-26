@@ -1,0 +1,124 @@
+import Foundation
+import Observation
+
+/// Where the dragged page would land: next to `tab`, above or below it (the projection anchor).
+public struct DropSlot: Equatable {
+  public var tab: BrowserTab
+  public var above: Bool
+  public init(tab: BrowserTab, above: Bool) { self.tab = tab; self.above = above }
+  public static func == (a: DropSlot, b: DropSlot) -> Bool { a.tab === b.tab && a.above == b.above }
+}
+
+/// Non-row drop targets.
+public enum SidebarDropTarget: Hashable {
+  case emptyArea(TabListSection)
+  case sectionHeader(TabListSection)
+  case createPage(TabListSection)
+  case workspace(UUID)
+  case newWorkspaceButton
+  case splitScreen(toSide: Bool)
+}
+
+/// State of an in-progress tab drag, as a projection model.
+/// The model is NOT mutated during the drag; the list renders a projection from this state and the
+/// drop is resolved once on mouse-up (`TabDropResolver`).
+@MainActor
+@Observable
+public final class TabDragSession {
+  public let draggingTab: BrowserTab
+  /// Dragged tab first, then its children, plus the multi-selection (and their children).
+  public private(set) var selectedTabs: [BrowserTab]
+  @ObservationIgnored public private(set) var selectedSet: Set<ObjectIdentifier>
+  public var draggedPosition: DropSlot?
+  public var draggedIsSubTab: Bool?
+  public var isOutsideWindow = false
+  public var hoveredTarget: SidebarDropTarget?
+  /// The side panel was closed at drag start and opened in hover mode (restored at the end).
+  public var openedSplitScreenForDrag = false
+
+  public init(draggingTab tab: BrowserTab) {
+    self.draggingTab = tab
+    var selected: [BrowserTab] = [tab]
+    func add(_ t: BrowserTab) { if !selected.contains(t) { selected.append(t) } }
+    for child in tab.childTabs where !child.liveState.pendingDeletion { add(child) }
+    if let ws = tab.workspace, ws.isSelectMode {
+      selected = [tab]
+      for s in ws.liveState.selection {
+        add(s)
+        for child in s.childTabs where !child.liveState.pendingDeletion { add(child) }
+      }
+    }
+    self.selectedTabs = selected
+    self.selectedSet = Set(selected.map(ObjectIdentifier.init))
+
+    // Initial slot: the first non-selected tab below (above: true), else the last one above (above: false),
+    // so nothing jumps at pick-up.
+    if let list = tab.workspace?.tabList(for: tab), let i = list.firstIndex(of: tab) {
+      if let below = list.dropFirst(i + 1).first(where: { !selectedSet.contains(ObjectIdentifier($0)) }) {
+        draggedPosition = DropSlot(tab: below, above: true)
+      } else if let above = list.prefix(i).last(where: { !selectedSet.contains(ObjectIdentifier($0)) }) {
+        draggedPosition = DropSlot(tab: above, above: false)
+      }
+    }
+  }
+
+  public func isSelected(_ tab: BrowserTab) -> Bool { selectedSet.contains(ObjectIdentifier(tab)) }
+
+  /// Roots of the selection (tabs whose parent is not also selected), dragged tab first.
+  public var roots: [BrowserTab] {
+    selectedTabs.filter { tab in tab.parent.map { !isSelected($0) } ?? true }
+  }
+
+  // MARK: Rules
+
+  /// Vertical rule over row `tab`: upper half → above, lower half → below. Rows in the selection are
+  /// ignored. Returns true when a haptic `.alignment` should fire (slot changed, but not when merely
+  /// crossing the same visual gap: "below A" → "above B").
+  @discardableResult
+  public func updateVertical(over tab: BrowserTab, fractionY: Double) -> Bool {
+    guard !isSelected(tab) else { return false }
+    let above = fractionY < 0.5
+    let new = DropSlot(tab: tab, above: above)
+    guard draggedPosition != new else { return false }
+    let haptic = draggedPosition.map { $0.tab === tab || $0.above == above } ?? true
+    draggedPosition = new
+    hoveredTarget = nil
+    return haptic
+  }
+
+  /// Horizontal rule over any row (including the placeholder): x < 45 % → top level, x > 55 % → sub-page,
+  /// 45–55 % keeps the previous value. Indenting is not allowed at the very top slot of a section.
+  @discardableResult
+  public func updateHorizontal(fractionX: Double) -> Bool {
+    var subtabAllowed = true
+    if let pos = draggedPosition, pos.above, let list = pos.tab.workspace?.tabList(for: pos.tab) {
+      let filtered = list.filter { !isSelected($0) }
+      if filtered.firstIndex(of: pos.tab) == 0 { subtabAllowed = false }
+    }
+    if fractionX < 0.45 || !subtabAllowed {
+      if draggedIsSubTab != false { draggedIsSubTab = false; return true }
+    } else if fractionX > 0.55 {
+      if draggedIsSubTab != true { draggedIsSubTab = true; return true }
+    }
+    return false
+  }
+
+  /// Entering the "New Page" drop target: slot = below the last non-selected tab of that list.
+  public func enterCreatePage(section: TabListSection, in workspace: Workspace) {
+    let list: [BrowserTab]
+    switch section {
+    case .main: list = workspace.primaryTabs
+    case .side: list = workspace.secondaryTabs
+    }
+    if let last = list.last(where: { !isSelected($0) }) {
+      draggedPosition = DropSlot(tab: last, above: false)
+    }
+    hoveredTarget = .createPage(section)
+  }
+
+  /// Entering a split-screen target clears the slot (dropping there must not also reorder).
+  public func enterSplitScreenTarget(toSide: Bool) {
+    draggedPosition = nil
+    hoveredTarget = .splitScreen(toSide: toSide)
+  }
+}

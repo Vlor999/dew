@@ -1,0 +1,238 @@
+import Foundation
+import Observation
+
+/// A workspace ("space") in the sidebar: one ordered tab list (the single source of order for the
+/// Shared / Main / Side sections, which are filters over it), active tab pointers and settings.
+///
+/// The API follows a Core Data entity's (`tabsArray`, `insertIntoTabs(_:at:)`, `primaryTabs`, …).
+@MainActor
+@Observable
+public final class Workspace: Identifiable, Hashable, CustomStringConvertible {
+  public nonisolated static let sharedWithMeWorkspaceId = UUID(uuidString: "7CE2513D-2C5F-4A49-977C-5FB1382DCEA4")!
+  /// Quick: one inbox, the same id on every Mac. A new id, not SigmaOS's
+  /// (`EA18D4ED…`), which SigmaOS left on an ordinary workspace when it took Quick out.
+  public nonisolated static let quickWorkspaceId = UUID(uuidString: "B26731CF-5384-4C99-8ECB-2DCA3EB04A01")!
+  /// Quick's name and icon, the same on every Mac.
+  public nonisolated static let quickTitle = "Quick"
+  public nonisolated static let quickIcon = "⚡️"
+
+  public nonisolated let id: UUID
+
+  // MARK: Persisted
+  public var title: String? { didSet { if oldValue != title { touch() } } }
+  /// Emoji or SF Symbol name.
+  public var icon: String? { didSet { if oldValue != icon { touch() } } }
+  /// Local file URL (or remote URL) of a custom icon image.
+  public var iconURL: URL? { didSet { if oldValue != iconURL { touch() } } }
+  public var isPrivate: Bool = false { didSet { if oldValue != isPrivate { touch() } } }
+  public var separateCookies: Bool = false { didSet { if oldValue != separateCookies { touch() } } }
+  /// An incognito workspace that closes once its last page goes (made by ⇧W and the like; a user edit keeps it). Stored and
+  /// synced as `autoClosing`, the name it had when quick workspaces closed too; only an incognito one has it (Quick
+  /// is one inbox that stays).
+  public var closesWhenEmpty: Bool = false { didSet { if oldValue != closesWhenEmpty { touch() } } }
+  public var archivedTimestamp: Date? { didSet { if oldValue != archivedTimestamp { touch() } } }
+  public var showBadge: Bool = false { didSet { if oldValue != showBadge { touch() } } }
+  public var pinnedExtensionIds: [String] = [] { didSet { if oldValue != pinnedExtensionIds { touch() } } }
+  public var activeExtensionIds: [String] = [] { didSet { if oldValue != activeExtensionIds { touch() } } }
+  public var createdAt: Date
+
+  /// Current main-pane page.
+  public var primaryTab: BrowserTab? { didSet { if oldValue !== primaryTab { touch() } } }
+  /// Current side-pane (split screen) page.
+  public var secondaryTab: BrowserTab? { didSet { if oldValue !== secondaryTab { touch() } } }
+
+  /// The ordered pages. Mutate only through `insertIntoTabs` / `removeFromTabs` / `addToTabs`.
+  public private(set) var tabs: [BrowserTab] = []
+
+  @ObservationIgnored public internal(set) weak var library: BrowserLibrary?
+  @ObservationIgnored public internal(set) var sortKey: Double = 0
+
+  public let liveState = WorkspaceLiveState()
+
+  public init(id: UUID = UUID(), title: String? = nil, icon: String? = nil, createdAt: Date = Date()) {
+    self.id = id
+    self.title = title
+    self.icon = icon
+    self.createdAt = createdAt
+  }
+
+  public nonisolated static func == (lhs: Workspace, rhs: Workspace) -> Bool { lhs === rhs }
+  public nonisolated func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
+  public nonisolated var description: String { "Workspace(\(id.uuidString.prefix(8)))" }
+
+  func touch() { library?.changeLog.touch(self) }
+
+  // MARK: Ordered tabs
+
+  public var tabsArray: [BrowserTab] { tabs }
+
+  public func addToTabs(_ tab: BrowserTab) {
+    insertIntoTabs(tab, at: tabs.count)
+  }
+
+  public func removeFromTabs(_ tab: BrowserTab) {
+    guard let index = tabs.firstIndex(of: tab) else { return }
+    tabs.remove(at: index)
+    library?.changeLog.touch(tab)
+    if tab.workspace === self { tab._setWorkspace(nil) }
+  }
+
+  /// Inserts (or moves, if already present) `tab` at `index` (clamped to `0...count`).
+  public func insertIntoTabs(_ tab: BrowserTab, at index: Int) {
+    if let existing = tabs.firstIndex(of: tab) { tabs.remove(at: existing) }
+    if let other = tab.workspace, other !== self { other.removeFromTabs(tab) }
+    let i = min(max(0, index), tabs.count)
+    tabs.insert(tab, at: i)
+    tab._setWorkspace(self)
+    assignSortKey(at: i)
+    library?.changeLog.touch(tab)
+  }
+
+  public func insertIntoTabs(_ newTabs: [BrowserTab], at index: Int) {
+    for (offset, tab) in newTabs.enumerated() { insertIntoTabs(tab, at: index + offset) }
+  }
+
+  /// Replaces the whole list without recording changes (session restore / import). Keys are taken as-is.
+  public func restoreTabs(_ restored: [BrowserTab]) {
+    tabs = restored
+    for tab in restored { tab._setWorkspace(self) }
+  }
+
+  private func assignSortKey(at i: Int) {
+    let lower = i > 0 ? tabs[i - 1].sortKey : nil
+    let upper = i + 1 < tabs.count ? tabs[i + 1].sortKey : nil
+    if let key = SortKey.between(lower, upper) {
+      tabs[i].sortKey = key
+    } else {
+      for (tab, key) in zip(tabs, SortKey.spaced(count: tabs.count)) {
+        tab.sortKey = key
+        library?.changeLog.touch(tab)
+      }
+    }
+  }
+
+  // MARK: Sections (filters over `tabs`, keeping its order)
+
+  public var primaryTabs: [BrowserTab] { tabs.filter { !$0.displayInSideView } }
+  public var secondaryTabs: [BrowserTab] { tabs.filter { $0.displayInSideView } }
+
+  public func tabList(for tab: BrowserTab) -> [BrowserTab] {
+    tab.displayInSideView ? secondaryTabs : primaryTabs
+  }
+
+  public func section(of tab: BrowserTab) -> TabListSection {
+    tab.displayInSideView ? .side : .main
+  }
+
+  // MARK: Derived
+
+  public var isSharedWithMe: Bool { id == Workspace.sharedWithMeWorkspaceId }
+  public var isQuick: Bool { id == Workspace.quickWorkspaceId }
+  /// One of Dew's own workspaces, not the person's to rename, archive or reorder: Shared with me and Quick.
+  public var isSpecial: Bool { isSharedWithMe || isQuick }
+  /// Where it goes among the workspaces: the person's (0), then Dew's own, left to right in the sidebar's bottom bar
+  /// between All workspaces and "+": Quick (1), the agent workspace (2, its own thread's), Shared with me (3).
+  public var specialRank: Int { isQuick ? 1 : isSharedWithMe ? 3 : 0 }
+  public var isSelectMode: Bool { !liveState.selection.isEmpty }
+  public var onlyContainsFreshNewPage: Bool { tabs.isEmpty || (tabs.count == 1 && tabs[0].isFreshNewPage) }
+  public var hasOwnDataStore: Bool { !isPrivate && separateCookies }
+
+  /// Shared with me hides while it's empty; Quick never does (it's where Q goes, empty or not).
+  public var canHide: Bool { isSharedWithMe }
+  /// Dew's own workspace that's always there, while it holds nothing: its icon is grayed out.
+  public var isGrayedOut: Bool { isQuick && tabs.isEmpty }
+  public var shouldHide: Bool { canHide && tabs.isEmpty }
+  public var isHidden: Bool { shouldHide && library?.currentWorkspace !== self }
+
+  /// Chromium profile for this workspace's pages.
+  public var profileKind: ProfileKind {
+    if isPrivate { return .incognito }
+    if separateCookies { return .isolated(id: id.uuidString) }
+    return .shared
+  }
+
+  /// The tab shown in the focused pane.
+  public var activeTab: BrowserTab? {
+    liveState.focusedOn == .secondary ? (secondaryTab ?? primaryTab) : (primaryTab ?? secondaryTab)
+  }
+
+  public var displayTitle: String {
+    if let title, !title.isEmpty { return title }
+    return "Unnamed workspace"
+  }
+
+  /// Icon resolution order: image, YC rule, icon, "<first letter>.circle.fill".
+  public var workspaceIcon: WorkspaceIcon {
+    let letterFallback = title?.lowercased().first.map { "\($0).circle.fill" } ?? ""
+    if let iconURL { return .image(iconURL, fallback: letterFallback) }
+    if let t = title?.lowercased(), ["yc", "ycombinator", "y combinator", "bookface"].contains(t) {
+      return .favicon(URL(string: "https://ycombinator.com")!, fallback: "y.square.fill")
+    }
+    return .symbolOrEmoji(icon ?? letterFallback)
+  }
+
+  public func titleWithIcon() -> String {
+    var parts: [String] = []
+    if let icon, icon.isSingleEmoji { parts.append(icon) }
+    parts.append(displayTitle)
+    return parts.joined(separator: " ")
+  }
+}
+
+public enum WorkspaceIcon: Hashable, Sendable {
+  case image(URL, fallback: String)
+  case favicon(URL, fallback: String)
+  case symbolOrEmoji(String)
+}
+
+public enum TabListSection: String, Hashable, Sendable, CaseIterable {
+  case main, side
+}
+
+public enum FocusedPane: Sendable, Hashable { case app, primary, secondary }
+
+/// Transient per-workspace state.
+@MainActor
+@Observable
+public final class WorkspaceLiveState {
+  public enum EditingAttribute: String, Sendable { case title, icon, settings }
+  public var focusedOn: FocusedPane = .primary
+  /// Multi-select (ordered). Non-empty = select mode.
+  public var selection: [BrowserTab] = []
+  public var editingAttribute: EditingAttribute?
+  public var hoveringTab: BrowserTab?
+  public var lastAccessed: Date?
+  public var isAdmin = false
+  public var members: [String] = []
+  public init() {}
+}
+
+extension Workspace {
+  /// Nothing in Quick is locked (it has no Locked section): a page
+  /// coming in, by any way (a move, a drop, an unpinned applet, an Undo, another Mac), lets go of its lock. A move into
+  /// Quick keeps what it had for its Undo (`BrowserActions.moveTab`). Whatever `LockedSection.isEnabled` is.
+  static func settleIntoQuick(_ tab: BrowserTab) {
+    if tab.locked { tab.locked = false }
+    if tab.lockedURL != nil { tab.lockedURL = nil }
+  }
+
+  /// Quick's own repair, at load and after another Mac's changes: anything locked there lets go (a Mac on a build from
+  /// before Quick may send one). Recorded, so the other Macs get it too. True when something changed.
+  @discardableResult
+  public func settleQuick() -> Bool {
+    guard isQuick else { return false }
+    var changed = false
+    for tab in tabs where tab.locked || tab.lockedURL != nil {
+      Self.settleIntoQuick(tab)
+      changed = true
+    }
+    return changed
+  }
+}
+
+extension String {
+  /// True when the string is exactly one emoji grapheme.
+  public var isSingleEmoji: Bool {
+    count == 1 && unicodeScalars.contains { $0.properties.isEmojiPresentation || ($0.properties.isEmoji && $0.value > 0x238C) }
+  }
+}
