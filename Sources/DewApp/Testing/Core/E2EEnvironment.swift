@@ -1,0 +1,208 @@
+import AppKit
+import Darwin
+
+/// Environment guards: foreground/key-window preconditions, ghost-window key tracking,
+/// crash-report scanning, process/window census.
+@MainActor
+final class E2EEnvironment {
+  /// Windows created by the runner or the app shell (never considered Chromium "ghost" windows).
+  private var knownWindows = Set<ObjectIdentifier>()
+  private(set) var ghostKeyEvents: [(time: Date, className: String, title: String)] = []
+  /// Times the app stopped being active, with the app that took over (another agent's app, SecurityAgent, …).
+  private(set) var focusLosses: [(time: Date, frontmost: String)] = []
+  private var observer: NSObjectProtocol?
+  private var resignObserver: NSObjectProtocol?
+
+  init() {
+    observer = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
+      let window = note.object as? NSWindow
+      guard let window else { return }
+      MainActor.assumeIsolated { self?.windowBecameKey(window) }
+    }
+    resignObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.appResigned() }
+    }
+  }
+
+  private func appResigned() {
+    // The frontmost app is updated asynchronously; sample it shortly after.
+    let when = Date()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+      MainActor.assumeIsolated { self.focusLosses.append((when, self.frontmostAppDescription)) }
+    }
+  }
+
+  func registerOwnWindow(_ window: NSWindow) { knownWindows.insert(ObjectIdentifier(window)) }
+
+  /// Chromium/CEF-owned native windows (ghost CefWindows, bubbles, widgets). Heuristic by class name, with an optional
+  /// engine hook for exact answers.
+  func isEngineOwned(_ window: NSWindow) -> Bool {
+    if knownWindows.contains(ObjectIdentifier(window)) { return false }
+    if let hook = E2EDrivers.engineIntrospection { return hook.isEngineOwnedWindow(window) }
+    let name = NSStringFromClass(type(of: window))
+    return name.contains("NativeWidgetMac") || name.contains("BrowserNativeWidget") || name.hasPrefix("Cef") || name.contains("Chrome")
+  }
+
+  private func windowBecameKey(_ window: NSWindow) {
+    if isEngineOwned(window) {
+      ghostKeyEvents.append((Date(), NSStringFromClass(type(of: window)), window.title))
+      e2eLog.warning("engine-owned window became key: \(NSStringFromClass(type(of: window)), privacy: .public)")
+    }
+  }
+
+  var frontmostAppDescription: String {
+    let app = NSWorkspace.shared.frontmostApplication
+    return "\(app?.localizedName ?? "?") (\(app?.bundleIdentifier ?? "?"), pid \(app?.processIdentifier ?? 0))"
+  }
+
+  /// Brings the app and `window` to the front and waits until it is key. Throws ENV-BLOCKED if the system refuses
+  /// (another app / SecurityAgent frontmost); FAIL if an engine-owned window holds key instead.
+  func ensureForeground(_ window: NSWindow, timeout: TimeInterval = 3) async throws {
+    registerOwnWindow(window)
+    let deadline = Date().addingTimeInterval(timeout)
+    var attempt = 0
+    while Date() < deadline {
+      if NSApp.isActive && window.isKeyWindow && window.isVisible { return }
+      if attempt % 10 == 0 {
+        NSApp.unhide(nil)
+        NSApp.activate()
+        if !NSApp.isActive { NSRunningApplication.current.activate(options: [.activateAllWindows]) }
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+      }
+      attempt += 1
+      try? await Task.sleep(nanoseconds: 50_000_000)
+    }
+    try checkForeground(window, context: "after activation attempts")
+  }
+
+  /// Per-step guard: app active + `window` key. Throws ENV-BLOCKED or FAIL (ghost key) — never silently continues.
+  func checkForeground(_ window: NSWindow, context: String) throws {
+    if NSApp.isActive && window.isKeyWindow { return }
+    if let key = NSApp.keyWindow, isEngineOwned(key) {
+      throw E2EFailure(description: "engine-owned window \(NSStringFromClass(type(of: key))) is key \(context) (ghost key-steal)")
+    }
+    if !NSApp.isActive {
+      throw E2EEnvBlocked(description: "app not active \(context); frontmost: \(frontmostAppDescription)")
+    }
+    throw E2EEnvBlocked(description: "test window not key \(context); key window: \(NSApp.keyWindow.map { NSStringFromClass(type(of: $0)) } ?? "none")")
+  }
+
+  // MARK: Window census
+
+  struct WindowCensus: Codable, Sendable {
+    var total: Int
+    var visible: Int
+    var engineOwned: Int
+    var engineOwnedVisible: Int
+    var classes: [String: Int]
+  }
+
+  func windowCensus() -> WindowCensus {
+    var classes: [String: Int] = [:]
+    var engine = 0, engineVisible = 0, visible = 0
+    for w in NSApp.windows {
+      classes[NSStringFromClass(type(of: w)), default: 0] += 1
+      if w.isVisible { visible += 1 }
+      if isEngineOwned(w) { engine += 1; if w.isVisible && w.alphaValue > 0.01 { engineVisible += 1 } }
+    }
+    return WindowCensus(total: NSApp.windows.count, visible: visible, engineOwned: engine, engineOwnedVisible: engineVisible, classes: classes)
+  }
+
+  // MARK: Crash reports
+
+  static let diagnosticReports = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
+
+  /// Dew (and helper) crash/hang reports modified after `since`.
+  static func crashReports(since: Date) -> [URL] {
+    let fm = FileManager.default
+    guard let items = try? fm.contentsOfDirectory(at: diagnosticReports, includingPropertiesForKeys: [.contentModificationDateKey]) else { return [] }
+    return items.filter { url in
+      let name = url.lastPathComponent
+      guard name.hasPrefix("Dew"), ["ips", "crash", "hang", "spin", "diag"].contains(url.pathExtension) else { return false }
+      let m = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+      return m >= since
+    }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+  }
+}
+
+// MARK: - Process metrics (browser process + Chromium helpers)
+
+/// NUL-terminated C buffer → String.
+func cString(_ buf: [CChar]) -> String {
+  String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+}
+
+enum E2EProcess {
+  struct Sample: Codable, Sendable {
+    var pid: Int32
+    var name: String
+    var residentBytes: UInt64
+    var footprintBytes: UInt64
+    var cpuNs: UInt64
+  }
+
+  struct Snapshot: Codable, Sendable {
+    var time: Double
+    var processes: [Sample]
+    var residentBytes: UInt64 { processes.reduce(0) { $0 + $1.residentBytes } }
+    var footprintBytes: UInt64 { processes.reduce(0) { $0 + $1.footprintBytes } }
+    var cpuNs: UInt64 { processes.reduce(0) { $0 + $1.cpuNs } }
+    var helperCount: Int { max(0, processes.count - 1) }
+  }
+
+  private static let timebase: mach_timebase_info_data_t = {
+    var tb = mach_timebase_info_data_t()
+    mach_timebase_info(&tb)
+    return tb
+  }()
+
+  static func name(of pid: pid_t) -> String {
+    var buf = [CChar](repeating: 0, count: 256)
+    proc_name(pid, &buf, UInt32(buf.count))
+    return cString(buf)
+  }
+
+  static func children(of pid: pid_t) -> [pid_t] {
+    let n = proc_listchildpids(pid, nil, 0)
+    guard n > 0 else { return [] }
+    var pids = [pid_t](repeating: 0, count: Int(n) * 2 + 16)
+    let got = proc_listchildpids(pid, &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+    return Array(pids.prefix(Int(max(0, got)))).filter { $0 > 0 }
+  }
+
+  static func sample(_ pid: pid_t) -> Sample? {
+    var info = rusage_info_v4()
+    let rc = withUnsafeMutablePointer(to: &info) { ptr in
+      ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+    }
+    guard rc == 0 else { return nil }
+    let ticks = info.ri_user_time + info.ri_system_time
+    let ns = ticks * UInt64(timebase.numer) / UInt64(max(1, timebase.denom))
+    return Sample(pid: pid, name: name(of: pid), residentBytes: info.ri_resident_size, footprintBytes: info.ri_phys_footprint, cpuNs: ns)
+  }
+
+  /// This process plus all descendants (Chromium helpers are children of the browser process).
+  static func snapshot(root: pid_t = getpid()) -> Snapshot {
+    var out: [Sample] = []
+    var queue = [root]
+    var seen = Set<pid_t>()
+    while let p = queue.popLast() {
+      guard seen.insert(p).inserted else { continue }
+      if let s = sample(p) { out.append(s) }
+      queue.append(contentsOf: children(of: p))
+    }
+    return Snapshot(time: ProcessInfo.processInfo.systemUptime, processes: out)
+  }
+
+  /// Process start time (kinfo_proc p_starttime) as seconds since 1970.
+  static func startTime(of pid: pid_t = getpid()) -> Double? {
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0 else { return nil }
+    let tv = info.kp_proc.p_un.__p_starttime
+    return Double(tv.tv_sec) + Double(tv.tv_usec) / 1e6
+  }
+}

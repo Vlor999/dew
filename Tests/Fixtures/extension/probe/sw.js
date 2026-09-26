@@ -1,0 +1,94 @@
+// Service worker: records tab events, answers probes, reports to the E2E fixture server.
+const log = [];
+let fixtureOrigin = null;
+
+function rec(e) {
+  e.t = Date.now();
+  log.push(e);
+  if (log.length > 500) log.shift();
+  chrome.storage.local.set({log: log});
+  report('sw.log', log);
+}
+
+async function report(key, value) {
+  if (!fixtureOrigin) {
+    const s = await chrome.storage.local.get('fixtureOrigin');
+    fixtureOrigin = s.fixtureOrigin || null;
+  }
+  if (!fixtureOrigin) return;
+  try { await fetch(fixtureOrigin + '/__report?key=ext.' + key, {method: 'POST', body: JSON.stringify(value)}); } catch (e) {}
+}
+
+chrome.runtime.onInstalled.addListener(function () {
+  chrome.contextMenus.create({id: 'dewprobe-report', title: 'DewProbe: report "%s"', contexts: ['selection']});
+  chrome.contextMenus.create({id: 'dewprobe-page', title: 'DewProbe: report page', contexts: ['page', 'link']});
+  rec({ev: 'onInstalled'});
+});
+
+chrome.contextMenus.onClicked.addListener(function (info, tab) {
+  const v = {menuItemId: info.menuItemId, selectionText: info.selectionText || null, linkUrl: info.linkUrl || null, pageUrl: info.pageUrl, tabId: tab && tab.id};
+  chrome.storage.local.set({contextMenuClick: v});
+  report('contextMenu', v);
+  rec({ev: 'contextMenu', id: info.menuItemId});
+});
+
+chrome.tabs.onCreated.addListener(function (t) { rec({ev: 'onCreated', id: t.id, windowId: t.windowId}); });
+chrome.tabs.onUpdated.addListener(function (id, ch, t) { if (ch.status || ch.title) rec({ev: 'onUpdated', id: id, status: ch.status || null, title: ch.title || null, url: t.url}); });
+chrome.tabs.onActivated.addListener(function (i) { rec({ev: 'onActivated', tabId: i.tabId, windowId: i.windowId}); });
+chrome.tabs.onRemoved.addListener(function (id, info) { rec({ev: 'onRemoved', id: id, windowId: info.windowId}); });
+chrome.windows.onFocusChanged.addListener(function (w) { rec({ev: 'windowFocus', windowId: w}); });
+
+// Some queries (e.g. lastFocusedWindow with no focused window) can stall; never let a probe hang.
+function withTimeout(promise, ms, fallback) {
+  return Promise.race([promise, new Promise(function (r) { setTimeout(function () { r(fallback); }, ms); })]);
+}
+const TIMEOUT = {timeout: true};
+
+async function probe() {
+  const all = await withTimeout(chrome.tabs.query({}), 2000, []);
+  const cur = await withTimeout(chrome.tabs.query({active: true, currentWindow: true}), 2000, []);
+  const lastFocused = await withTimeout(chrome.tabs.query({active: true, lastFocusedWindow: true}), 2000, []);
+  const wins = await withTimeout(chrome.windows.getAll({populate: false}), 2000, []);
+  return {
+    all: all.map(function (t) { return {id: t.id, windowId: t.windowId, url: t.url, active: t.active, title: t.title}; }),
+    cur: cur.map(function (t) { return {id: t.id, url: t.url}; }),
+    lastFocused: lastFocused.map(function (t) { return {id: t.id, url: t.url}; }),
+    wins: wins.map(function (w) { return {id: w.id, type: w.type, focused: w.focused}; }),
+    log: log.slice(-50)
+  };
+}
+self.probe = probe;
+self.sendToTab = async function (tabId) {
+  try { return await withTimeout(chrome.tabs.sendMessage(tabId, {type: 'ping-cs'}), 3000, TIMEOUT); } catch (e) { return 'ERR ' + e.message; }
+};
+self.exec = async function (tabId) {
+  try {
+    const r = await withTimeout(chrome.scripting.executeScript({target: {tabId: tabId}, func: function () { return document.title; }}), 3000, TIMEOUT);
+    return r === TIMEOUT ? r : r.map(function (x) { return x.result; });
+  }
+  catch (e) { return 'ERR ' + e.message; }
+};
+
+chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+  if (msg.type === 'cs-hello') {
+    if (msg.origin && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(msg.origin)) {
+      fixtureOrigin = msg.origin;
+      chrome.storage.local.set({fixtureOrigin: msg.origin});
+    }
+    rec({ev: 'cs-hello', tabId: sender.tab && sender.tab.id, windowId: sender.tab && sender.tab.windowId, url: msg.url});
+    sendResponse({tabId: sender.tab && sender.tab.id, windowId: sender.tab && sender.tab.windowId});
+    return false;
+  }
+  if (msg.type === 'probe-request') {
+    (async function () {
+      const p = await probe();
+      const tabId = sender.tab && sender.tab.id;
+      p.sender = {tabId: tabId, windowId: sender.tab && sender.tab.windowId};
+      if (tabId !== undefined) { p.sendToTab = await self.sendToTab(tabId); p.exec = await self.exec(tabId); }
+      report('probe', p);
+      sendResponse(p);
+    })();
+    return true;
+  }
+  return false;
+});

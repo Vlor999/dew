@@ -1,0 +1,57 @@
+// WebRTC loopback between two RTCPeerConnections in the same page (no signalling server needed).
+// Usage: const lb = await RTCLoopback.start(stream, {remoteVideo, report}); ... lb.stats()
+window.RTCLoopback = {
+  start: async function (stream, opts) {
+    opts = opts || {};
+    const report = opts.report || function () {};
+    const pc1 = new RTCPeerConnection({iceServers: []});
+    const pc2 = new RTCPeerConnection({iceServers: []});
+    pc1.onicecandidate = function (e) { if (e.candidate) pc2.addIceCandidate(e.candidate).catch(function (err) { report('iceError2', F.errorString(err)); }); };
+    pc2.onicecandidate = function (e) { if (e.candidate) pc1.addIceCandidate(e.candidate).catch(function (err) { report('iceError1', F.errorString(err)); }); };
+    pc1.oniceconnectionstatechange = function () { report('ice1', pc1.iceConnectionState); };
+    pc2.oniceconnectionstatechange = function () { report('ice2', pc2.iceConnectionState); };
+    pc2.onconnectionstatechange = function () { report('connectionState', pc2.connectionState); };
+    const remote = new MediaStream();
+    pc2.ontrack = function (e) {
+      remote.addTrack(e.track);
+      report('remoteTracks', remote.getTracks().map(function (t) { return t.kind; }));
+      if (opts.remoteVideo && e.track.kind === 'video') { opts.remoteVideo.srcObject = remote; opts.remoteVideo.play().catch(function () {}); }
+    };
+    const dc = pc1.createDataChannel('e2e');
+    pc2.ondatachannel = function (e) { e.channel.onmessage = function (m) { e.channel.send('echo:' + m.data); }; };
+    const echoed = new Promise(function (resolve) {
+      dc.onmessage = function (m) { resolve(m.data); };
+      dc.onopen = function () { dc.send('ping'); };
+    });
+    echoed.then(function (d) { report('dataChannelEcho', d); });
+    stream.getTracks().forEach(function (t) { pc1.addTrack(t, stream); });
+    const offer = await pc1.createOffer();
+    await pc1.setLocalDescription(offer);
+    await pc2.setRemoteDescription(offer);
+    const answer = await pc2.createAnswer();
+    await pc2.setLocalDescription(answer);
+    await pc1.setRemoteDescription(answer);
+    report('negotiated', true);
+    return {
+      pc1: pc1, pc2: pc2, remote: remote,
+      stats: async function () {
+        const s = {bytesSent: 0, bytesReceived: 0, framesDecoded: 0, framesEncoded: 0, packetsLost: 0, audioBytesReceived: 0, codecs: []};
+        (await pc1.getStats()).forEach(function (r) {
+          if (r.type === 'outbound-rtp') { s.bytesSent += r.bytesSent || 0; if (r.kind === 'video') s.framesEncoded += r.framesEncoded || 0; }
+        });
+        const st2 = await pc2.getStats();
+        st2.forEach(function (r) {
+          if (r.type === 'inbound-rtp') {
+            s.bytesReceived += r.bytesReceived || 0; s.packetsLost += r.packetsLost || 0;
+            if (r.kind === 'video') { s.framesDecoded += r.framesDecoded || 0; s.frameWidth = r.frameWidth; s.frameHeight = r.frameHeight; }
+            if (r.kind === 'audio') s.audioBytesReceived += r.bytesReceived || 0;
+            if (r.codecId && st2.get(r.codecId)) s.codecs.push(st2.get(r.codecId).mimeType);
+          }
+          if (r.type === 'candidate-pair' && r.state === 'succeeded' && r.nominated) s.rtt = r.currentRoundTripTime;
+        });
+        return s;
+      },
+      close: function () { pc1.close(); pc2.close(); }
+    };
+  }
+};

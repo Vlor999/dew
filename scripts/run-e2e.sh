@@ -1,0 +1,175 @@
+#!/bin/zsh
+# Dew E2E: build, start the fixture server, run the in-app runner under the GUI lock, collect results.
+#
+# Usage: scripts/run-e2e.sh [SPEC] [options]
+#   SPEC            selftest | engine | ui | perf | all | relaunch | "engine/popup*" | "engine,selftest"   (default: all)
+#                   relaunch = two launches on one profile: persist-write then persist-verify
+# Options:
+#   --no-build      use the existing build
+#   --release       Release configuration (default Debug)
+#   --mock          force the MockBrowserEngine (--mock-engine)
+#   --no-capture    do not pass --in-process-gpu (production GPU mode; pixel checks are skipped)
+#   --timeout SEC   whole-run timeout (default 900)
+#   --extra "ARGS"  extra app arguments (space separated)
+#   --keep-profile  keep the throwaway --user-data-dir
+#   --open          open the artifacts folder afterwards
+# Exit: 0 pass · 1 test failures · 2 usage/build error · 3 only ENV-BLOCKED problems · 4 app crash/timeout
+set -u
+setopt no_nomatch
+ROOT="${0:A:h:h}"
+cd "$ROOT"
+
+log() { print -r -- "[run-e2e $(date +%H:%M:%S)] $*" }
+
+SPEC="all"; BUILD=1; CONFIG=Debug; MOCK=0; CAPTURE=1; TIMEOUT=900; EXTRA=""; KEEP=0; OPEN=0; PHASE_ARGS=()
+while (( $# )); do
+  case "$1" in
+    --no-build) BUILD=0 ;;
+    --release) CONFIG=Release ;;
+    --mock) MOCK=1 ;;
+    --no-capture) CAPTURE=0 ;;
+    --timeout) TIMEOUT="$2"; shift ;;
+    --extra) EXTRA="$2"; shift ;;
+    --keep-profile) KEEP=1 ;;
+    --open) OPEN=1 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    --launch-phase) PHASE_ARGS=("$2" "$3" "$4"); shift 3 ;;   # internal: one app launch inside the GUI lock
+    --*) echo "unknown option $1" >&2; exit 2 ;;
+    *) SPEC="$1" ;;
+  esac
+  shift
+done
+
+DERIVED="$ROOT/build/DerivedData"
+APP="$DERIVED/Build/Products/$CONFIG/Dew.app"
+
+# ---- one app launch (runs inside the GUI lock) ----
+# $1 = e2e spec, $2 = output dir, $3 = 1 to reset the profile
+run_app() {
+  local spec="$1" out="$2" reset="$3"
+  mkdir -p "$out"
+  local -a args
+  args=(--use-mock-keychain "--user-data-dir=$PROFILE" "--e2e=$spec" "--e2e-output=$out" "--fixtures-url=$FX_URL"
+        --use-fake-device-for-media-stream
+        --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling
+        "--load-extension=$ROOT/Tests/Fixtures/extension/probe")
+  (( reset )) && args+=(--reset-state)
+  (( DEW_E2E_CAPTURE )) && args+=(--in-process-gpu)
+  (( DEW_E2E_MOCK )) && args+=(--mock-engine)
+  [[ -n "$DEW_E2E_EXTRA" ]] && args+=(${(z)DEW_E2E_EXTRA})
+  print -r -- "${args[*]}" > "$out/arguments.txt"
+  local marker="$out/.launch-marker"; : > "$marker"
+  [[ -f "$LOCK_OWNER" ]] && log "GUI lock: $(cat "$LOCK_OWNER")"
+  log "launch: --e2e=$spec"
+  open -n "$APP" --args "${args[@]}" || { log "open failed"; return 4; }
+  # Wait for the runner to write its pid.
+  local pid=""
+  for i in {1..600}; do [[ -s "$out/pid" ]] && { pid="$(<"$out/pid")"; break; }; sleep 0.1; done
+  [[ -n "$pid" ]] || { log "app did not start (no pid file after 60s)"; return 4; }
+  log "app pid $pid"
+  local start=$SECONDS last=""
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( SECONDS - start > DEW_E2E_TIMEOUT )); then
+      log "TIMEOUT after ${DEW_E2E_TIMEOUT}s — terminating pid $pid"
+      kill -TERM "$pid" 2>/dev/null; sleep 3
+      kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null; sleep 1
+      kill -0 "$pid" 2>/dev/null && "$ROOT/scripts/kill-dev-app.sh"
+      echo timeout > "$out/killed"
+      break
+    fi
+    if [[ -s "$out/progress.json" ]]; then
+      local cur="$(node -e 'const p=JSON.parse(require("fs").readFileSync(process.argv[1]));console.log(`${p.index}/${p.total} ${p.current}`)' "$out/progress.json" 2>/dev/null)"
+      [[ "$cur" != "$last" ]] && { log "  $cur"; last="$cur"; }
+    fi
+    sleep 0.5
+  done
+  # Helpers exit with the browser process; give them a moment.
+  sleep 1
+  # Crash reports written during this launch (external scan: catches a crash of the runner itself).
+  mkdir -p "$out/crash-external"
+  for f in ~/Library/Logs/DiagnosticReports/Dew*(N); do
+    [[ "$f" -nt "$marker" ]] && cp "$f" "$out/crash-external/"
+  done
+  if [[ -s "$out/done" ]]; then return "$(<"$out/done")"; fi
+  log "app exited without completing (crash?)"
+  return 4
+}
+
+# Internal phase: invoked as `with-gui-lock.sh run-e2e.sh --launch-phase SPEC OUT RESET` with env from the parent.
+if (( ${#PHASE_ARGS} )); then
+  LOCK_OWNER="$HOME/Developer/dew-gui/.gui.lock/owner"
+  PROFILE="$DEW_E2E_PROFILE"; FX_URL="$DEW_E2E_FX_URL"
+  run_app "${PHASE_ARGS[1]}" "${PHASE_ARGS[2]}" "${PHASE_ARGS[3]}"
+  exit $?
+fi
+
+TS="$(date +%Y%m%d-%H%M%S)"
+DEST="$ROOT/artifacts/e2e/$TS"
+WORK="$(mktemp -d /tmp/dew-e2e-$TS-XXXX)"
+PROFILE="/tmp/dew-e2e-profile-$TS"
+mkdir -p "$DEST"
+
+if (( BUILD )); then
+  log "building $CONFIG…"
+  { xcodegen generate --quiet && xcodebuild -project Dew.xcodeproj -scheme Dew -configuration "$CONFIG" \
+      -derivedDataPath "$DERIVED" build -quiet; } > "$WORK/build.log" 2>&1
+  if (( $? )); then log "BUILD FAILED (see $DEST/build.log)"; cp "$WORK/build.log" "$DEST/"; grep -E "error:" "$WORK/build.log" | head -20; exit 2; fi
+fi
+[[ -x "$APP/Contents/MacOS/Dew" ]] || { log "app not found: $APP"; exit 2; }
+
+# ---- fixture server (free ports; dies with this script) ----
+node "$ROOT/scripts/fixture-server.mjs" --port-file "$WORK/fixtures.json" --log "$WORK/fixture-server.log" --quiet --parent-pid $$ >/dev/null &
+FX_PID=$!
+cleanup() {
+  kill $FX_PID 2>/dev/null
+  (( KEEP )) || rm -rf "$PROFILE"
+}
+trap cleanup EXIT INT TERM
+for i in {1..100}; do [[ -s "$WORK/fixtures.json" ]] && break; sleep 0.1; done
+[[ -s "$WORK/fixtures.json" ]] || { log "fixture server did not start"; exit 2; }
+FX_URL="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).url)' "$WORK/fixtures.json")"
+export DEW_E2E_PROFILE="$PROFILE" DEW_E2E_FX_URL="$FX_URL" DEW_E2E_MOCK="$MOCK" DEW_E2E_CAPTURE="$CAPTURE" \
+       DEW_E2E_TIMEOUT="$TIMEOUT" DEW_E2E_EXTRA="$EXTRA"
+log "fixtures at $FX_URL"
+
+typeset -a PHASES
+case "$SPEC" in
+  relaunch) PHASES=("persist-write:1" "persist-verify:0") ;;
+  *) PHASES=("$SPEC:1") ;;
+esac
+
+RC=0
+RESULTS=()
+for phase in "${PHASES[@]}"; do
+  spec="${phase%:*}"; reset="${phase##*:}"
+  out="$WORK/out-${spec//[^A-Za-z0-9_-]/_}"
+  # Only the app launch holds the GUI lock (shared with other runs via scripts/with-gui-lock.sh).
+  "$ROOT/scripts/with-gui-lock.sh" "$0" --launch-phase "$spec" "$out" "$reset" ${${CONFIG:#Debug}:+--release}; prc=$?
+  RESULTS+=("$out/results.json")
+  (( prc > RC )) && RC=$prc
+  [[ $prc == 4 || $prc == 75 ]] && break
+done
+
+# ---- collect ----
+for phase in "${PHASES[@]}"; do
+  spec="${phase%:*}"; out="$WORK/out-${spec//[^A-Za-z0-9_-]/_}"
+  [[ -d "$out" ]] && rsync -a "$out/" "$DEST/${spec//[^A-Za-z0-9_-]/_}/"
+done
+cp "$WORK/fixture-server.log" "$WORK/fixtures.json" "$DEST/" 2>/dev/null
+[[ -f "$WORK/build.log" ]] && cp "$WORK/build.log" "$DEST/"
+REPORTS=()
+for r in "${RESULTS[@]}"; do
+  rel="${r#$WORK/out-}"; f="$DEST/${rel%%/*}/results.json"; [[ -f "$f" ]] && REPORTS+=("$f")
+done
+if (( ${#REPORTS} )); then
+  node "$ROOT/Tests/E2E/tools/report.mjs" "${REPORTS[@]}" --md "$DEST/summary.md"
+else
+  log "no results.json produced"
+fi
+EXT_CRASH=($DEST/*/crash-external/*(N))
+(( ${#EXT_CRASH} )) && { log "CRASH REPORTS: ${EXT_CRASH[*]}"; (( RC < 4 )) && RC=4; }
+ln -sfn "$TS" "$ROOT/artifacts/e2e/latest"
+log "artifacts: $DEST (exit $RC)"
+(( OPEN )) && open "$DEST"
+rm -rf "$WORK"
+exit $RC

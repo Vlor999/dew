@@ -1,0 +1,801 @@
+import AppKit
+import DewCore
+
+/// UI-level E2E of the real Dew shell. Everything a test verifies as user behaviour is driven with posted NSEvents
+/// on the real window (row clicks, 120 Hz real-time drags, menu shortcuts); the shell driver (E2EDrivers.shell — the
+/// interim E2EShellAdapter over AppState until the UI track registers its own) only provides model snapshots,
+/// geometry and fast setup. Runs on the mock engine; web-content assertions switch to fixtures with the real engine.
+/// After every drop: conservation (no lost/duplicated tab) + the 11 tab-tree invariants (incl. display
+/// order and, where cheap, persistence read-back).
+final class UISuites: E2ESuiteProvider {
+  override func suites() -> [E2ESuite] {
+    [ui(), persistWrite(), persistVerify()]
+  }
+
+  private func ui() -> E2ESuite {
+    E2ESuite("ui") { s in
+      s.summary = "Sidebar create/switch/close/undo, drag reorder/indent/un-indent/family/cross-workspace/new-workspace/split/outside/cancel with invariants after every drop, 500-tab drag+scroll+switch stress, links/popup modal/mini-window, ⌘Q guard, shortcuts & command bar (hooks)."
+      let shell: Set<E2ERequirement> = [.shellDriver, .foreground, .fixtures]
+      let web: Set<E2ERequirement> = [.shellDriver, .foreground, .fixtures, .realEngine]
+
+      // MARK: Launch & basic tab lifecycle
+
+      s.test("launch: main window key, no ghost windows, invariants hold", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        ctx.expect(w.isKeyWindow && NSApp.isActive, "main window key")
+        ctx.expect(!d.e2eWorkspaces().isEmpty, "at least one workspace")
+        ctx.expect(ctx.env.windowCensus().engineOwnedVisible == 0, "no visible engine-owned (ghost) windows", "\(ctx.env.windowCensus())")
+        ctx.capture(w, "main-window")
+        ctx.checkTree(d, "at launch")
+      }
+
+      s.test("sidebar: created tabs get rows; clicking rows switches the displayed page", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let ids = try await ctx.workspace(d, "Switch", tree: [("1", []), ("2", []), ("3", [])]).order
+        for id in ids { ctx.expect(d.e2eSidebarRowFrame(tabID: id) != nil, "row rendered for tab \(ctx.name(d, id))") }
+        for id in ids + [ids[0]] {
+          let (_, ms) = try await ctx.measure("switch.row_click_to_displayed", record: false) {
+            try await ctx.clickRow(d, w, id)
+            try await ctx.waitUntil("row click shows \(ctx.name(d, id))", timeout: 3) { ctx.isDisplayed(d, w, id) }
+          }
+          ctx.log("switch to \(ctx.name(d, id)) displayed after \(Int(ms)) ms")
+          for other in ids where other != id {
+            if let b = d.e2eBrowser(tabID: other) { ctx.expect(b.view.window == nil || b.view.isHiddenOrHasHiddenAncestor, "inactive \(ctx.name(d, other)) hidden") }
+          }
+        }
+        ctx.checkTree(d, "after switching")
+      }
+
+      s.test("sidebar: ⌘W marks the active page done (next selected), ⌘Z restores it in place", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let t = try await ctx.workspace(d, "Close", tree: [("1", []), ("2", []), ("3", [])])
+        let o = t.order
+        try await ctx.clickRow(d, w, o[1])
+        try await ctx.waitUntil("middle tab displayed", timeout: 3) { ctx.isDisplayed(d, w, o[1]) }
+        let before = d.e2eWorkspaces()
+        await E2EInput.press("w", modifiers: .command, in: w)
+        try await ctx.waitUntil("middle tab removed", timeout: 3) { ctx.tab(d, o[1]) == nil }
+        ctx.expectEqual(d.e2eActiveTabID(), o[2], "next tab selected after closing")
+        ctx.expect(E2ETabInvariants.conservation(before: before, after: d.e2eWorkspaces(), expectRemoved: [o[1]]).isEmpty, "only the closed tab left the tree")
+        ctx.checkTree(d, "after ⌘W")
+        await E2EInput.press("w", modifiers: .command, in: w)   // closing the last tab → the previous one becomes active
+        try await ctx.waitUntil("last tab removed", timeout: 3) { ctx.tab(d, o[2]) == nil }
+        ctx.expectEqual(d.e2eActiveTabID(), o[0], "closing the last tab selects the previous one")
+        let undoTarget = NSApp.target(forAction: Selector(("undo:")), to: nil, from: nil).map { String(describing: type(of: $0)) } ?? "nil"
+        ctx.log("⌘Z → undo: resolves to \(undoTarget); first responder \(w.firstResponder.map { String(describing: type(of: $0)) } ?? "nil")")
+        ctx.expect(undoTarget == "AppDelegate", "Edit ▸ Undo (⌘Z) reaches the app's undo (responder chain)", "undo: resolves to \(undoTarget)")
+        await E2EInput.press("z", modifiers: .command, in: w)
+        if await ctx.poll(timeout: 1.5, { ctx.tab(d, o[2]) != nil }) {
+          await E2EInput.press("z", modifiers: .command, in: w)
+          try await ctx.waitUntil("second ⌘Z restores the first closed tab", timeout: 3) { ctx.tab(d, o[1]) != nil }
+        } else {
+          ctx.expect(false, "⌘Z restores the last closed tab", "no effect; verifying undo semantics through the app's undo action instead")
+          await d.e2eUndo()
+          try await ctx.waitUntil("undo restores the last closed tab", timeout: 3) { ctx.tab(d, o[2]) != nil }
+          await d.e2eUndo()
+          try await ctx.waitUntil("second undo restores the first closed tab", timeout: 3) { ctx.tab(d, o[1]) != nil }
+        }
+        ctx.expectEqual(ctx.order(d, t.ws), o, "⌘Z restores the original positions")
+        ctx.checkTree(d, "after ⌘Z")
+        await ctx.checkPersisted(d, "after ⌘Z")
+      }
+
+      // MARK: Drag & drop (real posted mouse events)
+
+      s.test("drag: reorder (above the first row, below the last row)", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let t = try await ctx.workspace(d, "Reorder", tree: [("1", []), ("2", []), ("3", []), ("4", []), ("5", [])])
+        let o = t.order
+        let r = try await ctx.drag(d, w, o[3], onto: o[0], above: true, indent: false)
+        ctx.expectEqual(ctx.order(d, t.ws), [o[3], o[0], o[1], o[2], o[4]], "4th row dropped above the 1st")
+        await ctx.afterDrop(d, r, "reorder up", persisted: true)
+        let r2 = try await ctx.drag(d, w, o[0], onto: o[4], above: false, indent: false)
+        ctx.expectEqual(ctx.order(d, t.ws), [o[3], o[1], o[2], o[4], o[0]], "former 1st row dropped below the last")
+        await ctx.afterDrop(d, r2, "reorder down", persisted: true)
+      }
+
+      s.test("drag: indent into a sub-page, un-indent, no indent at the top slot (45/55 % rule)", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let t = try await ctx.workspace(d, "Indent", tree: [("1", []), ("2", []), ("3", []), ("4", [])])
+        let o = t.order
+        let r1 = try await ctx.drag(d, w, o[2], onto: o[1], above: false, indent: true)
+        ctx.expectEqual(ctx.tab(d, o[2])?.parentID, o[1], "3rd row became a sub-page of the 2nd")
+        await ctx.afterDrop(d, r1, "indent")
+        let r2 = try await ctx.drag(d, w, o[2], onto: o[1], above: false, indent: false)
+        ctx.expect(ctx.tab(d, o[2])?.parentID == nil, "back to top level", ctx.describe(d, t.ws))
+        await ctx.afterDrop(d, r2, "un-indent")
+        let r3 = try await ctx.drag(d, w, o[3], onto: o[0], above: true, indent: nil, indentX: 0.8)
+        ctx.expect(ctx.tab(d, o[3])?.parentID == nil, "no sub-page at the top slot of a section", ctx.describe(d, t.ws))
+        ctx.expectEqual(ctx.order(d, t.ws).first, o[3], "4th row moved to the top")
+        await ctx.afterDrop(d, r3, "top-slot indent attempt", persisted: true)
+      }
+
+      s.test("drag: a parent carries its children; a child dragged out becomes top level", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let t = try await ctx.workspace(d, "Family", tree: [("P", ["c1", "c2"]), ("X", []), ("Y", [])])
+        let p = t["P"], family = [t["P"], t["c1"], t["c2"]]
+        let q = try ctx.unwrap(t.order.first { ctx.tab(d, $0)?.parentID == nil && $0 != p }, "another top-level tab")
+        let r1 = try await ctx.drag(d, w, p, onto: q, above: false, indent: false)
+        var expected = t.order.filter { !family.contains($0) }
+        expected.insert(contentsOf: family, at: expected.firstIndex(of: q)! + 1)
+        ctx.expectEqual(ctx.order(d, t.ws), expected, "family moved below \(ctx.name(d, q))")
+        ctx.expect(ctx.tab(d, t["c1"])?.parentID == p && ctx.tab(d, t["c2"])?.parentID == p, "children still under P")
+        await ctx.afterDrop(d, r1, "family move")
+        let first = ctx.order(d, t.ws)[0]
+        let r2 = try await ctx.drag(d, w, t["c2"], onto: first, above: true, indent: false)
+        ctx.expect(ctx.tab(d, t["c2"])?.parentID == nil, "c2 dragged out is top level", ctx.describe(d, t.ws))
+        ctx.expectEqual(ctx.order(d, t.ws).first, t["c2"], "c2 at the top")
+        await ctx.afterDrop(d, r2, "child out", persisted: true)
+      }
+
+      s.test("drag: tab onto another workspace's tile moves it (children follow)", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let target = try await ctx.workspace(d, "Target", tree: [("t1", [])]).ws
+        let t = try await ctx.workspace(d, "Source", tree: [("A", ["a1"]), ("B", [])])
+        let tile = try ctx.unwrap(d.e2eWorkspaceTileFrame(workspaceID: target), "target workspace tile frame")
+        let r = try await ctx.drag(d, w, t["A"], toPoint: NSPoint(x: tile.midX, y: tile.midY), expectTarget: "workspace")
+        try await ctx.waitUntil("A moved to Target", timeout: 3) { ctx.order(d, target).contains(t["A"]) }
+        ctx.expect(ctx.order(d, target).contains(t["a1"]), "child a1 moved with its parent")
+        ctx.expectEqual(ctx.order(d, t.ws), [t["B"]], "source keeps only B")
+        await ctx.afterDrop(d, r, "cross-workspace", persisted: true)
+      }
+
+      s.test("drag: tab onto the \"+\" button creates a new workspace containing it", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let t = try await ctx.workspace(d, "Plus", tree: [("A", []), ("B", [])])
+        let before = Set(d.e2eWorkspaces().map(\.id))
+        let plus = try ctx.unwrap(d.e2eNewWorkspaceButtonFrame(), "+ button frame")
+        let r = try await ctx.drag(d, w, t["A"], toPoint: NSPoint(x: plus.midX, y: plus.midY), expectTarget: "newWorkspaceButton")
+        try await ctx.waitUntil("new workspace created", timeout: 3) { d.e2eWorkspaces().count > before.count }
+        let created = d.e2eWorkspaces().first { !before.contains($0.id) }
+        ctx.expectEqual(created?.tabs.map(\.id), [t["A"]], "new workspace holds the dropped tab")
+        // An ordinary workspace named for the page's site, not a random quick one. Dew Agent may rename it.
+        ctx.expect(created?.isSpecial == false, "an ordinary workspace")
+        ctx.log("new workspace's name: \(created?.title ?? "nil"), the page's site \(created?.tabs.first?.url?.host() ?? "nil")")
+        ctx.expectEqual(ctx.order(d, t.ws), [t["B"]], "source keeps B")
+        await ctx.afterDrop(d, r, "new-workspace drop", persisted: true)
+      }
+
+      s.test("drag: tab onto the split-screen target becomes the side page", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let t = try await ctx.workspace(d, "Split", tree: [("A", []), ("B", []), ("C", [])])
+        let (ws, ids) = (t.ws, [t["A"], t["B"], t["C"]])
+        try await ctx.clickRow(d, w, ids[0])
+        let before = d.e2eWorkspaces()
+        let src = try ctx.unwrap(await ctx.rowFrame(d, ids[1]), "row B")
+        let g = await E2EDragGesture.begin(at: NSPoint(x: src.minX + src.width * 0.3, y: src.midY), in: w)
+        await g.move(to: NSPoint(x: g.position.x + 14, y: g.position.y - 14), duration: 0.08)
+        try await ctx.waitUntil("drag started", timeout: 1.5) { d.e2eDragProjection() != nil }
+        try await ctx.waitUntil("split-screen drop target shown", timeout: 2) { d.e2eSplitDropTargetFrame() != nil }
+        let split = d.e2eSplitDropTargetFrame()!
+        await g.move(to: NSPoint(x: split.midX, y: split.midY), duration: 0.4)
+        await g.hover(0.15)
+        ctx.expectEqual((d as? E2EShellAdapter)?.dragHoveredTarget(), "splitScreen", "hovering the split-screen target")
+        await g.release()
+        try await ctx.waitUntil("B is a side page", timeout: 3) { ctx.tab(d, ids[1])?.area == .side }
+        let snap = d.e2eWorkspaces().first { $0.id == ws }
+        ctx.expectEqual(snap?.secondaryTabID, ids[1], "B shown in the side pane")
+        ctx.expect(E2ETabInvariants.conservation(before: before, after: d.e2eWorkspaces()).isEmpty, "no tab lost/duplicated")
+        ctx.checkTree(d, "after split drop")
+        await ctx.checkPersisted(d, "after split drop")
+        ctx.capture(w, "split-drop")
+      }
+
+      s.test("drag: releasing over no target or pressing Esc cancels without changes", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let t = try await ctx.workspace(d, "Cancel", tree: [("1", []), ("2", []), ("3", [])])
+        let (ws, ids) = (t.ws, t.order)
+        let before = ctx.order(d, ws)
+        let src = try ctx.unwrap(await ctx.rowFrame(d, ids[0]), "row 1")
+        // Esc during the drag.
+        var g = await E2EDragGesture.begin(at: NSPoint(x: src.minX + src.width * 0.3, y: src.midY), in: w)
+        await g.move(to: NSPoint(x: g.position.x + 10, y: g.position.y - 60), duration: 0.2)
+        try await ctx.waitUntil("drag started", timeout: 1.5) { d.e2eDragProjection() != nil }
+        ctx.log("main run-loop mode while the mouse is held during the drag: \(e2eMainRunLoopMode())")
+        var escSeenAt: Double?
+        let escMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { e in
+          if e.keyCode == 53 && escSeenAt == nil { escSeenAt = ctx.elapsedMs }
+          return e
+        }
+        await E2EInput.press(.escape, in: w)
+        let ended = await ctx.poll(timeout: 1.5) { d.e2eDragProjection() == nil }
+        let releaseAt = ctx.elapsedMs
+        await g.release()
+        await E2EInput.settle(0.2)
+        if let escMonitor { NSEvent.removeMonitor(escMonitor) }
+        ctx.log("Esc keyDown reached local monitors at \(escSeenAt.map { String(format: "%.0f ms", $0) } ?? "never"); mouse released at \(String(format: "%.0f ms", releaseAt))")
+        ctx.expect(ended, "Esc during a drag cancels it",
+                   escSeenAt.map { $0 > releaseAt ? "Esc was only dequeued after mouse-up — a mouse tracking loop holds key events during the drag" : "Esc reached monitors but the drag continued" } ?? "Esc never reached local monitors")
+        try await ctx.waitUntil("drag ended after release", timeout: 2) { d.e2eDragProjection() == nil }
+        ctx.expectEqual(ctx.order(d, ws), before, "Esc: order unchanged")
+        // Release over the page content (not a drop target; split target avoided by using the top bar area).
+        let src2 = try ctx.unwrap(await ctx.rowFrame(d, ids[0]), "row 1 again")
+        g = await E2EDragGesture.begin(at: NSPoint(x: src2.minX + src2.width * 0.3, y: src2.midY), in: w)
+        await g.move(to: NSPoint(x: g.position.x + 12, y: g.position.y - 40), duration: 0.15)
+        try await ctx.waitUntil("drag started", timeout: 1.5) { d.e2eDragProjection() != nil }
+        let content = w.contentView!.bounds
+        await g.move(to: NSPoint(x: content.midX, y: content.maxY - 12), duration: 0.35)
+        await g.hover(0.1)
+        let hovered = (d as? E2EShellAdapter)?.dragHoveredTarget()
+        let anchored = d.e2eDragProjection()?.anchorTabID != nil
+        await g.release()
+        try await ctx.waitUntil("drag ended", timeout: 2) { d.e2eDragProjection() == nil }
+        if hovered == nil && !anchored { ctx.expectEqual(ctx.order(d, ws), before, "release over no target: order unchanged") }
+        else { ctx.log("release point hovered \(hovered ?? "a row slot") — cancel-by-release not asserted") }
+        ctx.checkTree(d, "after cancels")
+      }
+
+      s.test("drag: dropping outside the window opens a mini-window with the same live page; closing brings it back", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let t = try await ctx.workspace(d, "Outside", tree: [("A", []), ("B", [])])
+        let ids = [t["A"], t["B"]]
+        try await ctx.clickRow(d, w, ids[1])
+        try await ctx.waitUntil("B displayed", timeout: 3) { ctx.isDisplayed(d, w, ids[1]) }
+        let browserID = d.e2eBrowser(tabID: ids[1])?.id
+        let src = try ctx.unwrap(await ctx.rowFrame(d, ids[1]), "row B")
+        let g = await E2EDragGesture.begin(at: NSPoint(x: src.minX + src.width * 0.3, y: src.midY), in: w)
+        await g.move(to: NSPoint(x: g.position.x + 14, y: g.position.y - 14), duration: 0.08)
+        try await ctx.waitUntil("drag started", timeout: 1.5) { d.e2eDragProjection() != nil }
+        await g.move(to: NSPoint(x: -120, y: w.contentView!.bounds.midY), duration: 0.35)
+        await g.hover(0.1)
+        ctx.expect(d.e2eDragProjection()?.outsideWindow == true, "drag knows it left the window")
+        await g.release()
+        try await ctx.waitUntil("mini-window opened for B", timeout: 3) { d.e2eMiniWindow(tabID: ids[1]) != nil }
+        let mini = d.e2eMiniWindow(tabID: ids[1])!
+        ctx.env.registerOwnWindow(mini)
+        let b = try ctx.unwrap(d.e2eBrowser(tabID: ids[1]), "browser for B")
+        ctx.expectEqual(b.id, browserID, "same live browser (no recreation/reload)")
+        let moved = await ctx.poll(timeout: 3) { b.view.window === mini }
+        ctx.expect(moved, "page view moved into the mini-window",
+                   "view.window=\(b.view.window.map { "\(type(of: $0)) #\($0.windowNumber)" } ?? "nil") mini=#\(mini.windowNumber) hidden=\(b.view.isHiddenOrHasHiddenAncestor) main shows it=\(b.view.window === w)")
+        ctx.capture(mini, "mini-window")
+        ctx.expect(ctx.tab(d, ids[1]) != nil, "tab still in the sidebar")
+        mini.performClose(nil)
+        try await ctx.waitUntil("mini-window closed", timeout: 3) { d.e2eMiniWindow(tabID: ids[1]) == nil }
+        try await ctx.env.ensureForeground(w)
+        try await ctx.clickRow(d, w, ids[1])
+        try await ctx.waitUntil("page back in the main window", timeout: 3) { b.view.window === w || d.e2eBrowser(tabID: ids[1])?.view.window === w }
+        ctx.expectEqual(d.e2eBrowser(tabID: ids[1])?.id, browserID, "still the same browser after bringing it back")
+        ctx.checkTree(d, "after mini-window round trip")
+      }
+
+      // MARK: Stress
+
+      s.test("stress: 500 tabs (100 parents × 4) — create, scroll, 60 row switches, 40 random drags with invariants", timeout: 900, requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let wsID = await d.e2eCreateWorkspace(title: "E2E 500 \(Int.random(in: 100...999))")
+        await d.e2eSelectWorkspace(id: wsID)
+        var urls: [URL] = [], parents: [Int?] = []
+        for p in 0..<100 {
+          urls.append(try ctx.fixture("/tab", ["n": "\(p * 5)"])); parents.append(nil)
+          let pi = urls.count - 1
+          for c in 1...4 { urls.append(try ctx.fixture("/tab", ["n": "\(p * 5 + c)"])); parents.append(pi) }
+        }
+        let (ids, createMs) = await ctx.measure("stress.create_500_tabs_ms") { await d.e2eCreateTabs(urls: urls, parents: parents, workspaceID: wsID) }
+        ctx.log("created \(ids.count) tabs in \(Int(createMs)) ms")
+        ctx.expectEqual(ctx.order(d, wsID).count, 500, "500 tabs in the workspace")
+        ctx.checkTree(d, "after creating 500")
+        await ctx.checkPersisted(d, "after creating 500")
+        let scroll = try ctx.unwrap(d.e2eSidebarScrollView(), "sidebar scroll view")
+        let timer = E2EFrameTimer()
+
+        try await ctx.step("scroll the 500-row sidebar down and up (frame pacing)") {
+          scroll.contentView.scroll(to: .zero); scroll.reflectScrolledClipView(scroll.contentView)
+          await E2EInput.settle(0.2)
+          let at = scroll.convert(NSPoint(x: scroll.bounds.midX, y: scroll.bounds.midY), to: nil)
+          timer.start(on: w.contentView!)
+          let y0 = scroll.contentView.bounds.origin.y
+          await E2EInput.smoothScroll(dy: -12000, at: at, in: w, duration: 2.0)
+          await E2EInput.settle(0.2)
+          let y1 = scroll.contentView.bounds.origin.y
+          await E2EInput.smoothScroll(dy: 12000, at: at, in: w, duration: 2.0)
+          await E2EInput.settle(0.2)
+          timer.stop()
+          ctx.expect(abs(y1 - y0) > 2000, "sidebar scrolled far down", "\(y0) → \(y1)")
+          ctx.expect(scroll.contentView.bounds.origin.y < y1 - 2000, "and back up", "\(scroll.contentView.bounds.origin.y)")
+          timer.record(into: ctx, prefix: "stress.scroll500")
+        }
+
+        var rng = SeededRandom(seed: 0x5157_4D41)
+        try await ctx.step("60 random row-click switches") {
+          var selectMs: [Double] = [], displayMs: [Double] = []
+          for _ in 0..<60 {
+            let id = ids[Int(rng.next() % UInt64(ids.count))]
+            await d.e2eRevealTab(id: id)
+            guard let f = d.e2eSidebarRowFrame(tabID: id) else { continue }
+            let p = NSPoint(x: f.minX + min(70, f.width / 3), y: f.midY)
+            await E2EInput.move(to: p, in: w)
+            if let e = E2EInput.mouseEvent(.leftMouseDown, at: p, in: w) { E2EInput.dispatch(e) }
+            await E2EInput.settle(0.03)
+            let t0 = e2eNowNs()   // latency is measured from mouse-up (when a click completes)
+            if let e = E2EInput.mouseEvent(.leftMouseUp, at: p, in: w, pressure: 0) { E2EInput.dispatch(e) }
+            var selected: Double?
+            let ok = await ctx.poll(timeout: 2, interval: 0.002) {
+              if selected == nil, d.e2eActiveTabID() == id { selected = Double(e2eNowNs() - t0) / 1e6 }
+              return ctx.isDisplayed(d, w, id)
+            }
+            if let selected { selectMs.append(selected) }
+            if ok { displayMs.append(Double(e2eNowNs() - t0) / 1e6) }
+          }
+          ctx.expect(displayMs.count >= 55, "≥55/60 switches displayed", "\(displayMs.count)")
+          ctx.metric("stress.switch_mouseup_to_selected_ms", samples: selectMs, keepSamples: false)
+          ctx.metric("stress.switch_mouseup_to_displayed_ms", samples: displayMs, keepSamples: false)
+        }
+
+        try await ctx.step("40 random real drags, invariants after each") {
+          let dragTimer = E2EFrameTimer()
+          dragTimer.start(on: w.contentView!)
+          var commitMs: [Double] = []
+          var failures = 0
+          for i in 0..<40 {
+            let tabs = ctx.order(d, wsID)
+            guard tabs.count == 500 else { try ctx.fail("tab count changed to \(tabs.count) before drag \(i)") }
+            let src = tabs[Int(rng.next() % 500)]
+            await d.e2eRevealTab(id: src)
+            let visible = tabs.filter { $0 != src && d.e2eSidebarRowFrame(tabID: $0) != nil && !ctx.isDescendant(d, $0, of: src) }
+            guard !visible.isEmpty else { continue }
+            let dst = visible[Int(rng.next() % UInt64(visible.count))]
+            let above = rng.next() % 2 == 0, indent = rng.next() % 3 == 0
+            let t0 = e2eNowNs()
+            do {
+              let r = try await ctx.drag(d, w, src, onto: dst, above: above, indent: indent, duration: 0.3, quiet: true)
+              commitMs.append(Double(e2eNowNs() - t0) / 1e6)
+              await ctx.afterDrop(d, r, "drag \(i)", persisted: i % 10 == 9, requireProjectionMatch: false)
+            } catch {
+              failures += 1
+              ctx.expect(false, "drag \(i) completed", "\(error)")
+            }
+          }
+          dragTimer.stop()
+          dragTimer.record(into: ctx, prefix: "stress.drag500")
+          ctx.metric("stress.drag_total_ms", samples: commitMs, keepSamples: false)
+          ctx.metric("stress.drag_failures", Double(failures), unit: "count")
+        }
+      }
+
+      // MARK: Links, popup modal (mock engine draws links; real engine uses fixtures)
+
+      s.test("links: target=_blank opens a child sub-page and switches; ⌘-click opens a background sub-page", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let t = try await ctx.workspace(d, "Links", tree: [("opener", [])])
+        let (ws, opener) = (t.ws, t["opener"])
+        try await ctx.clickRow(d, w, opener)
+        try await ctx.waitUntil("opener displayed", timeout: 3) { ctx.isDisplayed(d, w, opener) }
+        if ctx.runner.engineIsMock {
+          try await ctx.clickMockLink(d, w, tabID: opener, index: 1)
+        } else {
+          let b = try ctx.unwrap(d.e2eBrowser(tabID: opener), "opener browser")
+          b.load(try ctx.fixture("/popup/links.html"))
+          try await ctx.waitForJS(b, "window.__ready === true", timeout: 10)
+          await E2EInput.click(at: try await ctx.windowPoint(for: "#blank-opener", handle: b), in: w)
+        }
+        try await ctx.waitUntil("child sub-page created under the opener", timeout: 4) { ctx.children(d, ws, of: opener).count == 1 }
+        let child = ctx.children(d, ws, of: opener)[0]
+        try await ctx.waitUntil("switched to the child", timeout: 3) { d.e2eActiveTabID() == child }
+        ctx.checkTree(d, "after target=_blank")
+        try await ctx.clickRow(d, w, opener)
+        try await ctx.waitUntil("opener displayed again", timeout: 3) { ctx.isDisplayed(d, w, opener) }
+        if ctx.runner.engineIsMock {
+          try await ctx.clickMockLink(d, w, tabID: opener, index: 0, modifiers: .command)
+        } else {
+          let b = d.e2eBrowser(tabID: opener)!
+          await E2EInput.click(at: try await ctx.windowPoint(for: "#plain", handle: b), in: w, modifiers: .command)
+        }
+        try await ctx.waitUntil("background sub-page created", timeout: 4) { ctx.children(d, ws, of: opener).count == 2 }
+        ctx.expectEqual(d.e2eActiveTabID(), opener, "⌘-click keeps the opener active")
+        ctx.checkTree(d, "after ⌘-click")
+        await ctx.checkPersisted(d, "after ⌘-click")
+      }
+
+      s.test("popup: window.open with features shows the tab-scoped popup modal; window.close dismisses it", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let t = try await ctx.workspace(d, "Popup", tree: [("site", [])])
+        let (ws, ids) = (t.ws, [t["site"]])
+        try await ctx.clickRow(d, w, ids[0])
+        try await ctx.waitUntil("site displayed", timeout: 3) { ctx.isDisplayed(d, w, ids[0]) }
+        let tabsBefore = ctx.order(d, ws)
+        if ctx.runner.engineIsMock {
+          try await ctx.clickMockLink(d, w, tabID: ids[0], index: 2)
+        } else {
+          let b = try ctx.unwrap(d.e2eBrowser(tabID: ids[0]), "browser")
+          b.load(try ctx.fixture("/popup/opener.html"))
+          try await ctx.waitForJS(b, "window.__ready === true", timeout: 10)
+          await E2EInput.click(at: try await ctx.windowPoint(for: "#open-manual", handle: b), in: w)
+        }
+        try await ctx.waitUntil("popup modal presented", timeout: 4) { d.e2ePresentedPopupTabID() != nil }
+        let popupID = d.e2ePresentedPopupTabID()!
+        let popup = try ctx.unwrap(d.e2eBrowser(tabID: popupID), "popup browser")
+        try await ctx.waitUntil("popup hosted in the main window", timeout: 3) { popup.view.window === w }
+        ctx.expectEqual(ctx.order(d, ws), tabsBefore, "popup did not create a sidebar tab")
+        ctx.capture(w, "popup-modal")
+        if let mock = popup as? MockBrowserHandle {
+          mock.simulateWindowClose()
+        } else {
+          try await ctx.waitForJS(popup, "window.__ready === true", timeout: 10)
+          await E2EInput.click(at: try await ctx.windowPoint(for: "#authorize", handle: popup), in: w)
+          let b = d.e2eBrowser(tabID: ids[0])!
+          try await ctx.waitForJS(b, "window.__result.pass === true", timeout: 15)
+        }
+        try await ctx.waitUntil("popup dismissed after window.close()", timeout: 4) { d.e2ePresentedPopupTabID() == nil }
+        ctx.checkTree(d, "after popup")
+      }
+
+      s.test("tabs: title / favicon / loading state flow into the sidebar model", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        let url = try ctx.fixture(ctx.runner.engineIsMock ? "/tab" : "/nav/title-change.html", ["n": "77"])
+        let ids = [try await ctx.workspace(d, "State", tree: [("t", [])], urls: [url])["t"]]
+        try await ctx.clickRow(d, w, ids[0])
+        let expected = ctx.runner.engineIsMock ? MockPage.title(for: url) : "Title 5"
+        try await ctx.waitUntil("sidebar title \(expected)", timeout: 10) { ctx.tab(d, ids[0])?.title == expected }
+        try await ctx.waitUntil("not loading", timeout: 5) { ctx.tab(d, ids[0])?.isLoading == false }
+      }
+
+      // MARK: Quit guard
+
+      s.test("quit guard: a single ⌘Q shows \"Quitting Dew?\" and keeps running", requires: shell) { ctx in
+        let (d, w) = try await ctx.shell()
+        await E2EInput.press("q", modifiers: .command, in: w)
+        try await ctx.waitUntil("quit confirmation shown", timeout: 2) { d.e2ePresentedModalIDs().contains { $0.contains("Quitting") } }
+        await ctx.sleep(1.3)
+        ctx.expect(!d.e2ePresentedModalIDs().contains { $0.contains("Quitting") }, "confirmation auto-dismissed after 1 s")
+        ctx.expect(w.isVisible, "app still running")
+      }
+
+      // MARK: Shortcuts / command bar (need the command-bar track's hook)
+
+      s.test("shortcuts: single-key shortcuts vs typing (editable focus) and insert mode", requires: web.union([.commandDriver])) { ctx in
+        let (d, w) = try await ctx.shell()
+        let c = E2EDrivers.commands!
+        let kt = try await ctx.workspace(d, "Keys", tree: [("a", []), ("b", [])], urls: [try ctx.fixture("/focus/editable.html"), try ctx.fixture("/tab", ["n": "60"])])
+        let ids = [kt["a"], kt["b"]]
+        try await ctx.clickRow(d, w, ids[0])
+        let br = try ctx.unwrap(d.e2eBrowser(tabID: ids[0]), "browser")
+        try await ctx.waitForJS(br, "window.__ready === true", timeout: 10)
+        await E2EInput.click(at: try await ctx.windowPoint(for: "#text", handle: br), in: w)
+        try await ctx.waitUntil("page input focused (isEditableFocused)", timeout: 4) { br.state.isEditableFocused }
+        await E2EInput.type("jk", in: w)
+        try await ctx.waitForJS(br, "document.getElementById('text').value === 'jk'", timeout: 4)
+        ctx.expectEqual(d.e2eActiveTabID(), ids[0], "typing 'j'/'k' in an input did not switch tabs")
+        await E2EInput.press(.escape, in: w)
+        try await ctx.waitUntil("blurred", timeout: 4) { !br.state.isEditableFocused }
+        await E2EInput.press("j", in: w)
+        try await ctx.waitUntil("'j' switched to the next tab", timeout: 4) { d.e2eActiveTabID() == ids[1] }
+        try await ctx.clickRow(d, w, ids[0])
+        await E2EInput.press("i", in: w)
+        try await ctx.waitUntil("insert mode on", timeout: 3) { c.e2eIsInsertMode }
+        await E2EInput.press("j", in: w)
+        await E2EInput.settle(0.3)
+        ctx.expectEqual(d.e2eActiveTabID(), ids[0], "'j' ignored by Dew in insert mode")
+        await E2EInput.press(.escape, modifiers: .command, in: w)
+        try await ctx.waitUntil("insert mode off", timeout: 3) { !c.e2eIsInsertMode }
+      }
+
+      s.test("command bar: open with Space, type a URL, Enter navigates", requires: shell.union([.commandDriver])) { ctx in
+        let (d, w) = try await ctx.shell()
+        let c = E2EDrivers.commands!
+        let ct = try await ctx.workspace(d, "Cmd", tree: [("a", [])])
+        let (ws, ids) = (ct.ws, [ct["a"]])
+        try await ctx.clickRow(d, w, ids[0])
+        await E2EInput.click(at: NSPoint(x: w.contentView!.bounds.midX, y: w.contentView!.bounds.midY), in: w)
+        await E2EInput.press(.space, in: w)
+        try await ctx.waitUntil("command bar open", timeout: 3) { c.e2eIsCommandBarOpen }
+        let target = try ctx.fixture("/nav/c.html")
+        let v0 = c.e2eCommandBarResultsVersion
+        await E2EInput.type(target.absoluteString, in: w, interval: 0.005)
+        try await ctx.waitUntil("results updated", timeout: 3) { c.e2eCommandBarResultsVersion > v0 && !c.e2eCommandBarResults().isEmpty }
+        await E2EInput.press(.returnKey, in: w)
+        try await ctx.waitUntil("navigated to /nav/c.html", timeout: 10) {
+          d.e2eWorkspaces().first { $0.id == ws }?.tabs.contains { $0.url?.path == "/nav/c.html" } ?? false
+        }
+        ctx.expect(!c.e2eIsCommandBarOpen, "command bar closed after execute")
+      }
+    }
+  }
+
+  // MARK: Relaunch persistence (two launches on one profile: scripts/run-e2e.sh relaunch)
+
+  private func persistWrite() -> E2ESuite {
+    E2ESuite("persist-write", explicitOnly: true) { s in
+      s.summary = "Relaunch phase 1: build a tree (workspaces, sub-pages, side page, drag, close), record it, quit."
+      s.test("shell: build and record the tree, then quit through applicationWillTerminate", requires: [.shellDriver, .foreground, .fixtures]) { ctx in
+        let (d, w) = try await ctx.shell()
+        _ = try await ctx.workspace(d, "Persist B", tree: [("b1", []), ("b2", ["b2a"])])
+        let a = try await ctx.workspace(d, "Persist A", tree: [("a1", ["a1x", "a1y"]), ("a2", []), ("a3", []), ("a4", [])])
+        let first = a.order[0]
+        let r = try await ctx.drag(d, w, a["a3"], onto: first, above: true, indent: false)     // a3 to the top
+        await ctx.afterDrop(d, r, "persist drag")
+        try await ctx.clickRow(d, w, a["a4"])
+        await E2EInput.press("w", modifiers: .command, in: w)                                  // close a4
+        try await ctx.waitUntil("a4 closed", timeout: 3) { ctx.tab(d, a["a4"]) == nil }
+        if let adapter = d as? E2EShellAdapter, let app = adapter.app, let side = adapter.tab(a["a2"]) {
+          app.actions.toggleTabInSideView(side)                                               // a2 → side page
+        }
+        try await ctx.clickRow(d, w, a["a1x"])
+        try await ctx.waitUntil("a1x active", timeout: 3) { d.e2eActiveTabID() == a["a1x"] }
+        let wsA = a.ws
+        let live = d.e2eWorkspaces()
+        ctx.checkTree(d, "before quit")
+        await ctx.checkPersisted(d, "before quit")
+        try ctx.persistExpected(["workspaces": String(decoding: try JSONEncoder().encode(live), as: UTF8.self),
+                                 "currentWorkspace": d.e2eCurrentWorkspaceID() ?? "", "workspaceA": wsA])
+        ctx.log("recorded \(live.count) workspaces, \(live.reduce(0) { $0 + $1.tabs.count }) tabs; the runner quits via applicationWillTerminate")
+      }
+      s.test("shell: quit right after a large change (write-behind still in flight)", requires: [.shellDriver, .foreground, .fixtures]) { ctx in
+        let (d, _) = try await ctx.shell()
+        let ws = await d.e2eCreateWorkspace(title: "Persist Burst")
+        let urls = try (0..<1000).map { try ctx.fixture("/tab", ["n": "\($0)"]) }
+        let ids = await d.e2eCreateTabs(urls: urls, parents: Array(repeating: nil, count: urls.count), workspaceID: ws)
+        ctx.expectEqual(ids.count, 1000, "1000 tabs created")
+        await ctx.sleep(0.17)                     // autosave (150 ms coalescing) hands a large batch to the writer actor
+        await d.e2eCloseTab(id: ids[500])         // one more change, then quit immediately
+        let live = d.e2eWorkspaces()
+        try ctx.persistExpected(["workspaces": String(decoding: try JSONEncoder().encode(live), as: UTF8.self),
+                                 "currentWorkspace": d.e2eCurrentWorkspaceID() ?? ""])
+        ctx.log("recorded burst: quitting now without waiting for the writer (like ⌘Q right after a bulk change)")
+      }
+      s.test("engine: cookie + localStorage written", requires: [.realEngine, .fixtures, .foreground]) { ctx in
+        let token = UUID().uuidString.prefix(8).lowercased()
+        let br = try await ctx.openBrowser(try ctx.fixture("/nav/persist.html", ["mode": "write", "key": "e2e", "value": String(token)]))
+        try await ctx.waitForJS(br.handle, "window.__result.localStorage === '\(token)' && window.__result.cookie === '\(token)'", timeout: 5)
+        try ctx.persistExpected(["engineToken": String(token)])
+      }
+    }
+  }
+
+  private func persistVerify() -> E2ESuite {
+    E2ESuite("persist-verify", explicitOnly: true) { s in
+      s.summary = "Relaunch phase 2: the restored tree is identical."
+      s.test("shell: identical tree after relaunch (ids, order, hierarchy, areas, active pages, current workspace)", requires: [.shellDriver, .foreground]) { ctx in
+        let (d, w) = try await ctx.shell()
+        let exp = ctx.persistedExpected()
+        let json = try ctx.unwrap(exp["workspaces"], "phase-1 record (did persist-write run on this profile?)")
+        let expected = try JSONDecoder().decode([E2EWorkspaceSnapshot].self, from: Data(json.utf8))
+        let live = d.e2eWorkspaces()
+        let problems = E2ETabInvariants.persisted(live: expected, disk: live)
+        ctx.expect(problems.isEmpty, "restored tree equals the recorded tree", problems.prefix(6).map(\.description).joined(separator: "; "))
+        ctx.expectEqual(d.e2eCurrentWorkspaceID(), exp["currentWorkspace"], "current workspace restored")
+        ctx.expectEqual(live.count, expected.count, "workspace count")
+        ctx.expectEqual(live.reduce(0) { $0 + $1.tabs.count }, expected.reduce(0) { $0 + $1.tabs.count }, "tab count")
+        ctx.checkTree(d, "after relaunch")
+        ctx.capture(w, "after-relaunch")
+      }
+      s.test("engine: cookie + localStorage survived relaunch", requires: [.realEngine, .fixtures, .foreground]) { ctx in
+        let token = try ctx.unwrap(ctx.persistedExpected()["engineToken"], "phase-1 token (did persist-write run?)")
+        let br = try await ctx.openBrowser(try ctx.fixture("/nav/persist.html", ["key": "e2e"]))
+        let r = try await ctx.pageResult(br.handle)
+        ctx.expectEqual(r["localStorage"].string, token, "localStorage persisted")
+        ctx.expectEqual(r["cookie"].string, token, "cookie persisted")
+      }
+    }
+  }
+}
+
+// MARK: - UI helpers
+
+struct SeededRandom {
+  var state: UInt64
+  init(seed: UInt64) { state = seed }
+  mutating func next() -> UInt64 {
+    state = state &* 6364136223846793005 &+ 1442695040888963407
+    return state >> 33
+  }
+}
+
+struct E2ETree {
+  var ws: String
+  var byName: [String: String]
+  /// Tab ids in model order right after creation.
+  var order: [String]
+  subscript(name: String) -> String { byName[name] ?? "missing:\(name)" }
+}
+
+struct E2EDragResult {
+  var before: [E2EWorkspaceSnapshot]
+  var started: Bool
+  var projectionMatched: Bool
+  var projection: E2EDragProjection?
+}
+
+extension E2EContext {
+  /// Shell driver + main window, brought to the foreground (ENV-BLOCKED if activation is refused).
+  func shell() async throws -> (any E2EShellDriving, NSWindow) {
+    guard let d = E2EDrivers.shell else { try skip("E2EShellDriving not registered") }
+    await d.e2eWaitUntilReady()
+    let w = try unwrap(d.e2eMainWindow, "main window")
+    try await env.ensureForeground(w)
+    guardWindow = w
+    return (d, w)
+  }
+
+  func tab(_ d: any E2EShellDriving, _ id: String) -> E2ETabSnapshot? { d.e2eWorkspaces().flatMap(\.tabs).first { $0.id == id } }
+  func order(_ d: any E2EShellDriving, _ ws: String) -> [String] { d.e2eWorkspaces().first { $0.id == ws }?.tabs.map(\.id) ?? [] }
+  func children(_ d: any E2EShellDriving, _ ws: String, of parent: String) -> [String] {
+    d.e2eWorkspaces().first { $0.id == ws }?.tabs.filter { $0.parentID == parent }.map(\.id) ?? []
+  }
+  func isDescendant(_ d: any E2EShellDriving, _ id: String, of parent: String) -> Bool { tab(d, id)?.parentID == parent }
+
+  /// Short label for a tab (the `n=` of its fixture URL) for logs.
+  func name(_ d: any E2EShellDriving, _ id: String) -> String {
+    guard let t = tab(d, id) else { return String(id.prefix(6)) }
+    return t.url?.query?.replacingOccurrences(of: "n=", with: "") ?? t.title
+  }
+
+  func describe(_ d: any E2EShellDriving, _ ws: String) -> String {
+    (d.e2eWorkspaces().first { $0.id == ws }?.tabs ?? []).map { t in
+      (t.parentID == nil ? "" : "↳") + (t.url?.query?.replacingOccurrences(of: "n=", with: "") ?? t.title) + (t.area == .main ? "" : "[\(t.area.rawValue)]")
+    }.joined(separator: " ")
+  }
+
+  /// The tab's page view is on screen in `w` (displayed pane).
+  func isDisplayed(_ d: any E2EShellDriving, _ w: NSWindow, _ id: String) -> Bool {
+    guard d.e2eActiveTabID() == id, let b = d.e2eBrowser(tabID: id) else { return false }
+    return b.view.window === w && !b.view.isHiddenOrHasHiddenAncestor
+  }
+
+  /// Fresh workspace with a tree given as [(name, [child names])] created through the normal use cases. Tab URLs are
+  /// fixture pages (`/tab?n=<name>`) unless `urls` is given. `order` is the resulting MODEL order (creation rules
+  /// decide positions, e.g. top-level tabs go first when the workspace has no active tab).
+  func workspace(_ d: any E2EShellDriving, _ title: String, tree: [(String, [String])], urls: [URL]? = nil) async throws -> E2ETree {
+    let ws = await d.e2eCreateWorkspace(title: "E2E \(title) \(Int.random(in: 100...999))")
+    await d.e2eSelectWorkspace(id: ws)
+    try await waitUntil("workspace \(title) current", timeout: 3) { d.e2eCurrentWorkspaceID() == ws }
+    var list: [URL] = [], parents: [Int?] = [], names: [String] = []
+    for (name, kids) in tree {
+      list.append(try urls?[safeIndex: list.count] ?? fixture("/tab", ["n": name])); parents.append(nil); names.append(name)
+      let pi = list.count - 1
+      for k in kids { list.append(try urls?[safeIndex: list.count] ?? fixture("/tab", ["n": k])); parents.append(pi); names.append(k) }
+    }
+    let ids = await d.e2eCreateTabs(urls: list, parents: parents, workspaceID: ws)
+    try require(ids.count == list.count, "created \(list.count) tabs", "\(ids.count)")
+    // Fresh workspaces may carry a seed page; only our tabs matter for order assertions.
+    let ours = Set(ids)
+    for extra in order(d, ws) where !ours.contains(extra) { await d.e2eCloseTab(id: extra) }
+    try await waitUntil("rows laid out", timeout: 3) { ids.count > 12 || ids.allSatisfy { d.e2eSidebarRowFrame(tabID: $0) != nil } }
+    let tree = E2ETree(ws: ws, byName: Dictionary(uniqueKeysWithValues: zip(names, ids)), order: order(d, ws))
+    log("workspace \(title): \(describe(d, ws))")
+    return tree
+  }
+
+  func rowFrame(_ d: any E2EShellDriving, _ id: String) async -> NSRect? {
+    if let f = d.e2eSidebarRowFrame(tabID: id) { return f }
+    await d.e2eRevealTab(id: id)
+    return d.e2eSidebarRowFrame(tabID: id)
+  }
+
+  func clickRow(_ d: any E2EShellDriving, _ w: NSWindow, _ id: String) async throws {
+    try await env.ensureForeground(w)
+    let f = try unwrap(await rowFrame(d, id), "row frame for \(name(d, id))")
+    await E2EInput.click(at: NSPoint(x: f.minX + min(70, f.width / 3), y: f.midY), in: w)
+  }
+
+  /// Clicks one of the links the MockBrowserEngine draws (0 same tab, 1 target=_blank, 2 popup with features).
+  func clickMockLink(_ d: any E2EShellDriving, _ w: NSWindow, tabID: String, index: Int, modifiers: NSEvent.ModifierFlags = []) async throws {
+    let page = try unwrap(d.e2ePageView(tabID: tabID), "page view")
+    let rect = NSRect(x: 40 + CGFloat(index) * 200, y: 190, width: 180, height: 24)   // MockPageView.linkRect (flipped)
+    let yInView = page.isFlipped ? rect.midY : page.bounds.height - rect.midY
+    let p = page.convert(NSPoint(x: rect.minX + 30, y: yInView), to: nil)
+    await E2EInput.click(at: p, in: w, modifiers: modifiers)
+  }
+
+  /// Real posted-event drag of row `id` onto row `target`: upper/lower quarter → above/below; x at 25 % / 75 % of the
+  /// row → top level / sub-page (`indent: nil` leaves x at `indentX`). Adjusts like a user until
+  /// the projection shows the intended slot (rows move as the placeholder moves), then releases.
+  @discardableResult
+  func drag(_ d: any E2EShellDriving, _ w: NSWindow, _ id: String, onto target: String, above: Bool, indent: Bool?,
+            indentX: CGFloat? = nil, duration: TimeInterval = 0.5, quiet: Bool = false) async throws -> E2EDragResult {
+    try await env.ensureForeground(w)
+    let before = d.e2eWorkspaces()
+    let src = try unwrap(await rowFrame(d, id), "source row frame")
+    let g = await E2EDragGesture.begin(at: NSPoint(x: src.minX + src.width * 0.3, y: src.midY), in: w)
+    let dstGuess = d.e2eSidebarRowFrame(tabID: target) ?? src
+    await g.move(to: NSPoint(x: g.position.x + 12, y: g.position.y + (dstGuess.midY > src.midY ? 14 : -14)), duration: 0.06)
+    let started = await poll(timeout: 1.0, interval: 0.01) { d.e2eDragProjection() != nil }
+    if !started {
+      await g.release()
+      try fail("posted mouse drag of row \(name(d, id)) did not start a sidebar drag")
+    }
+    var matched = false
+    for attempt in 0..<5 {
+      guard let dst = d.e2eSidebarRowFrame(tabID: target) else {
+        if !quiet { log("target row not visible (attempt \(attempt))") }
+        break
+      }
+      let y = above ? dst.maxY - dst.height * 0.25 : dst.minY + dst.height * 0.25
+      let fx = indentX ?? ((indent ?? false) ? 0.75 : 0.25)
+      await g.move(to: NSPoint(x: dst.minX + dst.width * fx, y: y), duration: attempt == 0 ? duration : 0.08)
+      await g.hover(0.05)
+      if let p = d.e2eDragProjection(), p.anchorTabID == target, p.above == above, indent == nil || p.indent == indent {
+        matched = true
+        break
+      }
+    }
+    let projection = d.e2eDragProjection()
+    await g.release()
+    _ = await poll(timeout: 1.5, interval: 0.01) { d.e2eDragProjection() == nil }
+    await E2EInput.settle(0.05)
+    if !quiet { log("drag \(name(d, id)) → \(above ? "above" : "below") \(name(d, target)) indent=\(indent.map { "\($0)" } ?? "x") matched=\(matched)") }
+    return E2EDragResult(before: before, started: started, projectionMatched: matched, projection: projection)
+  }
+
+  /// Drag of row `id` to an arbitrary window point (workspace tile, "+", …), asserting the hovered target kind.
+  @discardableResult
+  func drag(_ d: any E2EShellDriving, _ w: NSWindow, _ id: String, toPoint p: NSPoint, expectTarget: String?) async throws -> E2EDragResult {
+    try await env.ensureForeground(w)
+    let before = d.e2eWorkspaces()
+    let src = try unwrap(await rowFrame(d, id), "source row frame")
+    let g = await E2EDragGesture.begin(at: NSPoint(x: src.minX + src.width * 0.3, y: src.midY), in: w)
+    await g.move(to: NSPoint(x: g.position.x + 12, y: g.position.y + 14), duration: 0.06)
+    let started = await poll(timeout: 1.0, interval: 0.01) { d.e2eDragProjection() != nil }
+    if !started { await g.release(); try fail("posted mouse drag of row \(name(d, id)) did not start a sidebar drag") }
+    await g.move(to: p, duration: 0.45)
+    await g.hover(0.1)
+    let hovered = (d as? E2EShellAdapter)?.dragHoveredTarget()
+    if hovered != expectTarget {
+      log("drop point \(p) (window coords); projection \(String(describing: d.e2eDragProjection())); tiles \((d as? E2EShellAdapter)?.debugDropFrames() ?? "")")
+      capture(w, "drag-to-point-miss")
+    }
+    if let expectTarget, d is E2EShellAdapter { expectEqual(hovered, expectTarget, "hovering the \(expectTarget) drop target") }
+    let projection = d.e2eDragProjection()
+    await g.release()
+    _ = await poll(timeout: 1.5, interval: 0.01) { d.e2eDragProjection() == nil }
+    return E2EDragResult(before: before, started: started, projectionMatched: hovered == expectTarget, projection: projection)
+  }
+
+  /// After every drop: projection reached the intended slot, drag ended, no tab lost/duplicated, invariants 1–10
+  /// (+ 11 persistence read-back when `persisted`).
+  func afterDrop(_ d: any E2EShellDriving, _ r: E2EDragResult, _ what: String, persisted: Bool = false, requireProjectionMatch: Bool = true) async {
+    if requireProjectionMatch { expect(r.projectionMatched, "\(what): projection reached the intended slot", "\(String(describing: r.projection))") }
+    expect(d.e2eDragProjection() == nil, "\(what): drag ended")
+    let problems = E2ETabInvariants.conservation(before: r.before, after: d.e2eWorkspaces())
+    expect(problems.isEmpty, "\(what): no tab lost or duplicated", problems.joined(separator: "; "))
+    checkTree(d, "after \(what)")
+    if persisted { await checkPersisted(d, "after \(what)") }
+  }
+
+  /// Invariants 1–10 on the live tree.
+  @discardableResult
+  func checkTree(_ d: any E2EShellDriving, _ when: String) -> Bool {
+    let v = E2ETabInvariants.check(d.e2eWorkspaces(), context: d.e2eTreeContext())
+    return expect(v.isEmpty, "invariants hold \(when)", v.prefix(5).map(\.description).joined(separator: "; "))
+  }
+
+  /// Invariant 11: after all queued writes finished, the tree read back from disk equals the live tree.
+  @discardableResult
+  func checkPersisted(_ d: any E2EShellDriving, _ when: String) async -> Bool {
+    guard let disk = await d.e2eReloadPersistedWorkspaces() else { log("persistence read-back unavailable"); return true }
+    let p = E2ETabInvariants.persisted(live: d.e2eWorkspaces(), disk: disk)
+    return expect(p.isEmpty, "invariant 11: persisted tree equals live tree \(when)", p.prefix(5).map(\.description).joined(separator: "; "))
+  }
+
+  /// Point for a page element when the browser lives in the app's UI (no E2EBrowser wrapper).
+  func windowPoint(for selector: String, handle: any BrowserHandle) async throws -> NSPoint {
+    let r = try await js(handle, "F.rect(\(jsString(selector)))")
+    guard let cx = r["cx"].double, let cy = r["cy"].double else { try fail("element \(selector) not found") }
+    let zoom = pow(1.2, handle.state.zoomLevel)
+    let v = handle.view
+    return v.convert(NSPoint(x: cx * zoom, y: v.isFlipped ? cy * zoom : v.bounds.height - cy * zoom), to: nil)
+  }
+
+  // Relaunch expectations live in the (shared) user-data directory.
+  private var expectedURL: URL { runner.options.resolvedUserDataDirectory.appendingPathComponent("e2e-persist-expected.json") }
+
+  func persistExpected(_ values: [String: String]) throws {
+    var cur = persistedExpected()
+    cur.merge(values) { $1 }
+    try JSONSerialization.data(withJSONObject: cur, options: [.prettyPrinted]).write(to: expectedURL)
+  }
+
+  func persistedExpected() -> [String: String] {
+    guard let d = try? Data(contentsOf: expectedURL), let o = try? JSONSerialization.jsonObject(with: d) as? [String: String] else { return [:] }
+    return o
+  }
+}
+
+extension Array {
+  subscript(safeIndex i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
+}
+
+/// Current mode of the main run loop ("kCFRunLoopDefaultMode", "NSEventTrackingRunLoopMode", …).
+func e2eMainRunLoopMode() -> String {
+  (CFRunLoopCopyCurrentMode(CFRunLoopGetMain()).map { $0.rawValue as String }) ?? "none"
+}

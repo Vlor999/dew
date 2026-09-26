@@ -1,0 +1,318 @@
+import AppKit
+import DewCore
+
+/// Launch milestones (epoch seconds) captured from `E2EHooks.install` onwards.
+@MainActor
+final class E2ELaunchTimeline {
+  let processStart: Double = E2EProcess.startTime() ?? Date().timeIntervalSince1970
+  var marks: [String: Double] = [:]
+  func mark(_ name: String) { if marks[name] == nil { marks[name] = Date().timeIntervalSince1970 } }
+  /// ms since process start.
+  func relative() -> [String: Double] { marks.mapValues { (($0 - processStart) * 1000 * 10).rounded() / 10 } }
+}
+
+/// Runs the selected suites inside the app, writes `results.json` (+ artifacts) and exits with a status:
+/// 0 = all ran tests passed, 1 = failures/errors, 2 = bad invocation, 3 = only env-blocked problems.
+@MainActor
+final class E2ERunner {
+  let options: LaunchOptions
+  let engine: any BrowserEngine
+  let engineIsMock: Bool
+  let outputDirectory: URL
+  let fixtures: E2EFixtures?
+  let environment = E2EEnvironment()
+  let timeline: E2ELaunchTimeline
+  weak var appDelegate: AppDelegate?
+  var browserCounter = 0
+  private(set) var fixturesHealthy = false
+  private var retained: [ObjectIdentifier: AnyObject] = [:]
+  /// Interim UI hook (see Adapters/E2EShellAdapter.swift) when the UI track has not registered one.
+  private var shellAdapter: E2EShellAdapter?
+  private var results: [E2ETestResult] = []
+  private var crashReports: [String] = []
+  private let runStart = Date()
+  private let runStartNs = e2eNowNs()
+  private var finished = false
+
+  init(options: LaunchOptions, appDelegate: AppDelegate, timeline: E2ELaunchTimeline) {
+    self.options = options
+    self.appDelegate = appDelegate
+    self.engine = appDelegate.engine
+    self.engineIsMock = appDelegate.engine is MockBrowserEngine
+    self.timeline = timeline
+    let pid = ProcessInfo.processInfo.processIdentifier
+    self.outputDirectory = options.e2eOutput ?? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("dew-e2e-\(pid)")
+    self.fixtures = options.fixturesURL.map { E2EFixtures(baseURL: $0) }
+    try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+    try? "\(pid)\n".write(to: outputDirectory.appendingPathComponent("pid"), atomically: true, encoding: .utf8)
+  }
+
+  func retain(_ o: AnyObject) { retained[ObjectIdentifier(o)] = o }
+  func release(_ o: AnyObject) { retained[ObjectIdentifier(o)] = nil }
+
+  var spec: String { options.e2eSuite ?? "all" }
+
+  // MARK: Run
+
+  func start() {
+    Task { @MainActor in await self.run() }
+  }
+
+  private func run() async {
+    timeline.mark("runnerStarted")
+    let all = E2ERegistry.allSuites()
+    if spec == "list" {
+      writeCatalog(all)
+      await finish(exitCode: 0)
+      return
+    }
+    let selection = E2ERegistry.select(spec, from: all)
+    if selection.isEmpty || selection.allSatisfy({ $0.1.isEmpty }) {
+      e2eLog.error("no tests match --e2e=\(self.spec, privacy: .public)")
+      writeCatalog(all)
+      await finish(exitCode: 2, note: "no tests match '\(spec)'; available: \(all.map(\.name).joined(separator: ", "))")
+      return
+    }
+    if E2EDrivers.shell == nil, let delegate = appDelegate, delegate.appState != nil {
+      let adapter = E2EShellAdapter(appDelegate: delegate)
+      shellAdapter = adapter
+      E2EDrivers.shell = adapter
+      e2eLog.notice("using interim E2EShellAdapter over AppState")
+    }
+    if let fixtures {
+      fixturesHealthy = await fixtures.loadConfig()
+      if !fixturesHealthy { e2eLog.error("fixture server \(fixtures.baseURL, privacy: .public) unreachable") }
+    }
+    let total = selection.reduce(0) { $0 + $1.1.count }
+    var index = 0
+    for (suite, tests) in selection {
+      let suiteCtx = E2ESuiteContext(runner: self, suite: suite.name)
+      let crashSince = Date().addingTimeInterval(-1)
+      var suiteBlock: (E2EStatus, String)?
+      if let setUp = suite.setUp {
+        switch await withTimeout(180, { try await setUp(suiteCtx) }) {
+        case .finished: break
+        case .timedOut: suiteBlock = (.error, "suite setUp timed out")
+        case .threw(let e as E2ESkip): suiteBlock = (.skipped, "setUp: \(e.description)")
+        case .threw(let e as E2EEnvBlocked): suiteBlock = (.envBlocked, "setUp: \(e.description)")
+        case .threw(let e): suiteBlock = (.error, "setUp failed: \(e)")
+        }
+      }
+      for test in tests {
+        index += 1
+        writeProgress(current: "\(suite.name)/\(test.name)", index: index, total: total)
+        let r: E2ETestResult
+        if let (status, reason) = suiteBlock {
+          r = E2ETestResult(suite: suite.name, name: test.name, status: status, reason: reason, startedAt: Date(), durationMs: 0,
+                            assertions: [], steps: [], metrics: [], artifacts: [], log: [], tags: test.tags)
+        } else {
+          r = await runTest(test, suite: suite, suiteCtx: suiteCtx)
+        }
+        results.append(r)
+        e2eLog.notice("\(r.status.rawValue, privacy: .public) \(suite.name, privacy: .public)/\(test.name, privacy: .public) \(Int(r.durationMs))ms \(r.reason ?? "", privacy: .public)")
+        writeResults(complete: false)
+      }
+      if let tearDown = suite.tearDown { _ = await withTimeout(60, { await tearDown(suiteCtx) }) }
+      scanCrashReports(suite: suite.name, since: crashSince)
+      writeResults(complete: false)
+    }
+    await finish(exitCode: exitCode())
+  }
+
+  private func requirementProblem(_ test: E2ETestCase) -> (E2EStatus, String)? {
+    for req in test.requirements.sorted(by: { $0.rawValue < $1.rawValue }) {
+      switch req {
+      case .realEngine where engineIsMock: return (.skipped, "requires the Chromium engine (mock engine in use)")
+      case .fixtures where fixtures == nil: return (.skipped, "requires --fixtures-url")
+      case .fixtures where !fixturesHealthy: return (.error, "fixture server unreachable at \(fixtures!.baseURL)")
+      case .shellDriver where E2EDrivers.shell == nil: return (.skipped, "UI hook E2EShellDriving not registered (UI track)")
+      case .commandDriver where E2EDrivers.commands == nil: return (.skipped, "hook E2ECommandDriving not registered (command-bar track)")
+      case .inProcessGPU where !options.inProcessGPU: return (.skipped, "requires --in-process-gpu for pixel captures")
+      default: continue
+      }
+    }
+    return nil
+  }
+
+  private func runTest(_ test: E2ETestCase, suite: E2ESuite, suiteCtx: E2ESuiteContext) async -> E2ETestResult {
+    let started = Date()
+    let t0 = e2eNowNs()
+    if let (status, reason) = requirementProblem(test) {
+      return E2ETestResult(suite: suite.name, name: test.name, status: status, reason: reason, startedAt: started, durationMs: 0,
+                           assertions: [], steps: [], metrics: [], artifacts: [], log: [], tags: test.tags)
+    }
+    let ctx = E2EContext(runner: self, suiteContext: suiteCtx, test: test.name)
+    let ghostBefore = environment.ghostKeyEvents.count
+    let focusBefore = environment.focusLosses.count
+    let signpost = e2eSignposter.beginInterval("test", id: e2eSignposter.makeSignpostID(), "\(suite.name, privacy: .public)/\(test.name, privacy: .public)")
+    let outcome = await withTimeout(test.timeout, { try await test.body(ctx) })
+    e2eSignposter.endInterval("test", signpost)
+    _ = await withTimeout(30, { await ctx.runCleanups() })
+    let ghostKeys = environment.ghostKeyEvents.count - ghostBefore
+    if ghostKeys > 0 && !engineIsMock {
+      let classes = environment.ghostKeyEvents.suffix(ghostKeys).map(\.className)
+      ctx.expect(false, "no engine-owned (ghost) window became key during the test", "\(ghostKeys)× \(Set(classes).sorted().joined(separator: ","))")
+    }
+    var status: E2EStatus
+    var reason: String?
+    let anyFailed = ctx.assertions.contains { !$0.passed }
+    switch outcome {
+    case .finished: status = anyFailed ? .failed : .passed
+    case .timedOut: status = .failed; reason = "timed out after \(Int(test.timeout))s"
+    case .threw(let e as E2ESkip): status = anyFailed ? .failed : .skipped; reason = e.description
+    case .threw(let e as E2EEnvBlocked): status = .envBlocked; reason = e.description
+    case .threw(let e as E2EFailure): status = .failed; reason = e.description
+    case .threw(let e): status = .error; reason = "\(type(of: e)): \(e)"
+    }
+    if status == .failed && reason == nil { reason = ctx.assertions.first { !$0.passed }.map { $0.description + ($0.detail.map { " — \($0)" } ?? "") } }
+    // Results under a focus steal are unreliable (clicks activate instead of clicking, keys go elsewhere).
+    let losses = environment.focusLosses.dropFirst(focusBefore)
+    if (status == .failed || status == .error), let loss = losses.first, test.requirements.contains(.foreground) {
+      status = .envBlocked
+      reason = "app lost focus during the test (frontmost: \(loss.frontmost)); failure not attributable — \(reason ?? "")"
+    }
+    if (status == .failed || status == .error), let w = ctx.guardWindow ?? NSApp.keyWindow {
+      ctx.capture(w, "failure")
+    }
+    return E2ETestResult(suite: suite.name, name: test.name, status: status, reason: reason, startedAt: started,
+                         durationMs: Double(e2eNowNs() - t0) / 1e6, assertions: ctx.assertions, steps: ctx.steps, metrics: ctx.metrics,
+                         artifacts: ctx.artifacts, log: ctx.logLines, tags: test.tags)
+  }
+
+  // MARK: Crash reports
+
+  private func scanCrashReports(suite: String, since: Date) {
+    let reports = E2EEnvironment.crashReports(since: since)
+    guard !reports.isEmpty else { return }
+    let dir = outputDirectory.appendingPathComponent("crash", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    var copied: [String] = []
+    for r in reports where !crashReports.contains(r.lastPathComponent) {
+      try? FileManager.default.copyItem(at: r, to: dir.appendingPathComponent(r.lastPathComponent))
+      copied.append("crash/" + r.lastPathComponent)
+      crashReports.append(r.lastPathComponent)
+    }
+    guard !copied.isEmpty else { return }
+    results.append(E2ETestResult(suite: suite, name: "no crash reports", status: .failed,
+                                 reason: "\(copied.count) new Dew crash/hang report(s) during suite", startedAt: Date(), durationMs: 0,
+                                 assertions: [E2EAssertion(description: "no new ~/Library/Logs/DiagnosticReports/Dew*", passed: false,
+                                                           detail: copied.joined(separator: ", "), atMs: 0)],
+                                 steps: [], metrics: [], artifacts: copied, log: [], tags: ["crash"]))
+  }
+
+  // MARK: Output
+
+  private func summary() -> [String: Int] {
+    var s: [String: Int] = [:]
+    for r in results { s[r.status.rawValue, default: 0] += 1 }
+    s["total"] = results.count
+    return s
+  }
+
+  private func exitCode() -> Int32 {
+    if results.contains(where: { $0.status == .failed || $0.status == .error }) { return 1 }
+    if results.contains(where: { $0.status == .envBlocked }) { return 3 }
+    return 0
+  }
+
+  private func environmentInfo() -> E2EEnvironmentInfo {
+    let bundle = Bundle.main
+    let version = "\(bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "?") (\(bundle.object(forInfoDictionaryKey: "CFBundleVersion") ?? "?"))"
+    var size = 0
+    sysctlbyname("hw.model", nil, &size, nil, 0)
+    var model = [CChar](repeating: 0, count: max(1, size))
+    sysctlbyname("hw.model", &model, &size, nil, 0)
+    return E2EEnvironmentInfo(appVersion: version, engine: engine.versionDescription, engineIsMock: engineIsMock,
+                              macOS: ProcessInfo.processInfo.operatingSystemVersionString, arguments: CommandLine.arguments,
+                              pid: ProcessInfo.processInfo.processIdentifier, fixturesURL: fixtures?.baseURL.absoluteString,
+                              inProcessGPU: options.inProcessGPU, hardware: cString(model))
+  }
+
+  private func writeResults(complete: Bool, exitCode code: Int32? = nil) {
+    let run = E2ERunResult(requested: spec, startedAt: runStart, finishedAt: complete ? Date() : nil,
+                           durationMs: Double(e2eNowNs() - runStartNs) / 1e6, environment: environmentInfo(), tests: results,
+                           crashReports: crashReports, launch: timeline.relative(), summary: summary(), exitCode: code ?? exitCode(),
+                           complete: complete)
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    enc.dateEncodingStrategy = .iso8601
+    enc.nonConformingFloatEncodingStrategy = .convertToString(positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
+    if let data = try? enc.encode(run) {
+      try? data.write(to: outputDirectory.appendingPathComponent("results.json"), options: .atomic)
+    }
+  }
+
+  private func writeProgress(current: String, index: Int, total: Int) {
+    let obj: [String: Any] = ["current": current, "index": index, "total": total, "time": Date().timeIntervalSince1970]
+    if let data = try? JSONSerialization.data(withJSONObject: obj) {
+      try? data.write(to: outputDirectory.appendingPathComponent("progress.json"), options: .atomic)
+    }
+  }
+
+  private func writeCatalog(_ suites: [E2ESuite]) {
+    let cat = suites.map { s -> [String: Any] in
+      ["suite": s.name, "explicitOnly": s.explicitOnly, "summary": s.summary,
+       "tests": s.tests.map { ["name": $0.name, "tags": $0.tags, "timeout": $0.timeout, "requires": $0.requirements.map(\.rawValue).sorted()] }]
+    }
+    if let data = try? JSONSerialization.data(withJSONObject: cat, options: [.prettyPrinted, .sortedKeys]) {
+      try? data.write(to: outputDirectory.appendingPathComponent("catalog.json"), options: .atomic)
+    }
+  }
+
+  // MARK: Exit
+
+  private func finish(exitCode code: Int32, note: String? = nil) async {
+    guard !finished else { return }
+    finished = true
+    if let note { e2eLog.error("\(note, privacy: .public)") }
+    writeResults(complete: true, exitCode: code)
+    try? "\(code)\n".write(to: outputDirectory.appendingPathComponent("done"), atomically: true, encoding: .utf8)
+    // Hard deadline: never hang the caller if Chromium teardown stalls.
+    let deadline = options.passthroughSwitches["e2e-exit-timeout"].flatMap { $0 }.flatMap(Double.init) ?? 20
+    Thread.detachNewThread {
+      Thread.sleep(forTimeInterval: deadline)
+      _exit(code)
+    }
+    for (_, o) in retained { (o as? E2EBrowser)?.handle.close(force: true) }
+    retained.removeAll()
+    // Quit like the app does (flush state) without the ⌘Q guard: NSApp.terminate would consult
+    // applicationShouldTerminate with whatever NSApp.currentEvent happens to be.
+    appDelegate?.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification, object: NSApp))
+    if !engineIsMock {
+      _ = await withTimeout(deadline - 2, { await self.engine.shutdown() })
+    }
+    exit(code)
+  }
+}
+
+// MARK: - Timeout helper
+
+enum E2EOutcome { case finished, threw(Error), timedOut }
+
+@MainActor
+private final class E2EOnce {
+  var done = false
+  var timer: Task<Void, Never>?
+  var work: Task<Void, Never>?
+  func claim() -> Bool { if done { return false }; done = true; return true }
+}
+
+/// Races `body` against a timer. A body that never returns is abandoned (tests must not rely on cancellation).
+@MainActor
+func withTimeout(_ seconds: TimeInterval, _ body: @escaping @MainActor @Sendable () async throws -> Void) async -> E2EOutcome {
+  await withCheckedContinuation { (cont: CheckedContinuation<E2EOutcome, Never>) in
+    let once = E2EOnce()
+    once.work = Task { @MainActor in
+      do {
+        try await body()
+        if once.claim() { once.timer?.cancel(); cont.resume(returning: .finished) }
+      } catch {
+        if once.claim() { once.timer?.cancel(); cont.resume(returning: .threw(error)) }
+      }
+    }
+    once.timer = Task { @MainActor in
+      try? await Task.sleep(nanoseconds: UInt64(max(0.01, seconds) * 1e9))
+      if once.claim() { once.work?.cancel(); cont.resume(returning: .timedOut) }
+    }
+  }
+}

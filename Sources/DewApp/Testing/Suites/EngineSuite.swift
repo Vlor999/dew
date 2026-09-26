@@ -1,0 +1,739 @@
+import AppKit
+import DewCore
+
+/// Contract-level E2E of the Chromium engine (BrowserEngine/BrowserHandle/delegates) in dedicated test windows,
+/// driven with real synthetic input and asserted via page state (window.__result), delegate callbacks and the
+/// fixture server. Covers acceptance criteria 2, 4, 5, 6, 7 (engine side).
+final class EngineSuites: E2ESuiteProvider {
+  override func suites() -> [E2ESuite] {
+    [E2ESuite("engine") { s in
+      s.summary = "Chromium engine contract: navigation, state, popups+opener, PiP, Document PiP, media permissions, WebRTC/canvas/WebGL, downloads, dialogs, find, zoom, focus, keys, extensions, crash recovery."
+      s.setUp = { sc in
+        let probe = E2EEngineProbe(downloadDirectory: sc.runner.outputDirectory.appendingPathComponent("downloads", isDirectory: true))
+        probe.forward = sc.runner.engine.delegate
+        sc.storage["previousDelegate"] = sc.runner.engine.delegate as AnyObject?
+        sc.runner.engine.delegate = probe
+        sc.storage["engineProbe"] = probe
+      }
+      s.tearDown = { sc in
+        sc.runner.engine.delegate = sc.storage["previousDelegate"] as? any BrowserEngineDelegate
+      }
+      let web: Set<E2ERequirement> = [.realEngine, .fixtures, .foreground]
+
+      // MARK: Boot
+      s.test("boot: Chromium engine is running (not the mock fallback)") { ctx in
+        if ctx.runner.options.mockEngine { try ctx.skip("--mock-engine requested") }
+        ctx.expect(!ctx.runner.engineIsMock, "real engine started", "DewEngineBootstrap.start returned nil → MockBrowserEngine")
+        ctx.expect(ctx.engine.versionDescription.contains("Chromium") || ctx.engine.versionDescription.contains("CEF"),
+                   "version mentions Chromium/CEF", ctx.engine.versionDescription)
+        ctx.log("engine: \(ctx.engine.versionDescription)")
+        let snap = E2EProcess.snapshot()
+        ctx.metric("boot.helpers", Double(snap.helperCount), unit: "count")
+        ctx.metric("boot.rss_mb", Double(snap.residentBytes) / 1_048_576, unit: "MB")
+      }
+
+      // MARK: Navigation & state
+      s.test("nav: load, title/url/loading state, back/forward/reload, history, same-document", requires: web) { ctx in
+        let f = ctx.fixtures!
+        await f.resetHits()
+        let a = try ctx.fixture("/nav/a.html"), b = try ctx.fixture("/nav/b.html")
+        let br = try await ctx.openBrowser(a)
+        try await ctx.step("A loaded") {
+          ctx.expectEqual(br.state.title, "Nav A", "title")
+          ctx.expectEqual(br.state.url?.path, "/nav/a.html", "committed url")
+          ctx.expect(!br.state.isLoading && br.state.progress >= 0.99, "not loading, progress 1", "\(br.state.isLoading) \(br.state.progress)")
+          ctx.expect(!br.state.canGoBack, "cannot go back yet")
+          ctx.expect(br.probe.changes(.url) > 0 && br.probe.changes(.title) > 0 && br.probe.changes(.loading) > 0, "url/title/loading callbacks delivered")
+        }
+        try await ctx.step("navigate to B") {
+          br.handle.load(b)
+          try await ctx.waitForLoad(br, url: b)
+          try await ctx.waitUntil("title Nav B + canGoBack", timeout: 5) { br.state.title == "Nav B" && br.state.canGoBack }
+        }
+        try await ctx.step("back / forward") {
+          br.handle.goBack()
+          try await ctx.waitUntil("back to A", timeout: 10) { br.state.title == "Nav A" && br.state.canGoForward && !br.state.isLoading }
+          br.handle.goForward()
+          try await ctx.waitUntil("forward to B", timeout: 10) { br.state.title == "Nav B" && !br.state.isLoading }
+        }
+        try await ctx.step("reload re-requests the document") {
+          let hits = await f.hits("/nav/b.html")
+          let load1 = try await ctx.js(br.handle, "window.__loadId").string
+          br.handle.reload(ignoringCache: false)
+          try await ctx.waitUntil("reloaded (new __loadId)", timeout: 10) {
+            (try? await ctx.js(br.handle, "window.__ready && window.__loadId").string).map { $0 != load1 } ?? false
+          }
+          ctx.expectEqual(await f.hits("/nav/b.html"), hits + 1, "server saw exactly one more request")
+        }
+        try await ctx.step("navigationHistory") {
+          let h = await br.handle.navigationHistory()
+          ctx.expect(h.count >= 2, "≥2 entries", "\(h)")
+          ctx.expect(h.contains { $0.offset == 0 && $0.url?.path == "/nav/b.html" }, "current entry at offset 0 is B", "\(h)")
+          ctx.expect(h.contains { $0.offset == -1 && $0.url?.path == "/nav/a.html" }, "A at offset -1", "\(h)")
+        }
+        try await ctx.step("same-document: hash + pushState") {
+          try await ctx.click("#hash", in: br)
+          try await ctx.waitUntil("url fragment #section", timeout: 5) { br.state.url?.fragment == "section" }
+          try await ctx.click("#push", in: br)
+          try await ctx.waitUntil("pushState url + title", timeout: 5) { br.state.url?.query == "pushed=1" && br.state.title == "Nav B pushed" }
+        }
+      }
+
+      s.test("nav: stopLoading on a hanging request", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/nav/a.html"))
+        br.handle.load(try ctx.fixture("/hang"))
+        try await ctx.waitUntil("loading started", timeout: 5) { br.state.isLoading }
+        br.handle.stopLoading()
+        try await ctx.waitUntil("stopped", timeout: 5) { !br.state.isLoading }
+        ctx.expectEqual(br.state.url?.path, "/nav/a.html", "stays on the committed page")
+      }
+
+      s.test("nav: title and favicon updates flow to the delegate", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/nav/title-change.html"))
+        try await ctx.waitUntil("title reached 'Title 5'", timeout: 8) { br.state.title == "Title 5" }
+        ctx.expect(br.probe.changes(.title) >= 5, "≥5 title callbacks", "\(br.probe.changes(.title))")
+        try await ctx.waitUntil("favicon callback(s)", timeout: 8) { br.probe.faviconUpdates >= 1 }
+        ctx.expect(br.state.faviconURL != nil, "faviconURL set")
+        try await ctx.waitUntil("favicon changed after script swap", timeout: 8) { br.state.faviconURL?.query?.contains("0ea5e9") ?? false }
+      }
+
+      s.test("nav: navigation policy sees main/sub-frame requests and can cancel", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/nav/a.html"))
+        br.probe.navigationPolicy = { $0.url.path == "/nav/c.html" ? .cancel : .allow }
+        try await ctx.click("#to-c", in: br)
+        try await ctx.waitUntil("policy asked for /nav/c.html", timeout: 5) { br.probe.navigationRequests.contains { $0.url.path == "/nav/c.html" } }
+        if let r = br.probe.navigationRequests.last(where: { $0.url.path == "/nav/c.html" }) {
+          ctx.expect(r.isMainFrame, "isMainFrame")
+          ctx.expect(r.userGesture, "userGesture for a clicked link")
+          ctx.expect(!r.isRedirect, "not a redirect")
+          ctx.log("transition: \(r.transition)")
+        }
+        await ctx.sleep(0.8)
+        ctx.expectEqual(br.state.url?.path, "/nav/a.html", "cancelled navigation did not commit")
+        br.probe.navigationPolicy = { _ in .allow }
+        br.handle.load(try ctx.fixture("/stress/iframes", ["n": "2"]))
+        try await ctx.waitUntil("sub-frame requests reported", timeout: 10) { br.probe.navigationRequests.contains { !$0.isMainFrame && $0.url.path == "/stress/frame.html" } }
+      }
+
+      s.test("nav: network errors map to LoadError codes", requires: web) { ctx in
+        let f = ctx.fixtures!
+        let br = try await ctx.openBrowser(try ctx.fixture("/nav/a.html"))
+        let cases: [(String, URL, Int)] = [
+          ("connection refused", f.refusedOrigin ?? URL(string: "http://127.0.0.1:1/")!, -102),
+          ("DNS failure", f.invalidHostURL ?? URL(string: "http://dew-e2e-does-not-exist.invalid/")!, -105),
+          ("redirect loop", f.url("/redirect-loop"), -310),
+        ]
+        for (name, url, code) in cases {
+          try await ctx.step(name) {
+            br.handle.load(url)
+            try await ctx.waitUntil("\(name) → \(code)", timeout: 15) { br.state.lastError?.code == code && !br.state.isLoading }
+          }
+        }
+        try await ctx.step("HTTP 404 is a page, not a net error") {
+          br.handle.load(f.url("/status/404"))
+          try await ctx.waitForLoad(br, url: f.url("/status/404"))
+          ctx.expect(br.state.lastError == nil, "no lastError for 404", "\(String(describing: br.state.lastError))")
+          ctx.expectEqual(br.state.title, "Status 404", "404 page rendered")
+        }
+      }
+
+      s.test("auth: HTTP Basic credentials via requestsHTTPAuth", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/nav/a.html"))
+        br.probe.httpAuthCredentials = ("dew", "os")
+        let url = try ctx.fixture("/auth/basic", ["user": "dew", "pass": "os"])
+        br.handle.load(url)
+        try await ctx.waitUntil("authorized page", timeout: 10) { br.state.title == "Authorized" }
+        ctx.expect(br.probe.authRequests.contains { $0.realm == "Dew E2E" }, "auth request with realm", "\(br.probe.authRequests)")
+      }
+
+      // MARK: Popups
+      for (flow, button, expectPopup) in [("sized", "#open-sized", true), ("async", "#open-async", true), ("unsized", "#open-unsized", false), ("empty-url", "#open-empty", true)] {
+        s.test("popup: OAuth \(flow) — opener kept, token posted, popup closes", requires: web) { ctx in
+          let f = ctx.fixtures!
+          await f.clearReports()
+          let br = try await ctx.openBrowser(try ctx.fixture("/popup/opener.html"))
+          var child: E2EBrowser?
+          br.probe.onChild = { c in child = ctx.adoptChild(c, name: "oauth-popup") }
+          try await ctx.click(button, in: br)
+          try await ctx.waitUntil("willOpen + didOpenChild", timeout: 10) { !br.probe.openRequests.isEmpty && child != nil }
+          let req = br.probe.openRequests[0]
+          if expectPopup {
+            ctx.expectEqual(req.disposition, .newPopup, "disposition for window.open with features")
+            ctx.expect(req.features.width == 500 || req.features.width == 480, "popup width from features", "\(req.features)")
+            ctx.expect(req.features.height == 600 || req.features.height == 640, "popup height from features", "\(req.features)")
+          } else {
+            ctx.expect(req.disposition == .newForegroundTab || req.disposition == .newWindow, "unsized window.open → tab/window", "\(req.disposition)")
+          }
+          ctx.expect(req.userGesture, "user gesture reported", "\(req)")
+          try await ctx.waitForJS(br.handle, "window.__result.pass === true", timeout: 20)
+          ctx.expect(await f.report("popup.provider.hasOpener") == .bool(true), "provider saw window.opener")
+          ctx.expect((child?.probe.closeRequests ?? 0) >= 1, "popup's window.close() reached browserDidRequestClose")
+          let r = try await ctx.pageResult(br.handle)
+          ctx.metric("popup.token_ms", r["tokenAfterMs"].double ?? .nan)
+          ctx.metric("popup.closed_ms", r["closedAfterMs"].double ?? .nan)
+        }
+      }
+
+      s.test("popup: link/open dispositions (target=_blank, ⌘/⇧/middle-click, window.open)", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/popup/links.html"))
+        br.probe.openDecision = { _ in .handled }   // the app would open these itself; we only check classification
+        @MainActor func expectOpen(_ what: String, _ action: () async throws -> Void, _ ok: @escaping (OpenDisposition) -> Bool) async throws {
+          let n = br.probe.openRequests.count
+          try await action()
+          try await ctx.waitUntil("\(what) → willOpen", timeout: 5) { br.probe.openRequests.count > n }
+          let d = br.probe.openRequests.last!.disposition
+          ctx.expect(ok(d), "\(what) disposition", "\(d)")
+        }
+        try await expectOpen("target=_blank", { try await ctx.click("#blank", in: br) }) { $0 == .newForegroundTab }
+        try await expectOpen("⌘-click", { try await ctx.click("#plain", in: br, modifiers: .command) }) { $0 == .newBackgroundTab }
+        try await expectOpen("⇧⌘-click", { try await ctx.click("#plain", in: br, modifiers: [.command, .shift]) }) { $0 == .newForegroundTab }
+        try await expectOpen("middle-click", { try await ctx.click("#plain", in: br, button: .middle) }) { $0 == .newBackgroundTab }
+        try await expectOpen("⇧-click", { try await ctx.click("#plain", in: br, modifiers: .shift) }) { $0 == .newWindow }
+        try await expectOpen("window.open(url)", { try await ctx.click("#wopen", in: br) }) { $0 == .newForegroundTab }
+        try await expectOpen("window.open(url,_blank,features)", { try await ctx.click("#wopen-features", in: br) }) { $0 == .newPopup }
+        ctx.expectEqual(br.state.url?.path, "/popup/links.html", "opener page did not navigate")
+      }
+
+      s.test("popup: target=_blank child is a live engine browser (opener semantics per rel)", requires: web) { ctx in
+        let f = ctx.fixtures!
+        await f.clearReports()
+        let br = try await ctx.openBrowser(try ctx.fixture("/popup/links.html"))
+        var children: [E2EBrowser] = []
+        br.probe.onChild = { c in children.append(ctx.adoptChild(c, name: "child\(children.count)")) }
+        try await ctx.click("#blank-opener", in: br)
+        try await ctx.waitUntil("child reported", timeout: 10) { await f.report("popup.child.hasOpener.blank-opener") != .null }
+        ctx.expectEqual(await f.report("popup.child.hasOpener.blank-opener"), .bool(true), "rel=opener keeps window.opener")
+        try await ctx.waitForJS(br.handle, "window.__result['childHello.blank-opener']", timeout: 5)
+        try await ctx.click("#blank", in: br)
+        try await ctx.waitUntil("second child reported", timeout: 10) { await f.report("popup.child.hasOpener.blank") != .null }
+        ctx.expectEqual(await f.report("popup.child.hasOpener.blank"), .bool(false), "plain target=_blank is noopener (Chromium default)")
+        ctx.expectEqual(children.count, 2, "two child browsers adopted")
+      }
+
+      s.test("popup: window.close() from a script-closable tab", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/popup/close-self.html"))
+        let len = try await ctx.js(br.handle, "history.length").int ?? 0
+        try await ctx.click("#close", in: br)
+        if len <= 1 {
+          try await ctx.waitUntil("browserDidRequestClose", timeout: 5) { br.probe.closeRequests == 1 }
+        } else {
+          ctx.log("history.length=\(len): Chromium ignores window.close() for non-script-opened tabs with history; not asserted")
+        }
+      }
+
+      // MARK: PiP
+      s.test("pip: video Picture-in-Picture via page gesture and togglePictureInPicture()", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/media/video.html"))
+        try await ctx.waitForJS(br.handle, "(window.__result.frames||0) > 10", timeout: 10)
+        try await ctx.waitUntil("state.hasVideo", timeout: 5) { br.state.hasVideo }
+        try await ctx.click("#pip", in: br)
+        try await ctx.waitForJS(br.handle, "window.__result.inPip === true", timeout: 8)
+        try await ctx.waitUntil("state.isInPictureInPicture", timeout: 5) { br.state.isInPictureInPicture }
+        ctx.capture(br.window, "pip-open")
+        try await ctx.click("#exit", in: br)
+        try await ctx.waitForJS(br.handle, "window.__result.inPip === false", timeout: 8)
+        try await ctx.waitUntil("state leaves PiP", timeout: 5) { !br.state.isInPictureInPicture }
+        br.handle.togglePictureInPicture()
+        try await ctx.waitForJS(br.handle, "window.__result.inPip === true", timeout: 8)
+        br.handle.togglePictureInPicture()
+        try await ctx.waitForJS(br.handle, "window.__result.inPip === false", timeout: 8)
+      }
+
+      s.test("pip: Document Picture-in-Picture window (Meet-style) opens, hosts content, closes", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/media/docpip.html"))
+        var pip: E2EBrowser?
+        br.probe.onChild = { c in pip = ctx.adoptChild(c, name: "docpip", floating: true) }
+        try await ctx.click("#open", in: br)
+        try await ctx.waitForJS(br.handle, "window.__result.open === true || window.__result.openError", timeout: 10)
+        let r = try await ctx.pageResult(br.handle)
+        try ctx.require(r["open"] == .bool(true), "requestWindow resolved", r["openError"].brief())
+        ctx.expect(r["playerInPip"] == .bool(true), "content moved into the PiP document")
+        if let req = br.probe.openRequests.first {
+          ctx.expectEqual(req.disposition, .newPictureInPicture, "willOpen disposition")
+        } else {
+          ctx.log("engine presented Document PiP without willOpen (engine-owned window)")
+        }
+        if let pip { ctx.capture(pip.window, "docpip-window") }
+        // Page closes its PiP window (pipWindow.close() → engine close request → the app closes the child).
+        _ = try await ctx.js(br.handle, "documentPictureInPicture.window && (documentPictureInPicture.window.close(), true)")
+        try await ctx.waitForJS(br.handle, "window.__result.closed >= 1 && window.__result.playerBack === true", timeout: 8)
+      }
+
+      s.test("fullscreen: element.requestFullscreen → state.isFullscreen → exitFullscreen()", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/media/fullscreen.html"))
+        try await ctx.click("#enter", in: br)
+        try await ctx.waitForJS(br.handle, "window.__result.fullscreen === true", timeout: 8)
+        try await ctx.waitUntil("state.isFullscreen", timeout: 5) { br.state.isFullscreen }
+        await ctx.sleep(0.8)
+        let vp = try await ctx.js(br.handle, "window.__result.viewport")
+        ctx.log("fullscreen viewport \(vp.brief())")
+        ctx.capture(br.window, "fullscreen")
+        br.handle.exitFullscreen()
+        try await ctx.waitForJS(br.handle, "window.__result.fullscreen === false", timeout: 8)
+        try await ctx.waitUntil("state leaves fullscreen", timeout: 5) { !br.state.isFullscreen }
+      }
+
+      // MARK: Media & permissions
+      s.test("media: getUserMedia → requestsMediaCapture → allow → live fake camera+mic", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/media/gum.html"))
+        br.probe.mediaDecision = { $0 }
+        try await ctx.click("#start", in: br)
+        try await ctx.waitUntil("media capture request", timeout: 8) { !br.probe.mediaRequests.isEmpty }
+        let req = br.probe.mediaRequests[0]
+        ctx.expect(req.kinds.isSuperset(of: [.camera, .microphone]), "camera+microphone requested", "\(req.kinds)")
+        ctx.expectEqual(req.origin?.host, ctx.fixtures!.baseURL.host, "request origin")
+        try await ctx.waitForJS(br.handle, "window.__result.pass === true", timeout: 15)
+        try await ctx.waitUntil("capture indicators", timeout: 5) { br.state.isCapturingCamera && br.state.isCapturingMicrophone }
+        let r = try await ctx.pageResult(br.handle)
+        ctx.log("tracks: \(r["tracks"].brief())")
+        ctx.metric("gum.grant_ms", r["grantedAfterMs"].double ?? .nan)
+        try await ctx.click("#stop", in: br)
+        try await ctx.waitUntil("capture indicators off", timeout: 8) { !br.state.isCapturingCamera && !br.state.isCapturingMicrophone }
+      }
+
+      s.test("media: getUserMedia denied → NotAllowedError, no capture", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/media/gum.html"))
+        br.probe.mediaDecision = { _ in [] }
+        try await ctx.click("#start", in: br)
+        try await ctx.waitForJS(br.handle, "window.__result.status === 'error'", timeout: 10)
+        ctx.expectEqual(try await ctx.js(br.handle, "window.__result.gumError").string, "NotAllowedError", "error name")
+        ctx.expect(!br.state.isCapturingCamera, "no camera capture")
+      }
+
+      s.test("media: getDisplayMedia → screenVideo request → allow → frames", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/media/gdm.html"))
+        br.probe.mediaDecision = { $0 }
+        try await ctx.click("#share", in: br)
+        try await ctx.waitUntil("screen capture request", timeout: 8) { br.probe.mediaRequests.contains { $0.kinds.contains(.screenVideo) } }
+        try await ctx.waitForJS(br.handle, "window.__result.pass !== undefined", timeout: 15)
+        let r = try await ctx.pageResult(br.handle)
+        ctx.expect(r["gdmOk"] == .bool(true), "getDisplayMedia resolved", r["gdmError"].brief())
+        ctx.expect((r["frames"].int ?? 0) >= 5, "frames delivered", r["frames"].brief())
+        if r["gdmOk"] == .bool(true) { try await ctx.waitUntil("state.isCapturingScreen", timeout: 5) { br.state.isCapturingScreen } }
+      }
+
+      s.test("media: getDisplayMedia denied → NotAllowedError", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/media/gdm.html"))
+        br.probe.mediaDecision = { _ in [] }
+        try await ctx.click("#share", in: br)
+        try await ctx.waitForJS(br.handle, "window.__result.status === 'error'", timeout: 10)
+        ctx.expectEqual(try await ctx.js(br.handle, "window.__result.gdmError").string, "NotAllowedError", "error name")
+      }
+
+      s.test("media: canvas 2D + WebGL + WebGL2 readPixels", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/media/canvas-webgl.html"))
+        let r = try await ctx.waitForJS(br.handle, "window.__result.pass !== undefined && window.__result", timeout: 10)
+        ctx.expect(r["canvas2d"]["ok"] == .bool(true), "canvas 2D pixels", r["canvas2d"].brief())
+        ctx.expect(r["webgl"]["ok"] == .bool(true), "WebGL clear + shader pixels", r["webgl"].brief())
+        ctx.expect(r["webgl2"]["ok"] == .bool(true), "WebGL2", r["webgl2"].brief())
+        ctx.log("renderer: \(r["webgl"]["renderer"].brief()), webgpu: \(r["webgpu"].brief())")
+      }
+
+      s.test("media: WebRTC loopback (canvas source) — frames + getStats bytes", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/media/webrtc.html"))
+        let r = try await ctx.waitForJS(br.handle, "window.__result.pass !== undefined && window.__result", timeout: 25)
+        ctx.expect(r["pass"] == .bool(true), "media flowed", r["stats"].brief())
+        ctx.metric("webrtc.bytes_received", r["stats"]["bytesReceived"].double ?? .nan, unit: "bytes")
+        ctx.metric("webrtc.frames_decoded", r["stats"]["framesDecoded"].double ?? .nan, unit: "frames")
+        ctx.expect(r["dataChannelEcho"] == .string("echo:ping"), "data channel round trip")
+      }
+
+      s.test("media: Meet-like call — camera+mic, canvas/WebGL effects, WebRTC, Document PiP pop-out", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/media/meet.html"))
+        br.probe.mediaDecision = { $0 }
+        var pip: E2EBrowser?
+        br.probe.onChild = { c in pip = ctx.adoptChild(c, name: "meet-pip", floating: true) }
+        try await ctx.click("#join", in: br)
+        let r = try await ctx.waitForJS(br.handle, "window.__result.pass !== undefined && window.__result", timeout: 30)
+        ctx.expect(r["pass"] == .bool(true), "in call with media flowing", "stage=\(r["stage"].brief()) stats=\(r["stats"].brief())")
+        ctx.expect((r["micPeak"].int ?? 0) > 0, "fake mic produces signal", r["micPeak"].brief())
+        ctx.expect(br.state.isCapturingCamera, "camera indicator")
+        try await ctx.click("#popout", in: br)
+        try await ctx.waitForJS(br.handle, "window.__result.poppedOut === true || window.__result.popoutError", timeout: 10)
+        ctx.expect(try await ctx.js(br.handle, "window.__result.poppedOut") == .bool(true), "remote tile popped out (Document PiP)")
+        await ctx.sleep(1)
+        let frames1 = try await ctx.js(br.handle, "window.__result.remoteFrames").int ?? 0
+        await ctx.sleep(1)
+        let frames2 = try await ctx.js(br.handle, "window.__result.remoteFrames").int ?? 0
+        ctx.expect(frames2 > frames1, "call keeps running while popped out", "\(frames1) → \(frames2)")
+        if let pip { ctx.capture(pip.window, "meet-docpip") }
+        try await ctx.click("#leave", in: br)
+        try await ctx.waitUntil("capture stopped", timeout: 8) { !br.state.isCapturingCamera }
+      }
+
+      s.test("media: audible state + mute", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/media/audio.html"))
+        try await ctx.click("#play", in: br)
+        try await ctx.waitUntil("state.isAudible", timeout: 6) { br.state.isAudible }
+        br.handle.setAudioMuted(true)
+        try await ctx.waitUntil("state.isMuted", timeout: 3) { br.state.isMuted }
+        br.handle.setAudioMuted(false)
+        try await ctx.click("#stop", in: br)
+        try await ctx.waitUntil("audible off", timeout: 8) { !br.state.isAudible }
+      }
+
+      // MARK: Downloads
+      s.test("downloads: attachment, PDF, download attribute, blob — no dialog, delegate destination", requires: web) { ctx in
+        let ep = try ctx.unwrap(ctx.suiteContext.storage["engineProbe"] as? E2EEngineProbe, "engine probe installed")
+        let br = try await ctx.openBrowser(try ctx.fixture("/downloads/"))
+        let expected = ["#attachment": "e2e-attachment.txt", "#pdf": "e2e-document.pdf", "#attr": "e2e-renamed.txt", "#blob": "e2e-blob.txt"]
+        for (sel, name) in expected.sorted(by: { $0.key < $1.key }) {
+          try await ctx.step("download \(name)") {
+            try await ctx.click(sel, in: br)
+            try await ctx.waitUntil("\(name) completed", timeout: 15) { ep.download(named: name)?.state == .completed }
+            let item = ep.download(named: name)!
+            let dest = try ctx.unwrap(item.destination, "\(name) destination")
+            ctx.expect(dest.deletingLastPathComponent().path == ep.downloadDirectory.path, "saved to the delegate's destination", dest.path)
+            ctx.expect(FileManager.default.fileExists(atPath: dest.path), "file exists")
+            ctx.expectEqual(item.originatingBrowser, br.handle.id, "originatingBrowser")
+            if name == "e2e-attachment.txt" {
+              ctx.expectEqual((try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int) ?? -1, 4096, "size")
+            }
+          }
+        }
+        ctx.expect(ep.destinationRequests.contains { $0.0 == "e2e-document.pdf" && $0.1 == "application/pdf" }, "mime type passed to destination hook", "\(ep.destinationRequests)")
+      }
+
+      s.test("downloads: large slow file progress, pause/resume, cancel", requires: web) { ctx in
+        let ep = try ctx.unwrap(ctx.suiteContext.storage["engineProbe"] as? E2EEngineProbe, "engine probe installed")
+        let br = try await ctx.openBrowser(try ctx.fixture("/downloads/"))
+        try await ctx.click("#slow", in: br)
+        try await ctx.waitUntil("download started", timeout: 10) { ep.download(named: "e2e-large.bin") != nil }
+        let item = ep.download(named: "e2e-large.bin")!
+        try await ctx.waitUntil("progress", timeout: 10) { item.receivedBytes > 1_000_000 }
+        ctx.expectEqual(item.totalBytes, 20_971_520, "total bytes from Content-Length")
+        item.pause()
+        try await ctx.waitUntil("paused", timeout: 5) { item.state == .paused }
+        let r1 = item.receivedBytes
+        await ctx.sleep(1.2)
+        ctx.expect(item.receivedBytes - r1 < 600_000, "no significant progress while paused", "\(item.receivedBytes - r1)")
+        item.resume()
+        try await ctx.waitUntil("resumed progress", timeout: 10) { item.state == .inProgress && item.receivedBytes > r1 + 500_000 }
+        item.cancel()
+        try await ctx.waitUntil("cancelled", timeout: 5) { item.state == .cancelled }
+      }
+
+      // MARK: Dialogs
+      s.test("dialogs: alert / confirm / prompt through requestsJSDialog", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/dialogs/"))
+        br.probe.dialogResponse = { d in
+          switch d.kind {
+          case .prompt: return (true, "typed by Dew E2E")
+          default: return (true, nil)
+          }
+        }
+        try await ctx.click("#alert", in: br)
+        try await ctx.waitForJS(br.handle, "window.__result.alertDone === true", timeout: 8)
+        try await ctx.click("#confirm", in: br)
+        try await ctx.waitForJS(br.handle, "window.__result.confirmResult === true", timeout: 8)
+        try await ctx.click("#prompt", in: br)
+        try await ctx.waitForJS(br.handle, "window.__result.promptResult === 'typed by Dew E2E'", timeout: 8)
+        let kinds = br.probe.dialogs.map { "\($0.kind)" }
+        ctx.expectEqual(kinds, ["alert", "confirm", "prompt"], "dialog kinds in order")
+        ctx.expectEqual(br.probe.dialogs.first?.message, "E2E alert message", "message")
+        ctx.expectEqual(br.probe.dialogs.last?.defaultPrompt, "default value", "prompt default")
+        br.probe.dialogResponse = { _ in (false, nil) }
+        try await ctx.click("#confirm", in: br)
+        try await ctx.waitForJS(br.handle, "window.__result.confirmResult === false", timeout: 8)
+        try await ctx.click("#prompt", in: br)
+        try await ctx.waitForJS(br.handle, "window.__result.promptResult === null", timeout: 8)
+      }
+
+      s.test("dialogs: beforeunload on close(force:false)", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/dialogs/"))
+        try await ctx.click("#beforeunload", in: br)
+        try await ctx.waitForJS(br.handle, "window.__result.beforeunloadArmed === true", timeout: 5)
+        br.probe.dialogResponse = { _ in (true, nil) }
+        br.handle.close(force: false)
+        try await ctx.waitUntil("beforeUnload dialog", timeout: 8) { br.probe.dialogs.contains { $0.kind == .beforeUnload } }
+        try await ctx.waitUntil("closed after accepting", timeout: 8) { br.probe.closed == 1 }
+      }
+
+      // MARK: Find, zoom, focus, keys
+      s.test("find: counts, ordinals, case sensitivity, >1000 matches", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/find/"))
+        @MainActor func find(_ text: String, forward: Bool = true, matchCase: Bool = false, next: Bool = false) async throws -> FindResult {
+          let n = br.probe.findResults.count
+          br.handle.find(text, forward: forward, matchCase: matchCase, findNext: next)
+          try await ctx.waitUntil("final find result for \(text)", timeout: 5) { br.probe.findResults.dropFirst(n).contains { $0.isFinal } }
+          return br.probe.findResults.dropFirst(n).last { $0.isFinal }!
+        }
+        let r1 = try await find("needle")
+        ctx.expectEqual(r1.matchCount, 7, "needle ×7 (case-insensitive, hidden excluded)")
+        ctx.expectEqual(r1.activeMatchOrdinal, 1, "first match active")
+        let r2 = try await find("needle", next: true)
+        ctx.expectEqual(r2.activeMatchOrdinal, 2, "find next → ordinal 2")
+        let r3 = try await find("needle", forward: false, next: true)
+        ctx.expectEqual(r3.activeMatchOrdinal, 1, "find previous → ordinal 1")
+        ctx.expectEqual(try await find("needle", matchCase: true).matchCount, 5, "case-sensitive needle ×5")
+        ctx.expectEqual(try await find("zebra").matchCount, 1, "zebra ×1")
+        ctx.expectEqual(try await find("dew-absent").matchCount, 0, "no matches")
+        br.handle.stopFinding(clearSelection: true)
+        br.handle.load(try ctx.fixture("/find/many.html"))
+        try await ctx.waitForLoad(br, url: try ctx.fixture("/find/many.html"))
+        ctx.expectEqual(try await find("match").matchCount, 1500, "1500 matches")
+        br.handle.stopFinding(clearSelection: true)
+      }
+
+      s.test("zoom: setZoomLevel changes CSS viewport; per-host scope recorded", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/nav/a.html"))
+        let w0 = try await ctx.js(br.handle, "innerWidth").double ?? 0
+        br.handle.setZoomLevel(1)
+        try await ctx.waitUntil("state.zoomLevel == 1", timeout: 5) { abs(br.state.zoomLevel - 1) < 0.01 }
+        try await ctx.waitUntil("CSS viewport shrinks by 1.2×", timeout: 5) {
+          let w1 = try await ctx.js(br.handle, "innerWidth").double ?? 0
+          return abs(w1 - w0 / 1.2) < 3
+        }
+        let other = try await ctx.openBrowser(try ctx.fixture("/nav/b.html"), foreground: false)
+        let otherZoom = other.state.zoomLevel
+        ctx.metric("zoom.same_host_other_tab_level", otherZoom, unit: "level")
+        ctx.log("HostZoomMap scope: another tab on the same host reports zoomLevel \(otherZoom) (per-host if 1)")
+        br.handle.setZoomLevel(0)
+        try await ctx.waitUntil("reset", timeout: 5) { abs(br.state.zoomLevel) < 0.01 }
+      }
+
+      s.test("focus: isEditableFocused tracks inputs, contenteditable, shadow DOM and iframes", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/focus/editable.html"))
+        br.handle.focusContent()
+        let cases: [(String, Bool)] = [("#text", true), ("#button", false), ("#textarea", true), ("#plain", false), ("#ce", true),
+                                       ("#checkbox", false), ("#password", true), ("#shadow-host", true), ("#frame-same", true), ("#frame-cross", true)]
+        for (sel, editable) in cases {
+          try await ctx.click(sel, in: br)
+          try await ctx.waitUntil("\(sel) → isEditableFocused=\(editable)", timeout: 4) { br.state.isEditableFocused == editable }
+        }
+        try await ctx.click("#text", in: br)
+        await E2EInput.type("Dew e2e", in: br.window)
+        try await ctx.waitForJS(br.handle, "document.getElementById('text').value === 'Dew e2e'", timeout: 5)
+      }
+
+      s.test("keys: page-consumed keys are not reported as unhandled; others reach the app", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/keys/"))
+        br.handle.focusContent()
+        try await ctx.click("h1", in: br)   // focus the page body (not editable)
+        let before = br.probe.keyEvents.count
+        await E2EInput.press("j", in: br.window)          // consumed by the page
+        await E2EInput.press("x", in: br.window)          // not consumed
+        await E2EInput.press("k", modifiers: .command, in: br.window)   // consumed
+        await E2EInput.press("l", modifiers: .command, in: br.window)   // not consumed
+        try await ctx.waitForJS(br.handle, "(window.__result.keyLog||[]).filter(e => e.type === 'keydown').length >= 4", timeout: 5)
+        await ctx.sleep(0.3)
+        let ev = br.probe.keyEvents.dropFirst(before).filter { $0.type == .keyDown }
+        let post = ev.filter { !$0.isPreDispatch }
+        ctx.expect(!post.contains { $0.characters == "j" }, "consumed 'j' not reported as unhandled", "\(post.map(\.characters))")
+        ctx.expect(post.contains { $0.characters == "x" }, "unconsumed 'x' reported as unhandled", "\(post.map(\.characters))")
+        ctx.expect(!post.contains { $0.characters == "k" && $0.modifiers.contains(.command) }, "consumed ⌘K not reported")
+        ctx.expect(post.contains { $0.characters == "l" && $0.modifiers.contains(.command) }, "unconsumed ⌘L reported (layer-behind)")
+        let pre = ev.filter(\.isPreDispatch)
+        ctx.log("pre-dispatch keyDowns: \(pre.map { $0.characters }) (all four expected if the engine delivers pre-dispatch)")
+        ctx.expect(pre.count >= 4, "pre-dispatch sees every keyDown", "\(pre.count)")
+      }
+
+      s.test("visibility: setVisible drives document.visibilityState per browser", requires: web) { ctx in
+        let host = E2EBrowserWindow(title: "visibility")
+        ctx.env.registerOwnWindow(host.window)
+        ctx.onCleanup { host.close() }
+        let half = NSRect(x: 0, y: 0, width: 540, height: 760)
+        let a = try await ctx.openBrowser(try ctx.fixture("/tab", ["n": "1"]), in: host, name: "A", frame: half)
+        let b = try await ctx.openBrowser(try ctx.fixture("/tab", ["n": "2"]), in: host, name: "B", frame: half.offsetBy(dx: 560, dy: 0))
+        try await ctx.waitForJS(a.handle, "document.visibilityState === 'visible'")
+        try await ctx.waitForJS(b.handle, "document.visibilityState === 'visible'")
+        b.handle.setVisible(false)
+        try await ctx.waitForJS(b.handle, "document.visibilityState === 'hidden'", timeout: 5)
+        ctx.expectEqual(try await ctx.js(a.handle, "document.visibilityState").string, "visible", "A unaffected")
+        b.handle.setVisible(true)
+        b.handle.activate()
+        try await ctx.waitForJS(b.handle, "document.visibilityState === 'visible'", timeout: 5)
+      }
+
+      s.test("theme: theme-color meta and page-top colour", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/theme/red.html"))
+        func close(_ c: RGBA?, _ r: Double, _ g: Double, _ b: Double) -> Bool {
+          guard let c else { return false }
+          return abs(c.r - r) < 0.06 && abs(c.g - g) < 0.06 && abs(c.b - b) < 0.06
+        }
+        try await ctx.waitUntil("themeColor red", timeout: 5) { close(br.state.themeColor, 1, 0, 0) }
+        for (path, r, g, b) in [("/theme/blue.html", 0.0, 0.0, 1.0)] {
+          br.handle.load(try ctx.fixture(path))
+          try await ctx.waitUntil("themeColor \(path)", timeout: 8) { close(br.state.themeColor, r, g, b) }
+        }
+        br.handle.load(try ctx.fixture("/theme/none.html"))
+        try await ctx.waitUntil("no themeColor, page-top ≈ #ffcc00", timeout: 8) {
+          br.state.themeColor == nil && close(br.state.pageTopColor, 1, 0.8, 0)
+        }
+        br.handle.load(try ctx.fixture("/theme/dynamic.html"))
+        try await ctx.waitUntil("dynamic theme-color → green", timeout: 8) { close(br.state.themeColor, 0, 1, 0) }
+      }
+
+      // MARK: Rendering (pixel checks need --in-process-gpu)
+      s.test("render: reparented content paints in our window; default background is white; resize", requires: web.union([.inProcessGPU])) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/theme/red.html"))
+        await ctx.sleep(0.5)
+        let img = try ctx.unwrap(ctx.capture(br.window, "red-band"), "capture")
+        let band = E2ECapture.pixel(in: br.handle.view, at: NSPoint(x: 100, y: br.handle.view.bounds.height - 40), image: img)
+        ctx.expect(band?.close(to: E2ECapture.Pixel(hex: "ff0000"), tolerance: 20) ?? false, "top band is red", band?.description ?? "nil")
+        br.handle.load(try ctx.fixture("/nav/persist.html"))
+        try await ctx.waitForLoad(br, url: try ctx.fixture("/nav/persist.html"))
+        await ctx.sleep(0.5)
+        let img2 = try ctx.unwrap(ctx.capture(br.window, "default-background"), "capture 2")
+        let bg = E2ECapture.pixel(in: br.handle.view, at: NSPoint(x: br.handle.view.bounds.width - 30, y: 30), image: img2)
+        ctx.expect(bg?.close(to: E2ECapture.Pixel(hex: "ffffff"), tolerance: 6) ?? false, "unstyled page background is white", bg?.description ?? "nil")
+        let w0 = try await ctx.js(br.handle, "innerWidth").double ?? 0
+        br.window.setContentSize(NSSize(width: 820, height: 600))
+        try await ctx.waitUntil("resize reached the page", timeout: 5) { (try await ctx.js(br.handle, "innerWidth").double ?? 0) < w0 - 100 }
+        ctx.capture(br.window, "after-resize")
+      }
+
+      // MARK: Extensions (probe loaded via --load-extension by scripts/run-e2e.sh)
+      s.test("extensions: probe installed, content script + messaging with tabId == BrowserID", requires: web) { ctx in
+        let ext = try await ctx.probeExtension()
+        let br = try await ctx.openBrowser(try ctx.fixture("/extension/page.html"))
+        let r = try await ctx.waitForJS(br.handle, "window.__result.csRan && window.__result.csResponse && window.__result", timeout: 10)
+        ctx.expectEqual(r["csResponse"]["tabId"].int, br.handle.id.rawValue, "sender.tab.id == BrowserID.rawValue (contract v2)")
+        try await ctx.click("#probe", in: br)
+        let p = try await ctx.waitForJS(br.handle, "window.__result.probe", timeout: 15)
+        ctx.expect(p["all"].array?.contains { $0["id"].int == br.handle.id.rawValue } ?? false, "tabs.query({}) lists our tab", p["all"].brief())
+        ctx.expect(p["exec"].array?.first == .string("Extension test page"), "scripting.executeScript works", p["exec"].brief())
+        ctx.expect(p["sendToTab"]["pong"].string?.contains("/extension/page.html") ?? false, "tabs.sendMessage works", p["sendToTab"].brief())
+        ctx.log("extension \(ext.name) \(ext.id)")
+      }
+
+      s.test("extensions: active tab follows activate() across two browsers", requires: web) { ctx in
+        _ = try await ctx.probeExtension()
+        let host = E2EBrowserWindow(title: "ext-active")
+        ctx.env.registerOwnWindow(host.window)
+        ctx.onCleanup { host.close() }
+        let a = try await ctx.openBrowser(try ctx.fixture("/extension/page.html", ["tab": "A"]), in: host, name: "A")
+        let b = try await ctx.openBrowser(try ctx.fixture("/extension/page.html", ["tab": "B"]), in: host, name: "B")
+        for (shown, hidden, label) in [(a, b, "A"), (b, a, "B"), (a, b, "A again")] {
+          try await ctx.step("switch to \(label)") {
+            hidden.handle.setVisible(false)
+            shown.handle.setVisible(true)
+            shown.handle.activate()
+            await ctx.sleep(0.4)
+            _ = try await ctx.js(shown.handle, "delete window.__result.probe, true")
+            try await ctx.click("#probe", in: shown)
+            let p = try await ctx.waitForJS(shown.handle, "window.__result.probe", timeout: 15)
+            let lastFocused = p["lastFocused"].array?.first?["id"].int
+            let current = p["cur"].array?.first?["id"].int
+            ctx.expectEqual(lastFocused, shown.handle.id.rawValue, "tabs.query({active,lastFocusedWindow}) = shown tab after switch to \(label)")
+            ctx.expectEqual(current, shown.handle.id.rawValue, "tabs.query({active,currentWindow}) = shown tab")
+          }
+        }
+      }
+
+      s.test("extensions: action state + hosted popup reports the active tab", requires: web) { ctx in
+        let ext = try await ctx.probeExtension()
+        let f = ctx.fixtures!
+        await f.clearReport("ext.popup")
+        let br = try await ctx.openBrowser(try ctx.fixture("/extension/page.html"))
+        _ = try await ctx.waitForJS(br.handle, "window.__result.csRan", timeout: 10)
+        let state = ctx.engine.extensions.actionState(ext.id, for: br.handle)
+        ctx.expect(state?.hasPopup == true, "action has a popup", "\(String(describing: state))")
+        ctx.expectEqual(state?.title, "Dew E2E Probe", "action title")
+        let popup = try await ctx.engine.extensions.openAction(ext.id, for: br.handle, presentation: .hosted)
+        let handle = try ctx.unwrap(popup, "hosted popup handle")
+        let win = E2EBrowserWindow(title: "ext-popup", size: NSSize(width: 380, height: 300))
+        ctx.env.registerOwnWindow(win.window)
+        ctx.onCleanup { handle.close(force: true); win.close() }
+        win.host(handle)
+        win.window.orderFront(nil)
+        handle.setVisible(true)
+        try await ctx.waitUntil("popup reported to fixture server", timeout: 15) { await f.report("ext.popup") != .null }
+        let r = await f.report("ext.popup")
+        ctx.expect(r["cur"].array?.first?["url"].string?.contains("/extension/page.html") ?? false, "popup's active tab is the page", r.brief())
+      }
+
+      // MARK: Crash recovery & lifecycle
+      s.test("crash: renderer crash → isCrashed/renderProcessTerminated → recovers on load", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/nav/a.html"))
+        br.handle.load(URL(string: "chrome://crash")!)
+        let crashed = await ctx.poll(timeout: 8) { br.state.isCrashed || !br.probe.renderTerminations.isEmpty }
+        if !crashed { try ctx.skip("chrome://crash not honoured by this engine build") }
+        ctx.expect(br.state.isCrashed, "state.isCrashed")
+        ctx.expect(!br.probe.renderTerminations.isEmpty, "renderProcessTerminated delivered", "\(br.probe.renderTerminations)")
+        let a = try ctx.fixture("/nav/b.html")
+        br.handle.load(a)
+        try await ctx.waitForLoad(br, url: a)
+        ctx.expectEqual(br.state.title, "Nav B", "page works after crash")
+        ctx.expect(!br.state.isCrashed, "isCrashed cleared")
+      }
+
+      s.test("lifecycle: close(force:true) → browserDidClose", requires: web) { ctx in
+        let br = try await ctx.openBrowser(try ctx.fixture("/nav/a.html"))
+        br.handle.close(force: true)
+        try await ctx.waitUntil("browserDidClose", timeout: 5) { br.probe.closed == 1 }
+      }
+
+      // MARK: Stress
+      s.test("stress: 50 browsers create/load/close, memory and window census", timeout: 240, requires: web) { ctx in
+        let host = E2EBrowserWindow(title: "stress")
+        ctx.env.registerOwnWindow(host.window)
+        ctx.onCleanup { host.close() }
+        host.show()
+        try await ctx.env.ensureForeground(host.window)
+        let before = E2EProcess.snapshot()
+        var all: [E2EBrowser] = []
+        var createMs: [Double] = []
+        for i in 0..<50 {
+          let t0 = e2eNowNs()
+          let b = try await ctx.openBrowser(try ctx.fixture("/tab", ["n": "\(i)"]), in: host, name: "s\(i)", foreground: false)
+          createMs.append(Double(e2eNowNs() - t0) / 1e6)
+          all.last?.handle.setVisible(false)
+          all.append(b)
+        }
+        ctx.metric("stress.create_to_loaded", samples: createMs)
+        let after = E2EProcess.snapshot()
+        let census = ctx.env.windowCensus()
+        ctx.metric("stress.rss_mb_50", Double(after.residentBytes) / 1_048_576, unit: "MB")
+        ctx.metric("stress.footprint_mb_50", Double(after.footprintBytes) / 1_048_576, unit: "MB")
+        ctx.metric("stress.rss_mb_per_tab", Double(after.residentBytes - min(after.residentBytes, before.residentBytes)) / 1_048_576 / 50, unit: "MB")
+        ctx.metric("stress.helpers_50", Double(after.helperCount), unit: "count")
+        ctx.metric("stress.nswindows_50", Double(census.total), unit: "count")
+        ctx.metric("stress.engine_windows_50", Double(census.engineOwned), unit: "count")
+        if let n = E2EDrivers.engineIntrospection?.ghostWindowCount { ctx.metric("stress.ghost_windows_50", Double(n), unit: "count") }
+        let t0 = e2eNowNs()
+        for b in all { b.handle.close(force: true) }
+        try await ctx.waitUntil("all 50 closed", timeout: 30) { all.allSatisfy { $0.probe.closed == 1 } }
+        ctx.metric("stress.close_all_50", Double(e2eNowNs() - t0) / 1e6)
+      }
+    }]
+  }
+}
+
+extension E2EContext {
+  /// Adopts a page-created child browser: own probe (window.close → close), hosted in its own window (not key).
+  func adoptChild(_ child: E2EBrowserProbe.Child, name: String, floating: Bool = false) -> E2EBrowser {
+    let probe = E2EBrowserProbe(name: name)
+    child.handle.delegate = probe
+    let w = CGFloat(child.features.width ?? 520), h = CGFloat(child.features.height ?? 560)
+    let host = E2EBrowserWindow(title: name, size: NSSize(width: max(240, w), height: max(200, h)))
+    env.registerOwnWindow(host.window)
+    if floating { host.window.level = .floating }
+    if let parent = guardWindow { host.window.setFrameOrigin(NSPoint(x: parent.frame.maxX - host.window.frame.width + 40, y: parent.frame.minY + 40)) }
+    host.host(child.handle)
+    host.window.orderFront(nil)
+    child.handle.setVisible(true)
+    let b = E2EBrowser(handle: child.handle, probe: probe, host: host)
+    probe.onCloseRequest = { [weak probe] in if probe?.closed == 0 { child.handle.close(force: true) } }
+    probe.onClose = { host.window.orderOut(nil) }
+    runner.retain(b)
+    onCleanup { [weak runner] in
+      if b.probe.closed == 0 { b.handle.close(force: true) }
+      host.close()
+      runner?.release(b)
+    }
+    return b
+  }
+
+  /// The probe extension (loaded by the harness with --load-extension, or loaded here).
+  func probeExtension() async throws -> ExtensionInfo {
+    await engine.extensions.refresh()
+    if let e = engine.extensions.installed.first(where: { $0.name == "Dew E2E Probe" }) { return e }
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let path = root.appendingPathComponent("Tests/Fixtures/extension/probe")
+    let id = try await engine.extensions.loadUnpacked(at: path)
+    await engine.extensions.refresh()
+    return try unwrap(engine.extensions.installed.first { $0.id == id }, "probe extension loaded (\(id))")
+  }
+}
