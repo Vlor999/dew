@@ -13,6 +13,8 @@ final class CommandSystem {
   let monitor: KeyboardMonitor
   let imageCache: CommandImageCache
   var suggestionsClient: any SearchSuggestionsFetching
+  /// Set by `ExtensionsSystem` (extension popups / install prompt in the modal layer).
+  weak var extensions: ExtensionsSystem?
 
   /// - Parameters:
   ///   - userDataDirectory: settings persist to `<dir>/commands.json` (isolated per `--user-data-dir`).
