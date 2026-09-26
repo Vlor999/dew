@@ -42,6 +42,7 @@ final class AppState {
   private(set) var displayedPrimaryTab: BrowserTab?
   private(set) var displayedSecondaryTab: BrowserTab?
   @ObservationIgnored private var displayDebounce: Task<Void, Never>?
+  @ObservationIgnored private var focusTask: Task<Void, Never>?
 
   /// Hook for the command bar (command-bar track): open "Lazy Search", optionally editing a tab's URL.
   @ObservationIgnored var openCommandBar: (@MainActor (_ request: CommandBarRequest) -> Void)?
@@ -137,6 +138,21 @@ final class AppState {
     runtime.setVisibleTabs(visible)
     if let focused = focusedTab, runtime.browser(for: focused) != nil { runtime.activate(focused) }
     updatePalette()
+    updateMouseShield()
+    focusDisplayedPage()
+  }
+
+  /// After a switch the page becomes first responder (50 ms, cancellable) unless the user is typing in our chrome
+  /// (rename field, command bar) or a modal is up (old InternalWebView behaviour).
+  private func focusDisplayedPage() {
+    focusTask?.cancel()
+    focusTask = Task { @MainActor [weak self] in
+      do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+      guard let self, self.modals.current == nil, let tab = self.focusedTab, !tab.isNewPage,
+            let window = NSApp.mainWindow, window.isKeyWindow else { return }
+      if window.firstResponder is NSTextView { return }
+      self.runtime.browser(for: tab)?.focusContent()
+    }
   }
 
   func updatePalette() {

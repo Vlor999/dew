@@ -88,7 +88,25 @@ final class TabListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     workspace = ws
     generation += 1
     rebuild(animated: false)
-    scrollToActive()
+    DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.scrollToActive() } }
+    trackActiveTab()
+  }
+
+  /// Keeps the active page scrolled into view when it changes.
+  private func trackActiveTab() {
+    guard let workspace else { return }
+    let gen = generation
+    _ = withObservationTracking {
+      (workspace.primaryTab, workspace.secondaryTab, workspace.liveState.focusedOn)
+    } onChange: { [weak self] in
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          guard let self, self.generation == gen else { return }
+          self.scrollToActive(animated: true)
+          self.trackActiveTab()
+        }
+      }
+    }
   }
 
   func stop() {
@@ -203,9 +221,18 @@ final class TabListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     return nil
   }
 
-  func scrollToActive() {
-    guard let table, let active = workspace?.activeTab, let i = rows.firstIndex(where: { $0.tab === active }) else { return }
-    table.scrollRowToVisible(i)
+  func scrollToActive(animated: Bool = false) {
+    guard let table, app.sidebar.tabDrag == nil, let active = workspace?.activeTab,
+          let i = rows.firstIndex(where: { $0.tab === active }), let clip = table.enclosingScrollView?.contentView else { return }
+    let rect = table.rect(ofRow: i)
+    let visible = clip.documentVisibleRect
+    guard !visible.contains(rect) else { return }
+    guard animated, app.preferences.enableAnimations else { table.scrollRowToVisible(i); return }
+    let y = rect.minY < visible.minY ? rect.minY : rect.maxY - visible.height
+    NSAnimationContext.runAnimationGroup { ctx in
+      ctx.duration = 0.2
+      clip.animator().setBoundsOrigin(NSPoint(x: 0, y: max(0, y)))
+    }
   }
 
   func row(at index: Int) -> SidebarRow? { rows[safe: index] }

@@ -13,6 +13,24 @@ import SwiftUI
 enum UIScenarios {
   static func run(app: AppState, window: NSWindow, options: LaunchOptions) {
     let flags = options.passthroughSwitches
+    if let out = flags["ui-dump-session"].flatMap({ $0 }) {
+      // Session-restore check: dump what was restored (counts + structure), then quit.
+      let lib = app.library
+      let summary: [String: Any] = [
+        "workspaces": lib.workspaces.map { ws in
+          ["title": ws.title ?? "", "tabs": ws.tabs.count, "children": ws.tabs.filter(\.isSubTab).count,
+           "side": ws.tabs.filter(\.displayInSideView).count, "locked": ws.tabs.filter(\.locked).count,
+           "primary": ws.primaryTab?.url?.absoluteString ?? ""] as [String: Any]
+        },
+        "current": lib.currentWorkspace?.title ?? "",
+        "tabOrder": lib.currentWorkspace?.tabs.map { $0.title ?? "" } ?? []
+      ]
+      if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]) {
+        try? data.write(to: URL(fileURLWithPath: out))
+      }
+      NSApp.terminate(nil)
+      return
+    }
     if flags["ui-demo"] != nil || flags["ui-demo-tabs"] != nil {
       DemoContent.seed(app: app, extraTabs: flags["ui-demo-tabs"].flatMap { $0 }.flatMap(Int.init) ?? 0)
     }
