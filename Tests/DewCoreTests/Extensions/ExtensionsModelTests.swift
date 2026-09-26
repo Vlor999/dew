@@ -1,0 +1,112 @@
+import XCTest
+@testable import DewCore
+
+@MainActor
+final class ExtensionsModelTests: XCTestCase {
+  private var controller: MockExtensionsController!
+  private var model: ExtensionsModel!
+  private let work = UUID()
+  private let home = UUID()
+  private let onePassword = "aeblfdkhhhdcdjpifhhbdiojplfjncoa"
+  private let ubol = "ddkjiahejlhfcafbddmgiahcphecmpfh"
+  private let grammar = "mock.unpacked.example"
+
+  override func setUp() async throws {
+    controller = MockExtensionsController()
+    model = ExtensionsModel(controller: controller, persistence: InMemoryExtensionSettingsPersistence())
+  }
+
+  func testChromeEnabledExtensionsStartActiveEverywhere() {
+    XCTAssertEqual(model.scope(of: onePassword, in: work), .global)
+    XCTAssertEqual(model.scope(of: ubol, in: work), .global)
+    XCTAssertEqual(model.scope(of: grammar, in: work), .disabled, "disabled in Chrome → Disabled section")
+    XCTAssertEqual(model.activeExtensions(in: work).map(\.name), ["1Password – Password Manager", "uBlock Origin Lite"])
+  }
+
+  func testPinRuleFollowsScope() {
+    model.setPinned(onePassword, in: work, pinned: true)
+    XCTAssertTrue(model.isPinned(onePassword, in: home), "globally active → pinned in every workspace")
+    model.move(grammar, to: .workspace(work), from: work)
+    model.setPinned(grammar, in: work, pinned: true)
+    XCTAssertTrue(model.isPinned(grammar, in: work))
+    XCTAssertFalse(model.isPinned(grammar, in: home))
+    XCTAssertFalse(model.isActive(grammar, in: home))
+  }
+
+  func testActiveOrderIsUnpinnedFirstThenAlphabetical() {
+    model.setPinned(ubol, in: work, pinned: true)
+    XCTAssertEqual(model.activeExtensions(in: work).map(\.id), [onePassword, ubol])
+    model.setPinned(onePassword, in: work, pinned: true)
+    model.setPinned(ubol, in: work, pinned: false)
+    XCTAssertEqual(model.activeExtensions(in: work).map(\.id), [ubol, onePassword])
+    XCTAssertEqual(model.pinnedExtensions(in: work).map(\.id), [onePassword])
+  }
+
+  func testMovesPreservePinsAndDisableUnpins() {
+    model.setPinned(onePassword, in: work, pinned: true)
+    model.move(onePassword, to: .workspace(work), from: work)
+    XCTAssertEqual(model.scope(of: onePassword, in: work), .workspace(work))
+    XCTAssertTrue(model.isPinned(onePassword, in: work), "pin survives global → workspace")
+    model.move(onePassword, to: .global, from: work)
+    XCTAssertTrue(model.isPinned(onePassword, in: home), "and back to global")
+    model.move(onePassword, to: .disabled, from: work)
+    XCTAssertEqual(model.scope(of: onePassword, in: work), .disabled)
+    XCTAssertFalse(model.isPinned(onePassword, in: work))
+    model.enableInWorkspace(onePassword, workspace: home)
+    XCTAssertEqual(model.scope(of: onePassword, in: home), .workspace(home))
+    XCTAssertFalse(model.isPinned(onePassword, in: home))
+  }
+
+  func testLauncherDecision() {
+    XCTAssertEqual(model.launcherAction(in: work), .showLauncher)
+    model.move(ubol, to: .disabled, from: work)
+    XCTAssertEqual(model.launcherAction(in: work), .togglePopup(onePassword))
+    model.move(onePassword, to: .disabled, from: work)
+    XCTAssertEqual(model.launcherAction(in: work), .openManager)
+  }
+
+  func testTitleRowCompactRule() {
+    XCTAssertEqual(ExtensionTitleRowLayout.make(rowWidth: 300, pinnedCount: 2), .init(showsMenu: false, inlineCount: 2, overflowCount: 0))
+    XCTAssertEqual(ExtensionTitleRowLayout.make(rowWidth: 300, pinnedCount: 5), .init(showsMenu: true, inlineCount: 3, overflowCount: 2))
+    // 220 − (3 − 1) × 32 = 156: narrower rows put everything in the ⋮ menu.
+    XCTAssertEqual(ExtensionTitleRowLayout.make(rowWidth: 150, pinnedCount: 1), .init(showsMenu: true, inlineCount: 0, overflowCount: 1))
+    XCTAssertEqual(ExtensionTitleRowLayout.make(rowWidth: 160, pinnedCount: 1), .init(showsMenu: false, inlineCount: 1, overflowCount: 0))
+    XCTAssertEqual(ExtensionTitleRowLayout.make(rowWidth: 100, pinnedCount: 0), .init(showsMenu: false, inlineCount: 0, overflowCount: 0))
+  }
+
+  func testApprovedInstallGetsItsScopeAndThePinPrompt() async throws {
+    model.expectInstall("new.ext", scope: .workspace(work))
+    _ = try await controller.loadUnpacked(at: URL(fileURLWithPath: "/tmp/new.ext"))
+    // Mock ids unpacked installs "unpacked.<name>"; simulate the Web Store id instead.
+    controller.installed.append(ExtensionInfo(id: "new.ext", name: "New", version: "1", description: "", isEnabled: true, iconPNG: nil,
+                                              hasPopup: true, optionsURL: nil, homepageURL: nil, isUnpacked: false, permissions: []))
+    model.reloadInstalled()
+    XCTAssertEqual(model.scope(of: "new.ext", in: work), .workspace(work))
+    XCTAssertEqual(model.newlyInstalledID, "new.ext")
+    XCTAssertEqual(model.scope(of: "unpacked.new.ext", in: work), .global, "installed outside the prompt → everywhere")
+  }
+
+  func testUninstallAndChromeSync() async {
+    model.move(ubol, to: .workspace(home), from: home)
+    await model.syncChromeEnabledState(for: work)
+    XCTAssertFalse(controller.installed.first { $0.id == ubol }!.isEnabled, "home-only extension disabled while in Work")
+    XCTAssertTrue(controller.installed.first { $0.id == onePassword }!.isEnabled)
+    await model.syncChromeEnabledState(for: home)
+    XCTAssertTrue(controller.installed.first { $0.id == ubol }!.isEnabled)
+    await model.uninstall(onePassword)
+    XCTAssertNil(model.info(onePassword))
+    XCTAssertFalse(model.settings.globalActiveIDs.contains(onePassword))
+  }
+
+  func testSettingsPersistAndDecodeLegacyGaps() throws {
+    let persistence = InMemoryExtensionSettingsPersistence()
+    let first = ExtensionsModel(controller: controller, persistence: persistence)
+    first.setPinned(onePassword, in: work, pinned: true)
+    let second = ExtensionsModel(controller: controller, persistence: persistence)
+    XCTAssertTrue(second.isPinned(onePassword, in: work))
+    let decoded = try JSONDecoder().decode(ExtensionSettings.self, from: Data(#"{"globalActiveIDs":["x"]}"#.utf8))
+    XCTAssertEqual(decoded.globalActiveIDs, ["x"])
+    XCTAssertEqual(decoded.defaultAdBlocker, "dew")
+    XCTAssertEqual(ExtensionDefaults.normalizedPasswordManager("bitwarden"), "nngceckbapebfimnlniiiahkandclblb")
+  }
+}
