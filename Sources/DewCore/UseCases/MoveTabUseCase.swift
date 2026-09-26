@@ -6,10 +6,10 @@ public enum MoveTabUseCase {
   public struct Plan {
     /// Optional reparent applied before the moves (childless subtab moved with `ignoreChildren`);
     /// `newParent` may be nil (promotes the tab to top level).
-    public let reparent: (tab: Tab, newParent: Tab?)?
+    public let reparent: (tab: BrowserTab, newParent: BrowserTab?)?
     /// Moves to apply in order, each via `moveTab(_:to:)` (clamp to 0…count-1, remove, insert).
-    public let moves: [(tab: Tab, toIndex: Int)]
-    public init(reparent: (tab: Tab, newParent: Tab?)?, moves: [(tab: Tab, toIndex: Int)]) {
+    public let moves: [(tab: BrowserTab, toIndex: Int)]
+    public init(reparent: (tab: BrowserTab, newParent: BrowserTab?)?, moves: [(tab: BrowserTab, toIndex: Int)]) {
       self.reparent = reparent
       self.moves = moves
     }
@@ -17,7 +17,7 @@ public enum MoveTabUseCase {
 
   /// nil when the move can't proceed (no workspace,
   /// nothing above, or already first in its parent group).
-  public static func planMoveUp(_ tab: Tab, ignoreChildren: Bool) -> Plan? {
+  public static func planMoveUp(_ tab: BrowserTab, ignoreChildren: Bool) -> Plan? {
     guard let workspace = tab.workspace else { return nil }
     let primary = !tab.displayInSideView
     let tabList = primary ? workspace.primaryTabs : workspace.secondaryTabs
@@ -36,7 +36,7 @@ public enum MoveTabUseCase {
       if parentIndex >= newIndex { return nil }
     }
 
-    var reparent: (tab: Tab, newParent: Tab?)?
+    var reparent: (tab: BrowserTab, newParent: BrowserTab?)?
     if ignoreChildren && tab.childTabs.isEmpty && tab.isSubTab {
       reparent = (tab, workspace.tabsArray[safe: newIndex - 1]?.parent ?? workspace.tabsArray[safe: newIndex - 1])
     }
@@ -44,13 +44,13 @@ public enum MoveTabUseCase {
     let delta = ignoreChildren ? 1 : oldIndex - newIndex
     let children = orderedChildren(of: tab, in: workspace, ascending: true)
 
-    var moves: [(tab: Tab, toIndex: Int)] = [(tab, oldIndex - delta)]
+    var moves: [(tab: BrowserTab, toIndex: Int)] = [(tab, oldIndex - delta)]
     moves += children.map { ($0.1, $0.0 - delta) }
     return Plan(reparent: reparent, moves: moves)
   }
 
   /// Symmetric to `planMoveUp` (nothing below to move past → nil).
-  public static func planMoveDown(_ tab: Tab, ignoreChildren: Bool) -> Plan? {
+  public static func planMoveDown(_ tab: BrowserTab, ignoreChildren: Bool) -> Plan? {
     guard let workspace = tab.workspace else { return nil }
     let primary = !tab.displayInSideView
     let tabList = primary ? workspace.primaryTabs : workspace.secondaryTabs
@@ -64,23 +64,23 @@ public enum MoveTabUseCase {
 
     guard let newIndex = workspace.tabsArray.firstIndex(of: otherTab) else { return nil }
 
-    var reparent: (tab: Tab, newParent: Tab?)?
+    var reparent: (tab: BrowserTab, newParent: BrowserTab?)?
     if ignoreChildren && tab.childTabs.isEmpty {
       reparent = (tab, workspace.tabsArray[newIndex].parent ?? workspace.tabsArray[newIndex])
     }
 
-    let liveChildren = { (t: Tab) in t.childTabs.filter { !$0.liveState.pendingDeletion }.count }
+    let liveChildren = { (t: BrowserTab) in t.childTabs.filter { !$0.liveState.pendingDeletion }.count }
     let delta = newIndex - oldIndex + (ignoreChildren ? 0 : liveChildren(workspace.tabsArray[newIndex]) - liveChildren(tab))
     let children = orderedChildren(of: tab, in: workspace, ascending: false)
 
-    var moves: [(tab: Tab, toIndex: Int)] = children.map { ($0.1, $0.0 + delta) }
+    var moves: [(tab: BrowserTab, toIndex: Int)] = children.map { ($0.1, $0.0 + delta) }
     moves.append((tab, oldIndex + delta))
     return Plan(reparent: reparent, moves: moves)
   }
 
   /// Ordered moves placing `tab` (and its subtree) adjacent to `otherTab`, honouring `isAbove`.
   /// nil if either tab isn't in `workspace`; `[]` when no move is needed.
-  public static func plan(moving tab: Tab, relativeTo otherTab: Tab, isAbove: Bool, in workspace: Workspace) -> [(tab: Tab, toIndex: Int)]? {
+  public static func plan(moving tab: BrowserTab, relativeTo otherTab: BrowserTab, isAbove: Bool, in workspace: Workspace) -> [(tab: BrowserTab, toIndex: Int)]? {
     guard let oldIndex = workspace.tabsArray.firstIndex(where: { $0.id == tab.id }),
           var newIndex = workspace.tabsArray.firstIndex(where: { $0.id == otherTab.id }) else { return nil }
 
@@ -98,21 +98,21 @@ public enum MoveTabUseCase {
     }
     guard delta != 0 else { return [] }
 
-    let compare: ((Int, Tab), (Int, Tab)) -> Bool = delta > 0 ? { $0.0 > $1.0 } : { $0.0 < $1.0 }
-    let children = tab.childTabs.compactMap { child -> (Int, Tab)? in
+    let compare: ((Int, BrowserTab), (Int, BrowserTab)) -> Bool = delta > 0 ? { $0.0 > $1.0 } : { $0.0 < $1.0 }
+    let children = tab.childTabs.compactMap { child -> (Int, BrowserTab)? in
       guard let index = workspace.tabsArray.firstIndex(of: child) else { return nil }
       return (index, child)
     }.sorted(by: compare)
 
-    var moves: [(tab: Tab, toIndex: Int)] = []
+    var moves: [(tab: BrowserTab, toIndex: Int)] = []
     if delta > 0 { moves += children.map { ($0.1, $0.0 + delta) } }
     moves.append((tab, oldIndex + delta))
     if delta < 0 { moves += children.map { ($0.1, $0.0 + delta) } }
     return moves
   }
 
-  private static func orderedChildren(of tab: Tab, in workspace: Workspace, ascending: Bool) -> [(Int, Tab)] {
-    tab.childTabs.compactMap { child -> (Int, Tab)? in
+  private static func orderedChildren(of tab: BrowserTab, in workspace: Workspace, ascending: Bool) -> [(Int, BrowserTab)] {
+    tab.childTabs.compactMap { child -> (Int, BrowserTab)? in
       guard let index = workspace.tabsArray.firstIndex(of: child) else { return nil }
       return (index, child)
     }.sorted { ascending ? $0.0 < $1.0 : $0.0 > $1.0 }

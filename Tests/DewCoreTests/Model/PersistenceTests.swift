@@ -105,10 +105,10 @@ final class SessionStoreTests: XCTestCase {
   func testTreeRepairFlattensAndDetaches() {
     let library = Fixture.library()
     let ws = Fixture.workspace("W", in: library)
-    let a = Tab(url: nil), b = Tab(url: nil), c = Tab(url: nil), d = Tab(url: nil)
+    let a = BrowserTab(url: nil), b = BrowserTab(url: nil), c = BrowserTab(url: nil), d = BrowserTab(url: nil)
     // b → a (ok), c → b (grandchild → flattened to a), d → a but after a side-area switch
     d.displayInSideView = true
-    let parents: [Tab: Tab] = [b: a, c: b, d: a]
+    let parents: [BrowserTab: BrowserTab] = [b: a, c: b, d: a]
     TabTreeRepair.link([a, b, c, d], parentID: { parents[$0] })
     ws.restoreTabs([a, b, c, d])
     XCTAssertTrue(b.parent === a)
@@ -186,7 +186,7 @@ final class HistoryStoreTests: XCTestCase {
 
   func testInternalURLsAreNotRecorded() async throws {
     let (store, _) = try makeStore()
-    let r = try await store.recordVisit(.init(url: Tab.newPageURL, title: "New Page"))
+    let r = try await store.recordVisit(.init(url: BrowserTab.newPageURL, title: "New Page"))
     XCTAssertNil(r)
   }
 

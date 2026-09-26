@@ -358,7 +358,7 @@ struct LegacyExtraction {
       stats.reorderedChildren += mapping.reorderedChildren
 
       // Active tab per pane: `Workspace.primaryTab`/`secondaryTab`, falling back to the inverse
-      // `Tab.primaryIn`/`secondaryIn`. Dropped when the tab was skipped or is snoozed.
+      // `BrowserTab.primaryIn`/`secondaryIn`. Dropped when the tab was skipped or is snoozed.
       func activeTab(_ pk: Int64?, fallback: Int64?) -> UUID? {
         guard let tab = (pk.flatMap { mapping.tabsByPK[$0] }) ?? (fallback.flatMap { mapping.tabsByPK[$0] }),
               tab.list != .snoozed else { return nil }

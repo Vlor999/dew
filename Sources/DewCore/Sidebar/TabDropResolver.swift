@@ -36,7 +36,7 @@ public enum TabDropResolver {
   }
 
   /// One root's list drop.
-  static func drop(_ tab: Tab, slot: DropSlot?, sub: Bool, actions: BrowserActions, excluded: (Tab) -> Bool = { _ in false }) {
+  static func drop(_ tab: BrowserTab, slot: DropSlot?, sub: Bool, actions: BrowserActions, excluded: (BrowserTab) -> Bool = { _ in false }) {
     guard let slot, var overTab = Optional(slot.tab), let ws = overTab.workspace else {
       if sub && !tab.isSubTab { actions.makeSubtab(tab, canUndo: false) }
       if !sub && tab.isSubTab { actions.removeSubtab(tab, canUndo: false) }
@@ -77,9 +77,9 @@ public enum TabDropResolver {
     }
   }
 
-  /// Drop on an empty section area: toggle side for every root (position unchanged).
+  /// Drop on an empty section area: toggle shared / side for every root (position unchanged).
   @discardableResult
-  public static func dropOnSection(_ section: TabSection, session: TabDragSession, actions: BrowserActions) -> Outcome {
+  public static func dropOnSection(_ section: TabListSection, session: TabDragSession, actions: BrowserActions) -> Outcome {
     for tab in session.roots {
       if tab.displayInSideView != (section == .side) {
         actions.toggleTabInSideView(tab)

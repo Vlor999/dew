@@ -48,8 +48,8 @@ enum LegacyTabMapping {
   /// Maps the `ZTAB` rows of one workspace (in `Workspace.tabs` order, i.e. `Z_FOK_WORKSPACE`)
   /// into imported tabs. Rules:
   /// 1. Fresh New Pages (`sigma://newpage…` without `reportData`) are skipped
-  ///    (`Tab.isFreshNewPage`); their children are orphaned to the root, as deleting a parent did in
-  ///    SigmaOS (`Tab.parent`).
+  ///    (`BrowserTab.isFreshNewPage`); their children are orphaned to the root, as deleting a parent did in
+  ///    SigmaOS (`BrowserTab.parent`).
   /// 2. `sigmaos-history://…?urls=…&current=N` becomes `urls[N]` (the page it was showing); the
   ///    per-entry form `?url=…` becomes that URL. A wrapper with no URL is skipped.
   /// 3. Each tab is put in one of the four lists (`LegacyTabList`, relative to `now`); expired snooze
@@ -177,7 +177,7 @@ enum LegacyTabMapping {
     return output
   }
 
-  /// `Tab.isFreshNewPage`: a New Page that never received an AI report.
+  /// `BrowserTab.isFreshNewPage`: a New Page that never received an AI report.
   static func isFreshNewPage(url: String?, hasReportData: Bool) -> Bool {
     guard let url else { return false }
     return url.hasPrefix("sigma://newpage") && !hasReportData

@@ -12,15 +12,15 @@ final class CreateTabUseCaseTests: XCTestCase {
     workspace = Fixture.workspace("W", in: library)
   }
 
-  private func make(_ host: String) -> Tab { Fixture.tab("https://\(host)", in: workspace) }
+  private func make(_ host: String) -> BrowserTab { Fixture.tab("https://\(host)", in: workspace) }
 
-  private func newUnplacedTab(parent: Tab? = nil) -> Tab {
-    let t = Tab(url: nil)
+  private func newUnplacedTab(parent: BrowserTab? = nil) -> BrowserTab {
+    let t = BrowserTab(url: nil)
     t.parent = parent
     return t
   }
 
-  private func index(_ tab: Tab, belowTab: Tab? = nil, createLastTab: Bool = false, orderedLockedTabList: Bool = false) -> Int {
+  private func index(_ tab: BrowserTab, belowTab: BrowserTab? = nil, createLastTab: Bool = false, orderedLockedTabList: Bool = false) -> Int {
     CreateTabUseCase.insertionIndex(for: tab, in: workspace, belowTab: belowTab, createLastTab: createLastTab, orderedLockedTabList: orderedLockedTabList)
   }
 
@@ -78,7 +78,7 @@ final class CreateTabUseCaseTests: XCTestCase {
   }
 
   private func request(url: URL = URL(string: "https://x")!, title: String = "T", overriddenTitle: String? = nil,
-                       displayInSideView: Bool = false, senderId: UUID? = nil, parent: Tab? = nil) -> CreateTabUseCase.Request {
+                       displayInSideView: Bool = false, parent: BrowserTab? = nil) -> CreateTabUseCase.Request {
     .init(workspace: workspace, url: url, title: title, overriddenTitle: overriddenTitle,
           displayInSideView: displayInSideView, parent: parent)
   }
@@ -107,7 +107,7 @@ final class CreateWorkspaceUseCaseTests: XCTestCase {
 
   override func setUp() async throws { library = Fixture.library() }
 
-  private func request(title: String = "W", tabs: [Tab] = [], icon: String = "🛠", separateCookies: Bool = false,
+  private func request(title: String = "W", tabs: [BrowserTab] = [], icon: String = "🛠", separateCookies: Bool = false,
                        isPrivate: Bool = false, closesWhenEmpty: Bool = false) -> CreateWorkspaceUseCase.Request {
     .init(library: library, title: title, tabs: tabs, icon: icon, separateCookies: separateCookies, isPrivate: isPrivate, closesWhenEmpty: closesWhenEmpty)
   }
@@ -318,7 +318,7 @@ final class OpenInWorkspaceUseCaseTests: XCTestCase {
   override func setUp() async throws { library = Fixture.library() }
 
   @discardableResult private func workspace(_ title: String) -> Workspace { Fixture.workspace(title, in: library) }
-  private func tab(_ url: String, in ws: Workspace) -> Tab { Fixture.tab(url, in: ws) }
+  private func tab(_ url: String, in ws: Workspace) -> BrowserTab { Fixture.tab(url, in: ws) }
 
   private func pagePreference(host: String, openIn: PagePreference.OpenInWorkspace, popOut: PagePreference.PopOutSetting? = nil) {
     let pref = PagePreference(host: host)
@@ -378,7 +378,7 @@ final class TabModelTests: XCTestCase {
     workspace = Fixture.workspace("W", in: library)
   }
 
-  private func tab(url: String, locked: Bool, lockedURL: String?) -> Tab {
+  private func tab(url: String, locked: Bool, lockedURL: String?) -> BrowserTab {
     let t = Fixture.tab(url, in: workspace)
     t.locked = locked
     t.lockedURL = lockedURL.flatMap { URL(string: $0) }
@@ -425,14 +425,14 @@ final class TabModelTests: XCTestCase {
     let t = Fixture.tab("https://www.google.com/search?q=swift+concurrency", in: workspace)
     t.title = "swift concurrency - Google Search"
     XCTAssertEqual(t.titleForTabRow, "swift concurrency")
-    let n = Fixture.tab(Tab.newPageURL.absoluteString, in: workspace)
+    let n = Fixture.tab(BrowserTab.newPageURL.absoluteString, in: workspace)
     XCTAssertEqual(n.titleForTabRow, "New Page")
     let o = Fixture.tab("https://example.com/a", title: "Example", in: workspace)
     o.overriddenTitle = "Mine"
     XCTAssertEqual(o.titleForTabRow, "Mine")
-    let u = Tab(url: URL(string: "https://host.dev/x")!)
+    let u = BrowserTab(url: URL(string: "https://host.dev/x")!)
     XCTAssertEqual(u.titleForTabRow, "host.dev")
-    XCTAssertEqual(Tab(url: nil).titleForTabRow, "Unnamed page")
+    XCTAssertEqual(BrowserTab(url: nil).titleForTabRow, "Unnamed page")
   }
 
   func testChildrenFollowParentPointer() {
@@ -458,7 +458,7 @@ final class TabModelTests: XCTestCase {
     let a = Fixture.tab("https://a", in: workspace)
     _ = Fixture.tab("https://b", in: workspace)
     for i in 0..<200 {
-      let t = Tab(url: URL(string: "https://n\(i)"))
+      let t = BrowserTab(url: URL(string: "https://n\(i)"))
       workspace.insertIntoTabs(t, at: 1) // always between a and the previous insert
     }
     let keys = workspace.tabs.map(\.sortKey)

@@ -6,44 +6,44 @@ import os
 @MainActor
 public protocol TabRuntimeHost: AnyObject {
   /// A page-initiated popup (window.open with features) should be shown in the popup modal for `source`.
-  func presentPopup(_ popup: any BrowserHandle, for source: Tab)
+  func presentPopup(_ popup: any BrowserHandle, for source: BrowserTab)
   /// A popup's browser closed (window.close()).
   func popupDidClose(_ popup: any BrowserHandle)
   /// Document PiP window (documentPictureInPicture.requestWindow()).
-  func presentPictureInPictureWindow(_ browser: any BrowserHandle, for source: Tab?)
-  func present(jsDialog: any JSDialogRequest, for tab: Tab?) -> Bool
-  func present(permission: any PermissionRequest, for tab: Tab?)
-  func present(mediaCapture: any MediaCaptureRequest, for tab: Tab?)
-  func present(httpAuth: any HTTPAuthRequest, for tab: Tab?)
-  func present(certificateError: any CertificateErrorRequest, for tab: Tab?)
-  func present(fileChooser: any FileChooserRequest, for tab: Tab?)
-  func present(externalProtocol: any ExternalProtocolRequest, for tab: Tab?)
+  func presentPictureInPictureWindow(_ browser: any BrowserHandle, for source: BrowserTab?)
+  func present(jsDialog: any JSDialogRequest, for tab: BrowserTab?) -> Bool
+  func present(permission: any PermissionRequest, for tab: BrowserTab?)
+  func present(mediaCapture: any MediaCaptureRequest, for tab: BrowserTab?)
+  func present(httpAuth: any HTTPAuthRequest, for tab: BrowserTab?)
+  func present(certificateError: any CertificateErrorRequest, for tab: BrowserTab?)
+  func present(fileChooser: any FileChooserRequest, for tab: BrowserTab?)
+  func present(externalProtocol: any ExternalProtocolRequest, for tab: BrowserTab?)
   /// Keyboard pipeline (command-bar track). Return true if the app handled the key.
-  func handleKeyEvent(_ event: NSEvent, from tab: Tab?, isPreDispatch: Bool) -> Bool
+  func handleKeyEvent(_ event: NSEvent, from tab: BrowserTab?, isPreDispatch: Bool) -> Bool
   func downloadStarted(_ item: any DownloadItem)
   func downloadUpdated(_ item: any DownloadItem)
-  func linkHovered(_ url: URL?, in tab: Tab?)
+  func linkHovered(_ url: URL?, in tab: BrowserTab?)
 }
 
 public extension TabRuntimeHost {
-  func presentPopup(_ popup: any BrowserHandle, for source: Tab) {}
+  func presentPopup(_ popup: any BrowserHandle, for source: BrowserTab) {}
   func popupDidClose(_ popup: any BrowserHandle) {}
-  func presentPictureInPictureWindow(_ browser: any BrowserHandle, for source: Tab?) {}
-  func present(jsDialog: any JSDialogRequest, for tab: Tab?) -> Bool { false }
-  func present(permission: any PermissionRequest, for tab: Tab?) { permission.respond(.deny, remember: false) }
-  func present(mediaCapture: any MediaCaptureRequest, for tab: Tab?) { mediaCapture.respond(allowed: [], remember: false) }
-  func present(httpAuth: any HTTPAuthRequest, for tab: Tab?) { httpAuth.respond(username: nil, password: nil) }
-  func present(certificateError: any CertificateErrorRequest, for tab: Tab?) { certificateError.respond(proceed: false) }
-  func present(fileChooser: any FileChooserRequest, for tab: Tab?) { fileChooser.respond(urls: nil) }
-  func present(externalProtocol: any ExternalProtocolRequest, for tab: Tab?) { externalProtocol.respond(open: false, remember: false) }
-  func handleKeyEvent(_ event: NSEvent, from tab: Tab?, isPreDispatch: Bool) -> Bool { false }
+  func presentPictureInPictureWindow(_ browser: any BrowserHandle, for source: BrowserTab?) {}
+  func present(jsDialog: any JSDialogRequest, for tab: BrowserTab?) -> Bool { false }
+  func present(permission: any PermissionRequest, for tab: BrowserTab?) { permission.respond(.deny, remember: false) }
+  func present(mediaCapture: any MediaCaptureRequest, for tab: BrowserTab?) { mediaCapture.respond(allowed: [], remember: false) }
+  func present(httpAuth: any HTTPAuthRequest, for tab: BrowserTab?) { httpAuth.respond(username: nil, password: nil) }
+  func present(certificateError: any CertificateErrorRequest, for tab: BrowserTab?) { certificateError.respond(proceed: false) }
+  func present(fileChooser: any FileChooserRequest, for tab: BrowserTab?) { fileChooser.respond(urls: nil) }
+  func present(externalProtocol: any ExternalProtocolRequest, for tab: BrowserTab?) { externalProtocol.respond(open: false, remember: false) }
+  func handleKeyEvent(_ event: NSEvent, from tab: BrowserTab?, isPreDispatch: Bool) -> Bool { false }
   func downloadStarted(_ item: any DownloadItem) {}
   func downloadUpdated(_ item: any DownloadItem) {}
-  func linkHovered(_ url: URL?, in tab: Tab?) {}
+  func linkHovered(_ url: URL?, in tab: BrowserTab?) {}
 }
 
 /// Binds model tabs to engine browsers: lazy creation, visibility/activation, state mirroring
-/// into `Tab` + `TabLiveState`, history recording, the popup decision table, suspension, crash reload.
+/// into `BrowserTab` + `TabLiveState`, history recording, the popup decision table, suspension, crash reload.
 @MainActor
 public final class TabRuntime {
   public let engine: any BrowserEngine
@@ -76,18 +76,18 @@ public final class TabRuntime {
 
   // MARK: Lookup
 
-  public func browser(for tab: Tab) -> (any BrowserHandle)? { browsers[tab.id] }
+  public func browser(for tab: BrowserTab) -> (any BrowserHandle)? { browsers[tab.id] }
 
-  public func tab(for browser: any BrowserHandle) -> Tab? {
+  public func tab(for browser: any BrowserHandle) -> BrowserTab? {
     guard let id = tabIDByBrowser[browser.id] else { return nil }
     return findTab(id)
   }
 
-  private func findTab(_ id: UUID) -> Tab? {
+  private func findTab(_ id: UUID) -> BrowserTab? {
     library.tab(withID: id) ?? pendingTabs[id]
   }
   /// Tabs not (yet/any more) in a workspace list but still owning a browser (popup adoption, limbo).
-  private var pendingTabs: [UUID: Tab] = [:]
+  private var pendingTabs: [UUID: BrowserTab] = [:]
 
   public var loadedTabCount: Int { browsers.count }
 
@@ -95,7 +95,7 @@ public final class TabRuntime {
 
   /// Returns the tab's browser, creating it (and loading the tab URL) if needed. New Pages have no browser.
   @discardableResult
-  public func ensureBrowser(for tab: Tab, startsHidden: Bool = false) -> (any BrowserHandle)? {
+  public func ensureBrowser(for tab: BrowserTab, startsHidden: Bool = false) -> (any BrowserHandle)? {
     if let b = browsers[tab.id] { return b }
     guard let url = tab.url, !tab.isNewPage else { return nil }
     let profile = tab.workspace?.profileKind ?? .shared
@@ -109,7 +109,7 @@ public final class TabRuntime {
   }
 
   /// Adopts an engine-created browser (popup child, unparented) for `tab`.
-  public func attach(_ handle: any BrowserHandle, to tab: Tab) {
+  public func attach(_ handle: any BrowserHandle, to tab: BrowserTab) {
     handle.delegate = delegateProxy
     browsers[tab.id] = handle
     tabIDByBrowser[handle.id] = tab.id
@@ -119,7 +119,7 @@ public final class TabRuntime {
   }
 
   /// Drops the tab's browser (done, snooze, suspension, archive). The tab keeps its URL (URL-only restore).
-  public func unload(_ tab: Tab) {
+  public func unload(_ tab: BrowserTab) {
     guard let handle = browsers.removeValue(forKey: tab.id) else { return }
     tabIDByBrowser[handle.id] = nil
     pendingTabs[tab.id] = nil
@@ -141,7 +141,7 @@ public final class TabRuntime {
   }
 
   /// Declares which tabs are on screen. Visible browsers render; the rest are hidden (throttled).
-  public func setVisibleTabs(_ tabs: [Tab]) {
+  public func setVisibleTabs(_ tabs: [BrowserTab]) {
     let ids = Set(tabs.map(\.id))
     for (id, handle) in browsers {
       let visible = ids.contains(id)
@@ -151,7 +151,7 @@ public final class TabRuntime {
   }
 
   /// The active page of the focused pane: `activate()` on every switch (extension active-tab semantics).
-  public func activate(_ tab: Tab) {
+  public func activate(_ tab: BrowserTab) {
     guard let handle = ensureBrowser(for: tab) else { return }
     handle.setVisible(true)
     handle.activate()
@@ -160,15 +160,15 @@ public final class TabRuntime {
 
   // MARK: Navigation
 
-  public func navigate(_ tab: Tab, to url: URL) {
+  public func navigate(_ tab: BrowserTab, to url: URL) {
     tab.url = url
     tab.liveState.lastErrorCleared()
-    if url.absoluteString.hasPrefix(Tab.newPageURLPrefix) { unload(tab); return }
+    if url.absoluteString.hasPrefix(BrowserTab.newPageURLPrefix) { unload(tab); return }
     if let b = browsers[tab.id] { b.load(url) } else { ensureBrowser(for: tab) }
     if let ws = tab.workspace { actions.noteNavigation(in: ws) }
   }
 
-  public func goBack(_ tab: Tab) {
+  public func goBack(_ tab: BrowserTab) {
     if let b = browsers[tab.id], b.state.canGoBack { b.goBack(); return }
     // "Back" on a tab opened from another tab closes it and returns to the opener.
     if let opener = tab.liveState.opener, opener.workspace != nil {
@@ -176,16 +176,16 @@ public final class TabRuntime {
       actions.goToTab(opener)
     }
   }
-  public func goForward(_ tab: Tab) { browsers[tab.id]?.goForward() }
-  public func reload(_ tab: Tab, ignoringCache: Bool = false) {
+  public func goForward(_ tab: BrowserTab) { browsers[tab.id]?.goForward() }
+  public func reload(_ tab: BrowserTab, ignoringCache: Bool = false) {
     if let b = browsers[tab.id] { b.reload(ignoringCache: ignoringCache) } else { ensureBrowser(for: tab) }
   }
-  public func stop(_ tab: Tab) { browsers[tab.id]?.stopLoading() }
-  public func canGoBack(_ tab: Tab) -> Bool { tab.liveState.canGoBack || (tab.liveState.opener?.workspace != nil) }
+  public func stop(_ tab: BrowserTab) { browsers[tab.id]?.stopLoading() }
+  public func canGoBack(_ tab: BrowserTab) -> Bool { tab.liveState.canGoBack || (tab.liveState.opener?.workspace != nil) }
 
   // MARK: Popups (modal)
 
-  public func popupSource(of popup: any BrowserHandle) -> Tab? { popups[popup.id].flatMap(findTab) }
+  public func popupSource(of popup: any BrowserHandle) -> BrowserTab? { popups[popup.id].flatMap(findTab) }
 
   public func closePopup(_ popup: any BrowserHandle) {
     guard let sourceID = popups.removeValue(forKey: popup.id) else { return }
@@ -196,7 +196,7 @@ public final class TabRuntime {
 
   /// "Send to side" / "Pop-out to mini-window": reuse the popup's browser as a real tab.
   @discardableResult
-  public func adoptPopup(_ popup: any BrowserHandle, inSide: Bool, asChildOf parent: Tab?) -> Tab? {
+  public func adoptPopup(_ popup: any BrowserHandle, inSide: Bool, asChildOf parent: BrowserTab?) -> BrowserTab? {
     guard let sourceID = popups.removeValue(forKey: popup.id) else { return nil }
     popupHandles[popup.id] = nil
     let source = findTab(sourceID)
@@ -227,7 +227,7 @@ public final class TabRuntime {
 
   // MARK: State mirroring
 
-  func apply(_ state: BrowserState, to tab: Tab, changed: BrowserState.Fields) {
+  func apply(_ state: BrowserState, to tab: BrowserTab, changed: BrowserState.Fields) {
     let live = tab.liveState
     if changed.contains(.url), let url = state.url, !url.absoluteString.isEmpty, url.absoluteString != "about:blank" || tab.url == nil {
       if tab.url != url { tab.url = url }
@@ -260,7 +260,7 @@ public final class TabRuntime {
     live.isSecure = state.isSecure
   }
 
-  private func recordHistory(for tab: Tab, state: BrowserState) {
+  private func recordHistory(for tab: BrowserTab, state: BrowserState) {
     guard let history, let url = state.url, HistoryStore.shouldRecord(url), lastRecordedURL[tab.id] != url else { return }
     lastRecordedURL[tab.id] = url
     if let ws = tab.workspace { actions.noteNavigation(in: ws) }

@@ -1,0 +1,91 @@
+import DewCore
+import SwiftUI
+
+/// The main window's SwiftUI root: one coloured frame (palette.background), rounded content "holes" for the
+/// main and side panes, chrome drawn directly on the frame (top bar + sidebar), overlays (handle, modals, toasts).
+struct RootView: View {
+  @Environment(AppState.self) private var app
+  @Environment(Palette.self) private var palette
+
+  var body: some View {
+    GeometryReader { proxy in
+      let geo = ShellGeometry(input(size: proxy.size))
+      ZStack(alignment: .topLeading) {
+        palette.background
+
+        // Content layer
+        PaneCard(pane: .main, hole: geo.mainHole, content: geo.mainContent, cornerRadius: geo.cornerRadius)
+        if let sideHole = geo.sideHole, let sideContent = geo.sideContent {
+          SidePaneCard(hole: sideHole, content: sideContent, cornerRadius: geo.cornerRadius, isOverlay: app.rightPanel.showHover)
+        }
+
+        // Chrome layer (drawn on the frame colour)
+        if geo.input.topBarDocked || geo.input.topBarVisible {
+          TopBarView(geometry: geo)
+            .frame(width: geo.topBar.width, height: geo.topBar.height)
+            .background(geo.input.topBarDocked ? Color.clear : palette.background)
+            .offset(y: geo.topBar.minY)
+        }
+        if geo.input.sidebarVisible {
+          SidebarView()
+            .frame(width: geo.sidebar.width, height: geo.sidebar.height)
+            .background(geo.input.sidebarDocked ? Color.clear : palette.background)
+            .offset(x: geo.sidebar.minX, y: geo.sidebar.minY)
+            .transition(.move(edge: .leading))
+        }
+        if geo.input.sidebarDocked && geo.input.sidebarVisible {
+          SidebarResizeDivider(x: geo.sidebar.maxX, top: geo.topBar.maxY, height: proxy.size.height - geo.topBar.maxY)
+        }
+        SplitHandleView(frame: geo.handle, gutterWidth: ShellGeometry.handleColumn)
+
+        // Overlays
+        SidebarDragOverlay(geometry: geo)
+        ModalLayer(geometry: geo)
+        ToastStackView()
+          .frame(width: proxy.size.width, height: proxy.size.height, alignment: .bottom)
+          .opacity(app.isKeyWindow ? 1 : 0)
+          .allowsHitTesting(true)
+        if !app.isKeyWindow {
+          Color(white: 0.37).opacity(0.12).allowsHitTesting(false)
+        }
+      }
+      .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+      .animationWrapper(.fastSnap, value: geo.input.sidebarVisible)
+      .animationWrapper(.fastSnap, value: geo.input.rightPanelWidth)
+      .animationWrapper(.easeInOut(duration: 0.2), value: app.isKeyWindow)
+    }
+    .ignoresSafeArea()
+    .preferredColorScheme(palette.preferredColorScheme)
+    .onChange(of: app.currentWorkspace?.primaryTab?.id) { _, _ in app.refreshDisplayedTabs() }
+    .onChange(of: app.currentWorkspace?.secondaryTab?.id) { _, _ in app.refreshDisplayedTabs() }
+    .onChange(of: app.rightPanel.showing) { _, _ in app.refreshDisplayedTabs() }
+    .onChange(of: app.rightPanel.sideViewType) { _, _ in app.refreshDisplayedTabs() }
+    .onChange(of: app.currentWorkspace?.id) { _, _ in app.refreshDisplayedTabs(immediately: true) }
+    .onChange(of: app.displayedPrimaryTab?.liveState.themeColor) { _, _ in app.updatePalette() }
+    .onChange(of: app.preferences.colorScheme) { _, _ in app.updatePalette() }
+  }
+
+  private func input(size: CGSize) -> ShellGeometry.Input {
+    let layout = app.layout
+    let sidebarVisible = layout.showLeftPanel || layout.keepsFloatingSidebarOpen
+    let rightWidth: CGFloat = app.rightPanel.showing ? app.rightPanel.width : 0
+    return ShellGeometry.Input(
+      windowSize: size,
+      sidebarWidth: app.sidebar.liveResizeWidth ?? layout.savedLeftPanelWidth,
+      sidebarDocked: !layout.leftPanelFloatingEnabled,
+      sidebarVisible: sidebarVisible,
+      topBarDocked: !layout.topBarFloating,
+      topBarVisible: layout.currentShowTopBar,
+      rightPanelWidth: rightWidth,
+      rightPanelOverlay: app.rightPanel.showHover,
+      edgeToEdge: app.isFullScreen && app.focus.focusMode,
+      topBarShift: layout.shiftTopBarAmount(hasNotch: NSScreen.main?.safeAreaInsets.top ?? 0 > 0))
+  }
+}
+
+extension View {
+  /// Places the view at `rect` (top-left coordinates) inside a `.topLeading` ZStack.
+  func placed(in rect: CGRect) -> some View {
+    frame(width: max(0, rect.width), height: max(0, rect.height)).offset(x: rect.minX, y: rect.minY)
+  }
+}

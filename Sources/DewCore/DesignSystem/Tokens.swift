@@ -46,7 +46,7 @@ public enum Metrics {
   public static let faviconSize: CGFloat = 15
   public static let faviconCornerRadius: CGFloat = 3.2
 
-  // MARK: Tab rows
+  // MARK: BrowserTab rows
   /// The pill.
   public static let tabPillHeight: CGFloat = 36
   /// Pill + 2 above and below.

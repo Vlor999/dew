@@ -1,15 +1,15 @@
 import Foundation
 
-/// Records which model objects changed since the last flush. Every persisted-field setter on `Tab`,
+/// Records which model objects changed since the last flush. Every persisted-field setter on `BrowserTab`,
 /// `Workspace`, `PagePreference` and `BrowserLibrary` reports here, item by item; the
 /// persistence coordinator drains it once per coalescing window and writes only those rows (write-behind). Whether an
 /// item is written or deleted is decided then, from where it is in the graph.
 @MainActor
 public final class ModelChangeLog {
-  public private(set) var dirtyTabs: [ObjectIdentifier: Tab] = [:]
+  public private(set) var dirtyTabs: [ObjectIdentifier: BrowserTab] = [:]
   public private(set) var dirtyWorkspaces: [ObjectIdentifier: Workspace] = [:]
   /// Pages that are, or were, applets.
-  public private(set) var dirtyApplets: [ObjectIdentifier: Tab] = [:]
+  public private(set) var dirtyApplets: [ObjectIdentifier: BrowserTab] = [:]
   public private(set) var dirtyProfiles: Set<UUID> = []
   public private(set) var dirtySites: [ObjectIdentifier: PagePreference] = [:]
   /// The keys of site rows taken out (`SiteRecord.key(for:)`).
@@ -41,9 +41,9 @@ public final class ModelChangeLog {
     if wasEmpty && !isEmpty { onFirstChange?() }
   }
 
-  public func touch(_ tab: Tab) { record { dirtyTabs[ObjectIdentifier(tab)] = tab } }
+  public func touch(_ tab: BrowserTab) { record { dirtyTabs[ObjectIdentifier(tab)] = tab } }
   public func touch(_ workspace: Workspace) { record { dirtyWorkspaces[ObjectIdentifier(workspace)] = workspace } }
-  public func touchApplet(_ tab: Tab) { record { dirtyApplets[ObjectIdentifier(tab)] = tab } }
+  public func touchApplet(_ tab: BrowserTab) { record { dirtyApplets[ObjectIdentifier(tab)] = tab } }
   public func touchProfile(_ id: UUID) { record { dirtyProfiles.insert(id) } }
   public func touch(_ site: PagePreference) { record { dirtySites[ObjectIdentifier(site)] = site } }
   public func removeSite(key: String) { record { removedSites.insert(key) } }
@@ -59,9 +59,9 @@ public final class ModelChangeLog {
   }
 
   public struct Drained {
-    public var tabs: [Tab] = []
+    public var tabs: [BrowserTab] = []
     public var workspaces: [Workspace] = []
-    public var applets: [Tab] = []
+    public var applets: [BrowserTab] = []
     public var profiles: Set<UUID> = []
     public var sites: [PagePreference] = []
     public var removedSites: Set<String> = []

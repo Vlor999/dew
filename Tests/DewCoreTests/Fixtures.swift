@@ -1,7 +1,7 @@
 import Foundation
 @testable import DewCore
 
-/// Test factories (`UserData.make`, `Workspace.make`, `Tab.make`).
+/// Test factories: `UserData.make`, `Workspace.make`, `BrowserTab.make`.
 @MainActor
 enum Fixture {
   static func library() -> BrowserLibrary { BrowserLibrary() }
@@ -19,9 +19,9 @@ enum Fixture {
   }
 
   @discardableResult
-  static func tab(_ url: String, title: String = "", in workspace: Workspace, parent: Tab? = nil) -> Tab {
+  static func tab(_ url: String, title: String = "", in workspace: Workspace, parent: BrowserTab? = nil) -> BrowserTab {
     let u = URL(string: url)!
-    let t = Tab(url: u, title: title.isEmpty ? (u.host() ?? "") : title)
+    let t = BrowserTab(url: u, title: title.isEmpty ? (u.host() ?? "") : title)
     workspace.addToTabs(t)
     t.parent = parent
     return t

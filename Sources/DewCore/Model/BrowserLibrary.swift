@@ -152,13 +152,13 @@ public final class BrowserLibrary {
   public var specialWorkspaces: [Workspace] { workspaces.filter { $0.isSpecial } }
 
   /// All tabs in workspace-then-tab order.
-  public var allTabs: [Tab] { workspaces.flatMap(\.tabs) }
+  public var allTabs: [BrowserTab] { workspaces.flatMap(\.tabs) }
 
   public func workspace(withID id: UUID) -> Workspace? {
     workspaces.first { $0.id == id } ?? archivedWorkspaces.first { $0.id == id }
   }
 
-  public func tab(withID id: UUID) -> Tab? {
+  public func tab(withID id: UUID) -> BrowserTab? {
     for ws in workspaces { if let t = ws.tabs.first(where: { $0.id == id }) { return t } }
     return nil
   }

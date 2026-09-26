@@ -7,7 +7,7 @@ import Observation
 /// (persisted as a fractional `sortKey`, so a move rewrites one row + its children).
 @MainActor
 @Observable
-public final class Tab: Identifiable, Hashable, CustomStringConvertible {
+public final class BrowserTab: Identifiable, Hashable, CustomStringConvertible {
   public nonisolated let id: UUID
 
   // MARK: Persisted fields (each change is recorded in the change log → write-behind store)
@@ -24,7 +24,7 @@ public final class Tab: Identifiable, Hashable, CustomStringConvertible {
 
   /// One level of nesting (depth ≤ 1 is enforced by the use cases). Children are contiguous after
   /// their parent in `Workspace.tabs`.
-  public var parent: Tab? {
+  public var parent: BrowserTab? {
     didSet {
       guard oldValue !== parent else { return }
       oldValue?.children.removeAll { $0 === self }
@@ -33,9 +33,9 @@ public final class Tab: Identifiable, Hashable, CustomStringConvertible {
     }
   }
 
-  /// Unordered set semantics (sibling order comes from `Workspace.tabs`), like the Core Data relationship.
-  /// Includes pending-deletion children (callers filter, as the old code did).
-  public private(set) var children: [Tab] = []
+  /// Unordered set semantics (sibling order comes from `Workspace.tabs`).
+  /// Includes pending-deletion children (callers filter).
+  public private(set) var children: [BrowserTab] = []
 
   /// Owner workspace; nil while the tab is out of any list (pending deletion / popup / being moved).
   public internal(set) weak var workspace: Workspace?
@@ -55,7 +55,7 @@ public final class Tab: Identifiable, Hashable, CustomStringConvertible {
   }
 
   // MARK: Identity
-  public nonisolated static func == (lhs: Tab, rhs: Tab) -> Bool { lhs === rhs }
+  public nonisolated static func == (lhs: BrowserTab, rhs: BrowserTab) -> Bool { lhs === rhs }
   public nonisolated func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
   public nonisolated var description: String { "Tab(\(id.uuidString.prefix(8)))" }
 
@@ -65,10 +65,10 @@ public final class Tab: Identifiable, Hashable, CustomStringConvertible {
   }
 
   // MARK: Derived
-  public var childTabs: [Tab] { children }
+  public var childTabs: [BrowserTab] { children }
   public var isSubTab: Bool { parent != nil }
   public var urlString: String { url?.absoluteString ?? "" }
-  public var isNewPage: Bool { urlString.hasPrefix(Tab.newPageURLPrefix) }
+  public var isNewPage: Bool { urlString.hasPrefix(BrowserTab.newPageURLPrefix) }
 
   public var isFreshNewPage: Bool { isNewPage }
   public var isPrimary: Bool { workspace?.primaryTab === self }
@@ -110,7 +110,7 @@ public final class Tab: Identifiable, Hashable, CustomStringConvertible {
   func _setWorkspace(_ workspace: Workspace?) { self.workspace = workspace }
 }
 
-/// Search-result URL → search terms (for row titles).
+/// Search-result URL → search terms (for row titles), matching `SearchEngine`'s prefix rule.
 public enum SearchTerms {
   /// Prefixes of the supported search engines' result pages (query parameter `q`).
   public static let resultPrefixes: [String] = [

@@ -49,8 +49,8 @@ public enum ColorSchemeSetting: String, CaseIterable, Codable, Sendable {
   }
 }
 
-/// The page tint that drives the magic theme: either the brand static background
-/// (dynamic light/dark asset) or a concrete, already quantised colour.
+/// The page tint that drives the magic theme: either the brand static background (dynamic light/dark
+/// asset) or a concrete, already quantised colour.
 public enum PageColor: Hashable, Sendable {
   case staticBackground
   case color(RGBA)
@@ -83,7 +83,7 @@ public struct PageColors: Equatable, Sendable {
     self.init(sampledTop: state.pageTopColor, themeColor: state.themeColor, background: background, faviconAccent: faviconAccent, accentOverride: accentOverride)
   }
 
-  /// `Tab.pageColor`: sampled top ?? theme ?? background (each `roundedToHPLuv`); near-white or
+  /// `BrowserTab.pageColor`: sampled top ?? theme ?? background (each `roundedToHPLuv`); near-white or
   /// unsaturated light pages → static background, light pages on a dark system → static
   /// background, otherwise the colour `.highlighted(.low)`.
   public func pageColor(systemIsDark: Bool) -> PageColor? {
@@ -100,7 +100,7 @@ public struct PageColors: Equatable, Sendable {
     (sampledTop ?? background)?.roundedToHPLuv()
   }
 
-  /// `Tab.updatePageAccentColor`: override ?? theme colour → accent ?? sampled top → accent ??
+  /// `BrowserTab.updatePageAccentColor`: override ?? theme colour → accent ?? sampled top → accent ??
   /// favicon accent (each `roundedToAccent(failable: true)`; raw inputs, not quantised).
   public func accentCandidate(targetSaturation: Double = ColorMath.defaultColorfulTargetSaturation) -> RGBA? {
     if let override = accentOverride?.roundedToAccent(failable: true, targetSaturation: targetSaturation) { return override }

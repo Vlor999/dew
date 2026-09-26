@@ -13,7 +13,7 @@ final class MoveTabUseCaseTests: XCTestCase {
   }
 
   @discardableResult
-  private func tab(_ host: String, parent: Tab? = nil) -> Tab {
+  private func tab(_ host: String, parent: BrowserTab? = nil) -> BrowserTab {
     Fixture.tab("https://\(host)", in: workspace, parent: parent)
   }
 
@@ -70,7 +70,7 @@ final class MoveTabUseCaseTests: XCTestCase {
     XCTAssertNil(reparent.newParent)
   }
 
-  private func applyMoves(_ moves: [(tab: Tab, toIndex: Int)]) {
+  private func applyMoves(_ moves: [(tab: BrowserTab, toIndex: Int)]) {
     apply(MoveTabUseCase.Plan(reparent: nil, moves: moves))
   }
 
@@ -94,7 +94,7 @@ final class MoveTabUseCaseTests: XCTestCase {
 
   func testPlanRelative_tabNotInWorkspace_isNil() {
     let a = tab("a")
-    let orphan = Tab(url: nil)
+    let orphan = BrowserTab(url: nil)
     XCTAssertNil(MoveTabUseCase.plan(moving: orphan, relativeTo: a, isAbove: true, in: workspace))
   }
 
@@ -116,7 +116,7 @@ final class SubtabUseCaseTests: XCTestCase {
   }
 
   @discardableResult
-  private func tab(_ host: String, parent: Tab? = nil) -> Tab {
+  private func tab(_ host: String, parent: BrowserTab? = nil) -> BrowserTab {
     Fixture.tab("https://\(host)", in: workspace, parent: parent)
   }
 
@@ -164,7 +164,7 @@ final class LockedTabOrderingTests: XCTestCase {
   }
 
   @discardableResult
-  private func tab(_ host: String, locked: Bool) -> Tab {
+  private func tab(_ host: String, locked: Bool) -> BrowserTab {
     let t = Fixture.tab("https://\(host)", in: workspace)
     t.locked = locked
     return t
@@ -207,7 +207,7 @@ final class TabRemovalSelectionTests: XCTestCase {
   }
 
   @discardableResult
-  private func tab(_ host: String, parent: Tab? = nil) -> Tab {
+  private func tab(_ host: String, parent: BrowserTab? = nil) -> BrowserTab {
     Fixture.tab("https://\(host)", in: workspace, parent: parent)
   }
 
@@ -251,13 +251,13 @@ final class TabRemovalUseCaseTests: XCTestCase {
   }
 
   @discardableResult
-  private func tab(_ name: String, parent: Tab? = nil) -> Tab {
+  private func tab(_ name: String, parent: BrowserTab? = nil) -> BrowserTab {
     Fixture.tab("https://example.com/\(name)", title: name, in: workspace, parent: parent)
   }
 
   private var titles: [String] { workspace.tabsArray.map { $0.title ?? "" } }
 
-  private func removeForUndo(_ tab: Tab) -> Int {
+  private func removeForUndo(_ tab: BrowserTab) -> Int {
     let index = workspace.tabsArray.firstIndex(of: tab)!
     tab.liveState.pendingDeletion = true
     workspace.removeFromTabs(tab)
@@ -342,7 +342,7 @@ final class TabLockingUseCaseTests: XCTestCase {
     workspace = Fixture.workspace("W", in: library)
   }
 
-  private func tab(_ name: String, parent: Tab? = nil) -> Tab {
+  private func tab(_ name: String, parent: BrowserTab? = nil) -> BrowserTab {
     Fixture.tab("https://example.com/\(name)", title: name, in: workspace, parent: parent)
   }
 

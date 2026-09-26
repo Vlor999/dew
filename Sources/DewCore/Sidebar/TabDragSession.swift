@@ -3,17 +3,17 @@ import Observation
 
 /// Where the dragged page would land: next to `tab`, above or below it (the projection anchor).
 public struct DropSlot: Equatable {
-  public var tab: Tab
+  public var tab: BrowserTab
   public var above: Bool
-  public init(tab: Tab, above: Bool) { self.tab = tab; self.above = above }
+  public init(tab: BrowserTab, above: Bool) { self.tab = tab; self.above = above }
   public static func == (a: DropSlot, b: DropSlot) -> Bool { a.tab === b.tab && a.above == b.above }
 }
 
 /// Non-row drop targets.
 public enum SidebarDropTarget: Hashable {
-  case emptyArea(TabSection)
-  case sectionHeader(TabSection)
-  case createPage(TabSection)
+  case emptyArea(TabListSection)
+  case sectionHeader(TabListSection)
+  case createPage(TabListSection)
   case workspace(UUID)
   case newWorkspaceButton
   case splitScreen(toSide: Bool)
@@ -25,9 +25,9 @@ public enum SidebarDropTarget: Hashable {
 @MainActor
 @Observable
 public final class TabDragSession {
-  public let draggingTab: Tab
+  public let draggingTab: BrowserTab
   /// Dragged tab first, then its children, plus the multi-selection (and their children).
-  public private(set) var selectedTabs: [Tab]
+  public private(set) var selectedTabs: [BrowserTab]
   @ObservationIgnored public private(set) var selectedSet: Set<ObjectIdentifier>
   public var draggedPosition: DropSlot?
   public var draggedIsSubTab: Bool?
@@ -36,10 +36,10 @@ public final class TabDragSession {
   /// The side panel was closed at drag start and opened in hover mode (restored at the end).
   public var openedSplitScreenForDrag = false
 
-  public init(draggingTab tab: Tab) {
+  public init(draggingTab tab: BrowserTab) {
     self.draggingTab = tab
-    var selected: [Tab] = [tab]
-    func add(_ t: Tab) { if !selected.contains(t) { selected.append(t) } }
+    var selected: [BrowserTab] = [tab]
+    func add(_ t: BrowserTab) { if !selected.contains(t) { selected.append(t) } }
     for child in tab.childTabs where !child.liveState.pendingDeletion { add(child) }
     if let ws = tab.workspace, ws.isSelectMode {
       selected = [tab]
@@ -62,10 +62,10 @@ public final class TabDragSession {
     }
   }
 
-  public func isSelected(_ tab: Tab) -> Bool { selectedSet.contains(ObjectIdentifier(tab)) }
+  public func isSelected(_ tab: BrowserTab) -> Bool { selectedSet.contains(ObjectIdentifier(tab)) }
 
   /// Roots of the selection (tabs whose parent is not also selected), dragged tab first.
-  public var roots: [Tab] {
+  public var roots: [BrowserTab] {
     selectedTabs.filter { tab in tab.parent.map { !isSelected($0) } ?? true }
   }
 
@@ -75,7 +75,7 @@ public final class TabDragSession {
   /// ignored. Returns true when a haptic `.alignment` should fire (slot changed, but not when merely
   /// crossing the same visual gap: "below A" → "above B").
   @discardableResult
-  public func updateVertical(over tab: Tab, fractionY: Double) -> Bool {
+  public func updateVertical(over tab: BrowserTab, fractionY: Double) -> Bool {
     guard !isSelected(tab) else { return false }
     let above = fractionY < 0.5
     let new = DropSlot(tab: tab, above: above)
@@ -104,8 +104,8 @@ public final class TabDragSession {
   }
 
   /// Entering the "New Page" drop target: slot = below the last non-selected tab of that list.
-  public func enterCreatePage(section: TabSection, in workspace: Workspace) {
-    let list: [Tab]
+  public func enterCreatePage(section: TabListSection, in workspace: Workspace) {
+    let list: [BrowserTab]
     switch section {
     case .main: list = workspace.primaryTabs
     case .side: list = workspace.secondaryTabs

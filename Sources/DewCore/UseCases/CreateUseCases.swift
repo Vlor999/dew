@@ -12,18 +12,17 @@ public struct CreateTabUseCase {
     public var title: String
     public var overriddenTitle: String?
     public var displayInSideView: Bool
-    public var senderId: UUID?
-    public var parent: Tab?
+    public var parent: BrowserTab?
     public var createLastTab: Bool
     public var orderedLockedTabList: Bool
     /// The previously created tab and the tab it was created under (chains sibling tabs under one parent).
-    public var lastCreated: Tab?
-    public var lastCreatedBy: Tab?
+    public var lastCreated: BrowserTab?
+    public var lastCreatedBy: BrowserTab?
 
     public init(workspace: Workspace, url: URL, title: String = "", overriddenTitle: String? = nil,
-                displayInSideView: Bool = false, senderId: UUID? = nil, parent: Tab? = nil,
+                displayInSideView: Bool = false, parent: BrowserTab? = nil,
                 createLastTab: Bool = false, orderedLockedTabList: Bool = false,
-                lastCreated: Tab? = nil, lastCreatedBy: Tab? = nil) {
+                lastCreated: BrowserTab? = nil, lastCreatedBy: BrowserTab? = nil) {
       self.workspace = workspace; self.url = url; self.title = title; self.overriddenTitle = overriddenTitle
       self.displayInSideView = displayInSideView; self.parent = parent
       self.createLastTab = createLastTab; self.orderedLockedTabList = orderedLockedTabList
@@ -33,12 +32,12 @@ public struct CreateTabUseCase {
 
   /// Creates and positions the tab in its workspace.
   @discardableResult
-  public func execute(_ request: Request) -> Tab {
-    let newTab = Tab(url: request.url, title: request.title)
+  public func execute(_ request: Request) -> BrowserTab {
+    let newTab = BrowserTab(url: request.url, title: request.title)
     newTab.overriddenTitle = request.overriddenTitle
     newTab.displayInSideView = request.displayInSideView
 
-    var belowTab: Tab? = request.parent
+    var belowTab: BrowserTab? = request.parent
     if let parent = request.parent {
       newTab.parent = parent
       var rootParent = parent
@@ -60,7 +59,7 @@ public struct CreateTabUseCase {
   }
 
   /// Index at which a freshly created `newTab` (parent already set, not yet in the list) is inserted.
-  public static func insertionIndex(for newTab: Tab, in workspace: Workspace, belowTab: Tab?,
+  public static func insertionIndex(for newTab: BrowserTab, in workspace: Workspace, belowTab: BrowserTab?,
                                     createLastTab: Bool, orderedLockedTabList: Bool) -> Int {
     var index: Int
     let tabsArray = workspace.tabsArray
@@ -78,7 +77,7 @@ public struct CreateTabUseCase {
       }
     } else {
       if let topTab = belowTab ?? workspace.primaryTab {
-        var rootTab: Tab? = createLastTab
+        var rootTab: BrowserTab? = createLastTab
           ? tabsArray.last
           : topTab.locked && orderedLockedTabList
             ? tabsArray.last { $0.parent == nil && $0.locked }
@@ -105,13 +104,14 @@ public struct CreateWorkspaceUseCase {
   public struct Request {
     public var library: BrowserLibrary
     public var title: String
-    public var tabs: [Tab]
+    public var tabs: [BrowserTab]
     public var icon: String
     public var iconURL: URL?
     public var separateCookies: Bool
     public var isPrivate: Bool
+    /// Incognito only: it closes once its last page goes (`Workspace.closesWhenEmpty`).
     public var closesWhenEmpty: Bool
-    public init(library: BrowserLibrary, title: String, tabs: [Tab] = [], icon: String, iconURL: URL? = nil,
+    public init(library: BrowserLibrary, title: String, tabs: [BrowserTab] = [], icon: String, iconURL: URL? = nil,
                 separateCookies: Bool = false, isPrivate: Bool = false, closesWhenEmpty: Bool = false) {
       self.library = library; self.title = title; self.tabs = tabs; self.icon = icon; self.iconURL = iconURL
       self.separateCookies = separateCookies; self.isPrivate = isPrivate; self.closesWhenEmpty = closesWhenEmpty
@@ -240,5 +240,5 @@ public enum OpenInWorkspaceUseCase {
 }
 
 extension OpenInWorkspaceUseCase {
-  public static func plan(for tab: Tab, in library: BrowserLibrary?) -> Plan { plan(for: tab.url, in: library) }
+  public static func plan(for tab: BrowserTab, in library: BrowserLibrary?) -> Plan { plan(for: tab.url, in: library) }
 }

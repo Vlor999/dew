@@ -17,7 +17,7 @@ final class TabDragRulesTests: XCTestCase {
   }
 
   @discardableResult
-  private func tab(_ n: String, parent: Tab? = nil) -> Tab { Fixture.tab("https://\(n).com", title: n, in: ws, parent: parent) }
+  private func tab(_ n: String, parent: BrowserTab? = nil) -> BrowserTab { Fixture.tab("https://\(n).com", title: n, in: ws, parent: parent) }
   private var order: [String] { ws.tabs.map { $0.title ?? "" } }
   private func parentOf(_ n: String) -> String? { ws.tabs.first { $0.title == n }?.parent?.title }
 
@@ -165,6 +165,7 @@ final class TabDragRulesTests: XCTestCase {
     TabDropResolver.dropOnNewWorkspaceButton(session: s, actions: actions)
     let created = library.currentWorkspace!
     XCTAssertFalse(created === ws)
+    XCTAssertFalse(created.closesWhenEmpty)
     XCTAssertFalse(created.isSpecial)
     XCTAssertEqual(created.title, "a.com")
     XCTAssertEqual(created.tabs.map(\.title), ["a", "b"], "multi-select branch runs (fixed bug)")
@@ -182,7 +183,7 @@ final class TabDragRulesTests: XCTestCase {
     let page = Fixture.tab("https://secret.example", title: "secret", in: secret)
     TabDropResolver.dropOnNewWorkspaceButton(session: TabDragSession(draggingTab: page), actions: actions)
     let created = library.currentWorkspace!
-    XCTAssertTrue(created.isPrivate)
+    XCTAssertTrue(created.isPrivate && created.closesWhenEmpty)
     XCTAssertTrue(page.workspace === created)
   }
 
@@ -227,7 +228,7 @@ final class BrowserActionsTests: XCTestCase {
   }
 
   @discardableResult
-  private func tab(_ n: String, parent: Tab? = nil) -> Tab { Fixture.tab("https://\(n).com", title: n, in: ws, parent: parent) }
+  private func tab(_ n: String, parent: BrowserTab? = nil) -> BrowserTab { Fixture.tab("https://\(n).com", title: n, in: ws, parent: parent) }
   private var order: [String] { ws.tabs.map { $0.title ?? "" } }
 
   func testRemoveActiveTabSelectsNextThenPreviousAndUndoRestores() {

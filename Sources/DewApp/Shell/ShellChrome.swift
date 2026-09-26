@@ -1,0 +1,229 @@
+import AppKit
+import DewCore
+import SwiftUI
+
+/// Invisible 0-width divider at the sidebar's trailing edge with an 8 pt hit area:
+/// hover (50 ms) shows a 3 pt `secondary@0.5` bar at 70 % + resize cursor; drag resizes live (rubber band past
+/// 350); release below 210 collapses to floating; double-click toggles the sidebar.
+struct SidebarResizeDivider: View {
+  let x: CGFloat
+  let top: CGFloat
+  let height: CGFloat
+  @Environment(AppState.self) private var app
+  @Environment(Palette.self) private var palette
+  @State private var hovering = false
+  @State private var showBar = false
+  @State private var dragStartWidth: CGFloat?
+  @State private var hoverTask: Task<Void, Never>?
+
+  var body: some View {
+    ZStack {
+      Capsule()
+        .fill(dragStartWidth != nil ? palette.accent : Color.secondary.opacity(0.5))
+        .frame(width: 3)
+        .opacity(showBar || dragStartWidth != nil ? 0.7 : 0)
+    }
+    .frame(width: 8, height: height)
+    .contentShape(Rectangle())
+    .pointerStyle(.frameResize(position: .trailing))
+    .onHover { inside in
+      hoverTask?.cancel()
+      if inside {
+        hoverTask = Task { @MainActor in
+          do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+          withAnimation(.easeIn(duration: 0.2)) { showBar = true }
+        }
+      } else {
+        withAnimation(.easeIn(duration: 0.1)) { showBar = false }
+      }
+    }
+    .gesture(
+      DragGesture(minimumDistance: 0, coordinateSpace: .global)
+        .onChanged { value in
+          let start = dragStartWidth ?? app.layout.savedLeftPanelWidth
+          if dragStartWidth == nil { dragStartWidth = start }
+          app.sidebar.liveResizeWidth = LayoutState.rubberBandedWidth(start + value.translation.width)
+        }
+        .onEnded { value in
+          let start = dragStartWidth ?? app.layout.savedLeftPanelWidth
+          dragStartWidth = nil
+          app.sidebar.liveResizeWidth = nil
+          withAnimation(.interactiveSpring(dampingFraction: 0.5)) {
+            app.layout.leftPanelWidth = min(Metrics.sidebarMaxWidth, start + value.translation.width)
+          }
+        }
+    )
+    .simultaneousGesture(TapGesture(count: 2).onEnded {
+      withAnimation(.fastSnap) { app.layout.showLeftPanel.toggle() }
+    })
+    .offset(x: x - 4, y: top)
+  }
+}
+
+/// Split-screen handle: 4×40 pill r5, `background.highlighted(.medium)` → accent on hover/drag, visible even when
+/// the panel is closed. Drag resizes (open by dragging left), double-click toggles.
+struct SplitHandleView: View {
+  let frame: CGRect
+  let gutterWidth: CGFloat
+  @Environment(AppState.self) private var app
+  @Environment(Palette.self) private var palette
+  @State private var hovering = false
+  @State private var dragStart: CGFloat?
+
+  var body: some View {
+    RoundedRectangle(cornerRadius: 5)
+      .fill(hovering || dragStart != nil ? palette.accent : palette.background.highlighted(.medium))
+      .frame(width: 4, height: 40)
+      .scaleEffect(y: hovering || dragStart != nil ? 1.15 : 0.99)
+      .opacity(dragStart != nil ? 0.7 : 1)
+      .frame(width: gutterWidth, height: 80)
+      .contentShape(Rectangle())
+      .onHover { hovering = $0 }
+      .pointerStyle(.frameResize(position: .leading))
+      .gesture(
+        DragGesture(minimumDistance: 0, coordinateSpace: .global)
+          .onChanged { value in
+            let start = dragStart ?? (app.rightPanel.showing ? app.rightPanel.width : 0)
+            if dragStart == nil { dragStart = start }
+            app.rightPanel.width = app.rightPanel.rubberBandedWidth(start - value.translation.width)
+          }
+          .onEnded { _ in
+            dragStart = nil
+            withAnimation(.interactiveSpring(dampingFraction: 0.5)) {
+              if app.rightPanel.width < Metrics.rightPanelMinWidth { app.rightPanel.showing = false }
+            }
+            app.refreshDisplayedTabs()
+          }
+      )
+      .simultaneousGesture(TapGesture(count: 2).onEnded {
+        withAnimation(.fastSnap) { app.rightPanel.showing.toggle() }
+        app.refreshDisplayedTabs()
+      })
+      .animation(.interactiveSpring(), value: hovering)
+      .offset(x: frame.minX - (gutterWidth - 4) / 2, y: frame.minY - 20)
+  }
+}
+
+/// Drop targets over the side area while dragging a main tab ("hover mode").
+struct SplitScreenDropTargets: View {
+  let hole: CGRect
+  @Environment(AppState.self) private var app
+  @Environment(Palette.self) private var palette
+
+  var body: some View {
+    let hovered = app.sidebar.tabDrag?.hoveredTarget == .splitScreen(toSide: true)
+    ZStack {
+      VisualEffectBackground()
+      (hovered ? palette.accentAlt.opacity(0.3) : palette.accentAlt.opacity(0.1))
+      Image(systemName: "rectangle.righthalf.inset.fill.arrow.right")
+        .font(.system(size: 30, weight: .medium))
+        .foregroundStyle(hovered ? Color.accentSide : Color.secondary.opacity(0.4))
+        .padding(15)
+    }
+    .animation(.easeInOut(duration: 0.1), value: hovered)
+    .background(GeometryReader { g in
+      Color.clear.onAppear { app.sidebar.dropFrames.splitScreen = g.frame(in: .global) }
+        .onChange(of: g.frame(in: .global)) { _, f in app.sidebar.dropFrames.splitScreen = f }
+    })
+    .onDisappear { app.sidebar.dropFrames.splitScreen = nil }
+  }
+}
+
+struct VisualEffectBackground: NSViewRepresentable {
+  var material: NSVisualEffectView.Material = .fullScreenUI
+  var blending: NSVisualEffectView.BlendingMode = .withinWindow
+  func makeNSView(context: Context) -> NSVisualEffectView {
+    let v = NSVisualEffectView()
+    v.material = material
+    v.blendingMode = blending
+    v.state = .followsWindowActiveState
+    return v
+  }
+  func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+/// Modal layer: dim backdrop + the current UI-track modal; popups get the 548×548 container.
+struct ModalLayer: View {
+  let geometry: ShellGeometry
+  @Environment(AppState.self) private var app
+
+  var body: some View {
+    if let modal = app.modals.current {
+      ZStack {
+        Color(white: 0.6).opacity(0.3).blendMode(.luminosity)
+          .onTapGesture { backdropTapped(modal) }
+        switch modal {
+        case .popup(let handle, let sourceID):
+          PopupModalContainer(handle: handle, sourceTabID: sourceID, windowSize: geometry.input.windowSize)
+        default:
+          PromptModalView(modal: modal)
+        }
+      }
+      .frame(width: geometry.input.windowSize.width, height: geometry.input.windowSize.height)
+      .transition(.opacity)
+    }
+  }
+
+  private func backdropTapped(_ modal: ModalPresenter.Modal) {
+    if case .popup(let handle, _) = modal {
+      // "Close pop-up?" confirmation; Cancel re-shows the popup.
+      app.modals.present(.confirmation(ConfirmationRequest(
+        title: "Close pop-up?", message: "Are you sure you want to close this pop-up?", icon: "macwindow",
+        buttons: [
+          .init(title: "Yes, close pop-up", style: .main) { [weak app] in
+            guard let app else { return }
+            app.modals.remove(id: "confirm.Close pop-up?")
+            app.runtime.closePopup(handle)
+            app.modals.dismissPopup(browserID: handle.id)
+          },
+          .init(title: "Cancel", style: .cancel) { [weak app] in app?.modals.remove(id: "confirm.Close pop-up?") }
+        ])))
+    } else {
+      app.modals.dismiss()
+    }
+  }
+}
+
+/// Popup modal: 548×548 page card centred below the top bar with the floating action bar.
+struct PopupModalContainer: View {
+  let handle: any BrowserHandle
+  let sourceTabID: UUID
+  let windowSize: CGSize
+  @Environment(AppState.self) private var app
+  @Environment(Palette.self) private var palette
+
+  var body: some View {
+    let size = Metrics.popupModalSize
+    VStack(alignment: .trailing, spacing: 8) {
+      PopupActionBar(
+        onDone: { app.runtime.closePopup(handle); app.modals.dismissPopup(browserID: handle.id) },
+        onPopOut: {
+          let source = app.library.tab(withID: sourceTabID)
+          app.modals.dismissPopup(browserID: handle.id)
+          if let tab = app.runtime.adoptPopup(handle, inSide: false, asChildOf: source) { app.effects.openMiniWindows(for: [tab]) }
+        },
+        onSendToSide: {
+          app.modals.dismissPopup(browserID: handle.id)
+          app.runtime.adoptPopup(handle, inSide: true, asChildOf: nil)
+        })
+      PopupBrowserView(handle: handle, size: size)
+        .frame(width: size.width, height: size.height)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
+        .panelOverlay(showOverlay: true)
+        .withElevation(.high)
+    }
+    .offset(y: Metrics.topBarHeight / 2)
+  }
+}
+
+/// Hosts a popup's browser view (not a model tab).
+struct PopupBrowserView: NSViewRepresentable {
+  let handle: any BrowserHandle
+  let size: CGSize
+  func makeNSView(context: Context) -> BrowserContainerView { BrowserContainerView() }
+  func updateNSView(_ view: BrowserContainerView, context: Context) {
+    view.layer?.cornerRadius = 8
+    handle.setVisible(true)
+    view.show(handle.view, frame: CGRect(origin: .zero, size: size))
+  }
+}

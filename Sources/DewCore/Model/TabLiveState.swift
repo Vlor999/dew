@@ -2,9 +2,9 @@ import AppKit
 import Foundation
 import Observation
 
-/// Live, in-memory per-tab state, separated from the persisted `Tab` fields.
+/// Live, in-memory per-tab state, separated from the persisted `BrowserTab` fields.
 /// One instance per logical tab
-/// (owned by the `Tab`, keyed by its id through `TabRuntime`). Nothing here is persisted.
+/// (owned by the `BrowserTab`, keyed by its id through `TabRuntime`). Nothing here is persisted.
 @MainActor
 @Observable
 public final class TabLiveState {
@@ -13,8 +13,8 @@ public final class TabLiveState {
   /// Page made in Quick any other way has none.
   public struct QuickSource {
     public weak var workspace: Workspace?
-    public weak var applet: Tab?
-    public init(workspace: Workspace?, applet: Tab?) { self.workspace = workspace; self.applet = applet }
+    public weak var applet: BrowserTab?
+    public init(workspace: Workspace?, applet: BrowserTab?) { self.workspace = workspace; self.applet = applet }
   }
   @ObservationIgnored public var quickSource: QuickSource?
   public enum LoadState: Equatable, Sendable {
@@ -70,7 +70,7 @@ public final class TabLiveState {
   /// A page-initiated popup presented modally for this (source) tab (window.open with features).
   public var popupBrowserID: BrowserID?
   /// The tab was opened by another tab (window.open/_blank): "back" closes it and returns to the opener.
-  public weak var opener: Tab?
+  public weak var opener: BrowserTab?
 
   // Find in page
   public var findQuery: String = ""

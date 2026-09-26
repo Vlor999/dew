@@ -378,9 +378,9 @@ public extension ButtonStyle where Self == ActionButtonStyle {
   static var surpriseDanger: ActionButtonStyle { ActionButtonStyle(.surpriseDanger) }
 }
 
-// MARK: - Tab row actions (`View/LeftPanel/Tabs/TabStyles.swift`)
+// MARK: - BrowserTab row actions (`View/LeftPanel/Tabs/TabStyles.swift`)
 
-/// Tab-row action look: `.icon` (25 wide, bold 13, primary@60%, 66% until hovered) or `.text`
+/// BrowserTab-row action look: `.icon` (25 wide, bold 13, primary@60%, 66% until hovered) or `.text`
 /// (regular 13, primary@40% → 60% hovered); hover fill primary@8%, radius 6, easeInOut 0.1.
 public enum TabActionStyle: Sendable {
   case icon, text

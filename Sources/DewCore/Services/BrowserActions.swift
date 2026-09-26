@@ -1,9 +1,8 @@
 import Foundation
 
-/// Tab and workspace mutations with their side effects, wrapped around the use cases.
+/// BrowserTab and workspace mutations with their side effects, around the use cases.
 ///
-/// SigmaOS's Core Data KVO observers (primaryTab/secondaryTab/currentWorkspace sinks) are explicit here:
-/// every change of an active pointer goes through `setPrimary`/`setSecondary`/`switchWorkspace`, which
+/// Every change of an active pointer goes through `setPrimary`/`setSecondary`/`switchWorkspace`, which
 /// stamp `lastAccessed`, prune fresh New Pages and close emptied incognito workspaces.
 @MainActor
 public final class BrowserActions {
@@ -16,7 +15,7 @@ public final class BrowserActions {
   /// The previous change was voluntary (user navigated) → successor after removal is next/previous;
   /// otherwise last-accessed. (Was the static `Workspace.voluntaryChange`.)
   public var voluntaryChange = true
-  private var lastCreated: (tab: Tab, by: Tab)?
+  private var lastCreated: (tab: BrowserTab, by: BrowserTab)?
   /// Workspaces that only ever contained New Pages (so emptying them deletes silently, without undo).
   private var everNavigated: Set<UUID> = []
   /// A workspace made for pages that had nowhere else (a drop on "+", Move › Create new workspace): Dew Agent names it from
@@ -34,7 +33,7 @@ public final class BrowserActions {
   // MARK: - Active pointers
 
   /// Sets the workspace's main-pane page.
-  public func setPrimary(_ tab: Tab?, in workspace: Workspace) {
+  public func setPrimary(_ tab: BrowserTab?, in workspace: Workspace) {
     let previous = workspace.primaryTab
     guard previous !== tab else { return }
     workspace.primaryTab = tab
@@ -47,7 +46,7 @@ public final class BrowserActions {
   }
 
   /// Sets the workspace's side-pane page.
-  public func setSecondary(_ tab: Tab?, in workspace: Workspace) {
+  public func setSecondary(_ tab: BrowserTab?, in workspace: Workspace) {
     let previous = workspace.secondaryTab
     guard previous !== tab else { return }
     workspace.secondaryTab = tab
@@ -62,7 +61,7 @@ public final class BrowserActions {
 
   /// Esc on a New Page's command bar: the unused page goes without an Undo. The New Page Q opened in Quick goes back to
   /// where Q was pressed (Esc after Q is "cancel", as after ⌘T).
-  public func discardNewPage(_ tab: Tab) {
+  public func discardNewPage(_ tab: BrowserTab) {
     guard tab.isFreshNewPage else { return }
     let quickSource = tab.workspace?.isQuick == true ? tab.liveState.quickSource : nil
     removingTab(tab, userInitiated: false, canUndo: false)
@@ -98,7 +97,7 @@ public final class BrowserActions {
 
   // MARK: - Navigation between tabs
 
-  public func goToTab(_ tab: Tab, userInitiated: Bool = true) {
+  public func goToTab(_ tab: BrowserTab, userInitiated: Bool = true) {
     guard let workspace = tab.workspace else { return }
     guard workspace !== library.currentWorkspace || !tab.isActiveInTabList else {
       if tab.displayInSideView { fx.setSplitScreen(open: true) }
@@ -117,7 +116,7 @@ public final class BrowserActions {
     if workspace === library.currentWorkspace { fx.didActivate(tab) }
   }
 
-  private func navigationList(_ workspace: Workspace, primary: Bool) -> [Tab] {
+  private func navigationList(_ workspace: Workspace, primary: Bool) -> [BrowserTab] {
     primary ? workspace.primaryTabs : workspace.secondaryTabs
   }
 
@@ -168,7 +167,7 @@ public final class BrowserActions {
     if primary { setPrimary(destination, in: workspace) } else { setSecondary(destination, in: workspace) }
   }
 
-  public func goToLastAccessedTab(from sourceTab: Tab) {
+  public func goToLastAccessedTab(from sourceTab: BrowserTab) {
     let last = library.allTabs.filter { $0 != sourceTab && $0.lastAccessed != nil && !$0.liveState.pendingDeletion }
       .max { $0.lastAccessed! < $1.lastAccessed! }
     if let last {
@@ -179,7 +178,7 @@ public final class BrowserActions {
   }
 
   /// ⌥[ : previous in the last-accessed history (across workspaces unless `inWorkspace`).
-  public func goToPreviousLastAccessedTab(from sourceTab: Tab, inWorkspace: Bool = false) {
+  public func goToPreviousLastAccessedTab(from sourceTab: BrowserTab, inWorkspace: Bool = false) {
     let candidate = library.allTabs
       .filter { !inWorkspace || $0.workspace === sourceTab.workspace }
       .filter { $0 != sourceTab && $0.lastAccessed != nil && $0.lastAccessed! < (sourceTab.lastAccessed ?? .distantFuture) }
@@ -191,7 +190,7 @@ public final class BrowserActions {
   }
 
   /// ⌥] : next in the last-accessed history.
-  public func goToNextLastAccessedTab(from sourceTab: Tab, inWorkspace: Bool = false) {
+  public func goToNextLastAccessedTab(from sourceTab: BrowserTab, inWorkspace: Bool = false) {
     let candidate = library.allTabs
       .filter { !inWorkspace || $0.workspace === sourceTab.workspace }
       .filter { $0 != sourceTab && $0.lastAccessed != nil && $0.lastAccessed! > (sourceTab.lastAccessed ?? .distantFuture) }
@@ -206,7 +205,7 @@ public final class BrowserActions {
 
   /// Picks the successor before `tab` leaves its pane. Returns a continuation for moves.
   @discardableResult
-  public func goToSubsequentTabAfterRemoving(_ tab: Tab, action: RemoveAction) -> (@MainActor () -> Void)? {
+  public func goToSubsequentTabAfterRemoving(_ tab: BrowserTab, action: RemoveAction) -> (@MainActor () -> Void)? {
     guard let workspace = tab.workspace else { return nil }
     var continuation: (@MainActor () -> Void)?
     let primary = !tab.displayInSideView
@@ -238,8 +237,8 @@ public final class BrowserActions {
 
   @discardableResult
   public func createTab(in workspace: Workspace?, url: URL, switchToTab: Bool = false, displayInSideView: Bool = false,
-                        parent: Tab? = nil, overriddenTitle: String? = nil, belowTab: Tab? = nil,
-                        createLastTab: Bool = false, title: String = "") -> Tab? {
+                        parent: BrowserTab? = nil, overriddenTitle: String? = nil, belowTab: BrowserTab? = nil,
+                        createLastTab: Bool = false, title: String = "") -> BrowserTab? {
     guard let workspace = workspace ?? library.currentWorkspace else { return nil }
     let newTab = CreateTabUseCase().execute(.init(
       workspace: workspace, url: url, title: title, overriddenTitle: overriddenTitle, displayInSideView: displayInSideView,
@@ -254,7 +253,7 @@ public final class BrowserActions {
       workspace.insertIntoTabs(newTab, at: index)
     }
     lastCreated = parent.map { (newTab, $0) }
-    if !url.absoluteString.hasPrefix(Tab.newPageURLPrefix) { noteNavigation(in: workspace) }
+    if !url.absoluteString.hasPrefix(BrowserTab.newPageURLPrefix) { noteNavigation(in: workspace) }
 
     if switchToTab {
       if !displayInSideView {
@@ -272,10 +271,10 @@ public final class BrowserActions {
 
   /// ⌘T: a fresh New Page (main or side) + the command bar.
   @discardableResult
-  public func newPage(inSide: Bool = false, in workspace: Workspace? = nil) -> Tab? {
+  public func newPage(inSide: Bool = false, in workspace: Workspace? = nil) -> BrowserTab? {
     guard let workspace = workspace ?? library.currentWorkspace else { return nil }
     let existing = (inSide ? workspace.secondaryTabs : workspace.primaryTabs).first(where: \.isFreshNewPage)
-    let tab = existing ?? createTab(in: workspace, url: Tab.newPageURL, switchToTab: false, displayInSideView: inSide, createLastTab: true)
+    let tab = existing ?? createTab(in: workspace, url: BrowserTab.newPageURL, switchToTab: false, displayInSideView: inSide, createLastTab: true)
     // A New Page taken again by ⌘T or the button has no way back from Quick: only Q's has (`openQuick` sets it after).
     existing?.liveState.quickSource = nil
     if let tab {
@@ -286,7 +285,7 @@ public final class BrowserActions {
     return tab
   }
 
-  public func duplicateTab(_ tab: Tab, switchToTab: Bool = false) {
+  public func duplicateTab(_ tab: BrowserTab, switchToTab: Bool = false) {
     guard let url = tab.url, let workspace = tab.workspace else { return }
     var title: String?
     if let overridden = tab.overriddenTitle {
@@ -299,7 +298,7 @@ public final class BrowserActions {
 
   // MARK: - Remove ("Mark as done") + undo
 
-  public func removeTab(_ tab: Tab, userInitiated: Bool = true, canUndo: Bool = true, stackUndo: Bool = false,
+  public func removeTab(_ tab: BrowserTab, userInitiated: Bool = true, canUndo: Bool = true, stackUndo: Bool = false,
                         showLockWarning: Bool = true) {
     if tab.locked {
       guard showLockWarning else { return }
@@ -325,12 +324,12 @@ public final class BrowserActions {
   }
 
   /// Removes `tab` (and its same-area unlocked children); picks a successor; registers undo.
-  public func removingTab(_ tab: Tab, userInitiated: Bool = true, canUndo: Bool = true, stackUndo: Bool = false) {
+  public func removingTab(_ tab: BrowserTab, userInitiated: Bool = true, canUndo: Bool = true, stackUndo: Bool = false) {
     guard let workspace = tab.workspace else { return }
     let primary = !tab.displayInSideView
     let children = TabRemovalUseCase.orderedChildren(of: tab, in: workspace)
 
-    var removedChildren: [Tab] = []
+    var removedChildren: [BrowserTab] = []
     for child in children {
       guard tab.displayInSideView == child.displayInSideView && !child.locked else {
         child.parent = nil
@@ -376,7 +375,7 @@ public final class BrowserActions {
 
   // MARK: - Lock / rename / collapse
 
-  public func toggleLock(_ tab: Tab, notify: Bool = true) {
+  public func toggleLock(_ tab: BrowserTab, notify: Bool = true) {
     tab.locked.toggle()
     tab.lockedURL = tab.locked ? tab.url : nil
     reorderForLockedList(tab)
@@ -389,30 +388,30 @@ public final class BrowserActions {
     }
   }
 
-  public func lockTabs(_ tabs: [Tab], locked: Bool) {
+  public func lockTabs(_ tabs: [BrowserTab], locked: Bool) {
     let targets = TabLockingUseCase.selectionToLock(from: tabs)
     for tab in targets where tab.locked != locked { toggleLock(tab, notify: false) }
     fx.present(toast: .init(title: " \(targets.count) \(targets.count == 1 ? "page" : "pages") \(locked ? "locked" : "unlocked")",
                             icon: locked ? "lock.fill" : "lock.open.fill"))
   }
 
-  public func resetToLockedURL(_ tab: Tab) -> URL? {
+  public func resetToLockedURL(_ tab: BrowserTab) -> URL? {
     guard tab.canGoBackToLockedURL, let url = tab.lockedURL else { return nil }
     tab.url = url
     return url
   }
 
-  public func replaceLockedURLWithCurrent(_ tab: Tab) {
+  public func replaceLockedURLWithCurrent(_ tab: BrowserTab) {
     guard tab.locked else { return }
     tab.lockedURL = tab.url
   }
 
-  public func renameTab(_ tab: Tab, as newTitle: String) {
+  public func renameTab(_ tab: BrowserTab, as newTitle: String) {
     let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
     tab.overriddenTitle = trimmed.isEmpty ? nil : trimmed
   }
 
-  public func toggleCollapse(_ tab: Tab) {
+  public func toggleCollapse(_ tab: BrowserTab) {
     guard let workspace = tab.workspace else { return }
     let collapsing = !tab.collapseChildren
     tab.collapseChildren = collapsing
@@ -422,7 +421,7 @@ public final class BrowserActions {
     }
   }
 
-  public func reorderForLockedList(_ tab: Tab, activelyFix: Bool = false) {
+  public func reorderForLockedList(_ tab: BrowserTab, activelyFix: Bool = false) {
     guard let target = LockedTabOrdering.reorderTarget(for: tab, orderedLockedTabList: preferences.orderedLockedTabList) else { return }
     if activelyFix {
       toggleLock(tab, notify: true)
@@ -433,21 +432,21 @@ public final class BrowserActions {
 
   // MARK: - Reorder / nest
 
-  public func moveTab(_ tab: Tab, to index: Int) {
+  public func moveTab(_ tab: BrowserTab, to index: Int) {
     guard let workspace = tab.workspace else { return }
     let i = min(max(0, index), workspace.tabsArray.count - 1)
     workspace.removeFromTabs(tab)
     workspace.insertIntoTabs(tab, at: i)
   }
 
-  public func moveTabUp(_ tab: Tab, ignoreChildren: Bool = false) {
+  public func moveTabUp(_ tab: BrowserTab, ignoreChildren: Bool = false) {
     guard let plan = MoveTabUseCase.planMoveUp(tab, ignoreChildren: ignoreChildren) else { return }
     if let r = plan.reparent { r.tab.parent = r.newParent }
     for m in plan.moves { moveTab(m.tab, to: m.toIndex) }
     reorderForLockedList(tab, activelyFix: true)
   }
 
-  public func moveTabDown(_ tab: Tab, ignoreChildren: Bool = false) {
+  public func moveTabDown(_ tab: BrowserTab, ignoreChildren: Bool = false) {
     guard let plan = MoveTabUseCase.planMoveDown(tab, ignoreChildren: ignoreChildren) else { return }
     if let r = plan.reparent { r.tab.parent = r.newParent }
     for m in plan.moves { moveTab(m.tab, to: m.toIndex) }
@@ -455,7 +454,7 @@ public final class BrowserActions {
   }
 
   /// The workhorse relative move (drag drop, locked reordering). Handles the main ↔ side area switch.
-  public func moveTab(_ tab: Tab, relativeTo other: Tab, isAbove: Bool = true, updateDisplayInSideView: Bool = true) {
+  public func moveTab(_ tab: BrowserTab, relativeTo other: BrowserTab, isAbove: Bool = true, updateDisplayInSideView: Bool = true) {
     guard tab !== other, let workspace = tab.workspace else { return }
     guard let moves = MoveTabUseCase.plan(moving: tab, relativeTo: other, isAbove: isAbove, in: workspace) else { return }
     for m in moves { moveTab(m.tab, to: m.toIndex) }
@@ -486,7 +485,7 @@ public final class BrowserActions {
   }
 
   /// ⌥→ Indent.
-  public func makeSubtab(_ tab: Tab, canUndo: Bool = true) {
+  public func makeSubtab(_ tab: BrowserTab, canUndo: Bool = true) {
     guard let parent = SubtabUseCase.attachmentParent(for: tab) else { return }
     tab.parent = parent
     reorderForLockedList(tab)
@@ -505,7 +504,7 @@ public final class BrowserActions {
   }
 
   /// ⌥← Remove indent.
-  public func removeSubtab(_ tab: Tab, canUndo: Bool = true) {
+  public func removeSubtab(_ tab: BrowserTab, canUndo: Bool = true) {
     guard let parent = tab.parent, let target = SubtabUseCase.promotionTarget(for: tab) else { return }
     tab.parent = nil
     moveTab(tab, to: target.newIndex)
@@ -520,7 +519,7 @@ public final class BrowserActions {
   }
 
   /// ⇧→ / ⇧← : send the page to the split screen or back to main.
-  public func toggleTabInSideView(_ tab: Tab, ignoreChildren: Bool = false, userInitiated: Bool = true) {
+  public func toggleTabInSideView(_ tab: BrowserTab, ignoreChildren: Bool = false, userInitiated: Bool = true) {
     guard let workspace = tab.workspace else { return }
     if tab.displayInSideView {
       tab.displayInSideView = false
@@ -551,7 +550,7 @@ public final class BrowserActions {
   }
 
   /// Moves a page (and its non-side children) to another workspace; undoable.
-  public func moveTab(_ tab: Tab, to target: Workspace, stackUndo: Bool = false, canUndo: Bool = true) {
+  public func moveTab(_ tab: BrowserTab, to target: Workspace, stackUndo: Bool = false, canUndo: Bool = true) {
     guard let source = tab.workspace, source !== target else { return }
     let primary = !tab.displayInSideView
     var continuation: (@MainActor () -> Void)?
@@ -596,7 +595,7 @@ public final class BrowserActions {
   // MARK: - Selection (multi-select)
 
   /// ⌘-click: toggles `tab` in the selection; the first ⌘-click also adds the active tab.
-  public func toggleSelection(_ tab: Tab) {
+  public func toggleSelection(_ tab: BrowserTab) {
     guard let workspace = tab.workspace else { return }
     var selection = workspace.liveState.selection
     if selection.isEmpty, let active = workspace.activeTab, active !== tab { selection.append(active) }
@@ -665,7 +664,7 @@ public final class BrowserActions {
   }
 
   @discardableResult
-  public func createWorkspace(title: String, icon: String, iconURL: URL? = nil, tabs: [Tab] = [], separateCookies: Bool = false,
+  public func createWorkspace(title: String, icon: String, iconURL: URL? = nil, tabs: [BrowserTab] = [], separateCookies: Bool = false,
                               isPrivate: Bool = false, closesWhenEmpty: Bool = false, goTo: Bool = true, editTitle: Bool = false) -> Workspace {
     let ws = CreateWorkspaceUseCase().execute(.init(library: library, title: title, tabs: tabs, icon: icon, iconURL: iconURL,
                                                     separateCookies: separateCookies, isPrivate: isPrivate, closesWhenEmpty: closesWhenEmpty))
@@ -679,7 +678,7 @@ public final class BrowserActions {
   /// there is one, with the command bar. That page remembers where Q was pressed, so Esc on it goes back
   /// there (`discardNewPage`); pressed in Quick, Esc stays in Quick on the page it showed.
   @discardableResult
-  public func openQuick() -> Tab? {
+  public func openQuick() -> BrowserTab? {
     let quick = ensureQuick()
     let source = library.currentWorkspace
     // Q again in Quick on Q's New Page, still unused: Esc still goes back to where the first Q was pressed.
@@ -701,7 +700,7 @@ public final class BrowserActions {
   /// A drop on "+", Move › Create new workspace: a new workspace with these pages (their families with them), named for
   /// them (their first page's site, then Dew Agent's name when Names is on), gone to. Each move is its own Undo, stacked.
   @discardableResult
-  public func createWorkspace(movingIn pages: [Tab], goTo: Bool = true) -> Workspace {
+  public func createWorkspace(movingIn pages: [BrowserTab], goTo: Bool = true) -> Workspace {
     let ws = createWorkspace(title: Self.provisionalTitle(for: pages), icon: "", goTo: false)
     for (i, page) in pages.enumerated() { moveTab(page, to: ws, stackUndo: i != 0) }
     if goTo {
@@ -716,7 +715,7 @@ public final class BrowserActions {
 
   /// A name for a workspace made for `pages` until Dew Agent names it: the first web page's site ("github.com"), else "New
   /// workspace" (a New Page's address is no site).
-  static func provisionalTitle(for pages: [Tab]) -> String {
+  static func provisionalTitle(for pages: [BrowserTab]) -> String {
     let host = pages.lazy.compactMap { page -> String? in
       guard let url = page.url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
       return url.host()
@@ -730,7 +729,7 @@ public final class BrowserActions {
   /// window with every workspace shown make it as W does, never a throwaway quick workspace. Named
   /// by the caller, or left for the person to name.
   @discardableResult
-  public func createUntitledWorkspace(tabs: [Tab] = [], goTo: Bool = true, editTitle: Bool = true) -> Workspace {
+  public func createUntitledWorkspace(tabs: [BrowserTab] = [], goTo: Bool = true, editTitle: Bool = true) -> Workspace {
     createWorkspace(title: "", icon: "", tabs: tabs, goTo: goTo, editTitle: editTitle && goTo)
   }
 
@@ -864,7 +863,7 @@ public final class BrowserActions {
 }
 
 extension Workspace {
-  func selectionRemove(_ tab: Tab) {
+  func selectionRemove(_ tab: BrowserTab) {
     if liveState.selection.contains(tab) { liveState.selection.removeAll { $0 === tab } }
   }
 }

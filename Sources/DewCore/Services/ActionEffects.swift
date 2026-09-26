@@ -55,18 +55,18 @@ public protocol ActionEffects: AnyObject {
   func registerUndo(title: String, stack: Bool, undo: @escaping @MainActor () -> Void, cleanup: (@MainActor () -> Void)?)
   func present(confirmation: ConfirmationRequest)
   func dismissModal()
-  /// Drop the tab's engine browser (done / snooze / suspend / archive).
-  func unload(_ tab: Tab)
+  /// Drop the tab's engine browser (done / suspend / archive).
+  func unload(_ tab: BrowserTab)
   /// Open or close the split-screen side panel (and show the side web view when opening).
   func setSplitScreen(open: Bool)
   /// Show the side panel's home (no side page).
   func showSideHome()
   /// The tab became the active page of its pane in the current workspace.
-  func didActivate(_ tab: Tab)
+  func didActivate(_ tab: BrowserTab)
   /// The current workspace changed.
   func didSwitchWorkspace(from: Workspace?, to: Workspace)
   /// Open these tabs as mini-windows (pop-outs), cascaded.
-  func openMiniWindows(for tabs: [Tab])
+  func openMiniWindows(for tabs: [BrowserTab])
   /// Open the command bar ("Lazy Search") for a fresh New Page (main or side).
   func openCommandBarForNewPage(inSide: Bool)
 }
@@ -76,12 +76,12 @@ public extension ActionEffects {
   func registerUndo(title: String, stack: Bool, undo: @escaping @MainActor () -> Void, cleanup: (@MainActor () -> Void)?) {}
   func present(confirmation: ConfirmationRequest) {}
   func dismissModal() {}
-  func unload(_ tab: Tab) {}
+  func unload(_ tab: BrowserTab) {}
   func setSplitScreen(open: Bool) {}
   func showSideHome() {}
-  func didActivate(_ tab: Tab) {}
+  func didActivate(_ tab: BrowserTab) {}
   func didSwitchWorkspace(from: Workspace?, to: Workspace) {}
-  func openMiniWindows(for tabs: [Tab]) {}
+  func openMiniWindows(for tabs: [BrowserTab]) {}
   func openCommandBarForNewPage(inSide: Bool) {}
 }
 
@@ -97,10 +97,10 @@ public final class RecordingEffects: ActionEffects {
   public private(set) var toasts: [ActionToast] = []
   public private(set) var confirmations: [ConfirmationRequest] = []
   public private(set) var undoStack: [(title: String, stack: Bool, undo: @MainActor () -> Void)] = []
-  public private(set) var unloaded: [Tab] = []
+  public private(set) var unloaded: [BrowserTab] = []
   public private(set) var splitScreenOpen: Bool?
-  public private(set) var activated: [Tab] = []
-  public private(set) var miniWindowRequests: [[Tab]] = []
+  public private(set) var activated: [BrowserTab] = []
+  public private(set) var miniWindowRequests: [[BrowserTab]] = []
   public private(set) var newPageCommandBarRequests: [Bool] = []
   public init() {}
   public func present(toast: ActionToast) { toasts.append(toast) }
@@ -108,10 +108,10 @@ public final class RecordingEffects: ActionEffects {
     undoStack.append((title, stack, undo))
   }
   public func present(confirmation: ConfirmationRequest) { confirmations.append(confirmation) }
-  public func unload(_ tab: Tab) { unloaded.append(tab) }
+  public func unload(_ tab: BrowserTab) { unloaded.append(tab) }
   public func setSplitScreen(open: Bool) { splitScreenOpen = open }
-  public func didActivate(_ tab: Tab) { activated.append(tab) }
-  public func openMiniWindows(for tabs: [Tab]) { miniWindowRequests.append(tabs) }
+  public func didActivate(_ tab: BrowserTab) { activated.append(tab) }
+  public func openMiniWindows(for tabs: [BrowserTab]) { miniWindowRequests.append(tabs) }
   public func openCommandBarForNewPage(inSide: Bool) { newPageCommandBarRequests.append(inSide) }
   /// Runs the most recent undo (and chained ones), like ⌘Z.
   public func performUndo() {

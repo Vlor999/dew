@@ -1,0 +1,97 @@
+import CoreGraphics
+
+/// Frames of the main window's regions, computed once per layout pass.
+///
+/// "Hole" = the rounded clip through which a page shows; "content" = the page view's frame. They differ in the
+/// floating modes: a revealed floating sidebar / top bar covers part of the page without resizing it.
+public struct ShellGeometry: Equatable, Sendable {
+  public struct Input: Equatable, Sendable {
+    public var windowSize: CGSize
+    /// Saved sidebar width (210…350).
+    public var sidebarWidth: CGFloat
+    /// Sidebar docked (pushes content) vs floating (overlay).
+    public var sidebarDocked: Bool
+    /// Sidebar currently shown (docked, or floating + revealed).
+    public var sidebarVisible: Bool
+    /// Top bar docked (content starts below it) vs floating (focus mode / auto-hide).
+    public var topBarDocked: Bool
+    /// Floating top bar currently revealed.
+    public var topBarVisible: Bool
+    /// Split-screen/side-view width (0 = closed).
+    public var rightPanelWidth: CGFloat
+    /// Right panel shown as an overlay over the main card (drag-to-split hover mode).
+    public var rightPanelOverlay: Bool
+    /// Full screen + focus mode: no margins, no radii.
+    public var edgeToEdge: Bool
+    public var topBarShift: CGFloat
+
+    public init(windowSize: CGSize, sidebarWidth: CGFloat, sidebarDocked: Bool, sidebarVisible: Bool, topBarDocked: Bool = true,
+                topBarVisible: Bool = true, rightPanelWidth: CGFloat = 0, rightPanelOverlay: Bool = false, edgeToEdge: Bool = false,
+                topBarShift: CGFloat = 0) {
+      self.windowSize = windowSize; self.sidebarWidth = sidebarWidth; self.sidebarDocked = sidebarDocked
+      self.sidebarVisible = sidebarVisible; self.topBarDocked = topBarDocked; self.topBarVisible = topBarVisible
+      self.rightPanelWidth = rightPanelWidth; self.rightPanelOverlay = rightPanelOverlay; self.edgeToEdge = edgeToEdge
+      self.topBarShift = topBarShift
+    }
+  }
+
+  public static let topBarHeight: CGFloat = 48
+  public static let margin: CGFloat = 8
+  public static let handleColumn: CGFloat = 8
+
+  public var input: Input
+  public var margin: CGFloat
+  public var cornerRadius: CGFloat
+  /// Top bar strip (always full width; hidden when floating and not revealed).
+  public var topBar: CGRect
+  /// Width of the top bar's left segment (sidebar width when the sidebar is visible).
+  public var topBarLeftSegmentWidth: CGFloat?
+  public var sidebar: CGRect
+  public var mainHole: CGRect
+  public var mainContent: CGRect
+  public var sideHole: CGRect?
+  public var sideContent: CGRect?
+  /// The 4×40 split-screen handle, centred vertically in its gutter.
+  public var handle: CGRect
+
+  public init(_ input: Input) {
+    self.input = input
+    let w = input.windowSize.width, h = input.windowSize.height
+    let m: CGFloat = input.edgeToEdge ? 0 : Self.margin
+    margin = m
+    cornerRadius = input.edgeToEdge ? 0 : 8
+    let barH = Self.topBarHeight
+    let contentTop: CGFloat = input.topBarDocked ? barH + input.topBarShift : m
+    let holeTop: CGFloat = input.topBarDocked ? contentTop : (input.topBarVisible ? barH + input.topBarShift : m)
+    topBar = CGRect(x: 0, y: input.topBarShift, width: w, height: barH)
+    topBarLeftSegmentWidth = input.sidebarVisible ? input.sidebarWidth : nil
+
+    let sidebarW = input.sidebarWidth
+    let sidebarTop = input.topBarDocked || input.topBarVisible ? barH + input.topBarShift : m
+    sidebar = CGRect(x: 0, y: sidebarTop, width: sidebarW, height: max(0, h - sidebarTop))
+
+    let contentLeft: CGFloat = (input.sidebarDocked && input.sidebarVisible) ? sidebarW : m
+    let holeLeft: CGFloat = input.sidebarVisible ? sidebarW : m
+    let bottom = h - m
+
+    let rightW = input.rightPanelWidth
+    let splitShrinksMain = rightW > 0 && !input.rightPanelOverlay
+    let mainRight = splitShrinksMain ? w - rightW - Self.handleColumn : w - m
+    mainContent = CGRect(x: contentLeft, y: contentTop, width: max(0, mainRight - contentLeft), height: max(0, bottom - contentTop))
+    mainHole = CGRect(x: holeLeft, y: holeTop, width: max(0, mainRight - holeLeft), height: max(0, bottom - holeTop))
+
+    if rightW > 0 {
+      let side = CGRect(x: w - rightW, y: holeTop, width: max(0, rightW - m), height: max(0, bottom - holeTop))
+      sideHole = side
+      sideContent = CGRect(x: side.minX, y: contentTop, width: side.width, height: max(0, bottom - contentTop))
+    } else {
+      sideHole = nil
+      sideContent = nil
+    }
+
+    let gutterX = splitShrinksMain ? mainRight : w - m
+    let handleX = gutterX + 2
+    let midY = mainHole.midY
+    handle = CGRect(x: handleX, y: midY - 20, width: 4, height: 40)
+  }
+}

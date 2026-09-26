@@ -4,17 +4,17 @@ import Foundation
 public struct SidebarRow: Identifiable, Equatable {
   public enum Kind: Equatable {
     /// Section divider ("Main", "Side").
-    case header(TabSection)
+    case header(TabListSection)
     /// A page row. `section` is where it is rendered (the dragged row may be projected into another section).
-    case tab(Tab, section: TabSection)
+    case tab(BrowserTab, section: TabListSection)
     /// "New Page" / "New Side Page" button (also a drop target: append to the end). `nil` = empty workspace button.
-    case createPage(TabSection?)
+    case createPage(TabListSection?)
     /// "Drop a page here …" area shown while dragging or when a section is empty.
-    case emptyDropArea(TabSection)
+    case emptyDropArea(TabListSection)
   }
 
   public var kind: Kind
-  /// Stable identity. Tab rows are keyed by (tab id, section): moving between sections is a new identity.
+  /// Stable identity. BrowserTab rows are keyed by (tab id, section): moving between sections is a new identity.
   public var id: String
 
   public init(kind: Kind) {
@@ -27,7 +27,7 @@ public struct SidebarRow: Identifiable, Equatable {
     }
   }
 
-  public var tab: Tab? { if case .tab(let t, _) = kind { return t } else { return nil } }
+  public var tab: BrowserTab? { if case .tab(let t, _) = kind { return t } else { return nil } }
 
   public static func == (a: SidebarRow, b: SidebarRow) -> Bool { a.id == b.id }
 }
@@ -38,8 +38,8 @@ public enum SidebarRowsBuilder {
   public static func rows(for workspace: Workspace, drag: TabDragSession?) -> [SidebarRow] {
     let dragging = drag != nil
 
-    func project(_ list: [Tab], checkCollapse: Bool) -> [Tab] {
-      var out: [Tab] = []
+    func project(_ list: [BrowserTab], checkCollapse: Bool) -> [BrowserTab] {
+      var out: [BrowserTab] = []
       out.reserveCapacity(list.count + 1)
       for tab in list {
         if checkCollapse, tab.parent?.collapseChildren == true { continue }
@@ -57,7 +57,6 @@ public enum SidebarRowsBuilder {
     }
 
     var rows: [SidebarRow] = []
-
     let primary = project(workspace.primaryTabs, checkCollapse: true)
     let secondary = project(workspace.secondaryTabs, checkCollapse: true)
 

@@ -1,0 +1,121 @@
+import AppKit
+import DewCore
+import SwiftUI
+
+/// The single main browser window (AppKit-owned): hidden title bar, custom traffic lights
+/// (native ones only in full screen), transparent/opaque=false for focus-mode glass, min 700×400,
+/// frame + full-screen persistence, Esc never leaves full screen.
+@MainActor
+final class MainWindowController: NSWindowController, NSWindowDelegate {
+  private let app: AppState
+  static let frameKey = "mainWindowFrame"
+  static let fullScreenKey = "mainWindowInitialFullScreen"
+
+  init(app: AppState) {
+    self.app = app
+    let window = MainWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
+                            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                            backing: .buffered, defer: false)
+    window.titlebarAppearsTransparent = true
+    window.titleVisibility = .hidden
+    window.tabbingMode = .disallowed
+    window.isOpaque = false
+    window.backgroundColor = .clear
+    window.contentMinSize = NSSize(width: Metrics.windowMinSize.width, height: Metrics.windowMinSize.height)
+    window.isMovableByWindowBackground = false
+    window.collectionBehavior.insert(.fullScreenPrimary)
+    window.title = "Dew"
+    window.setStandardButtonsHidden(true)
+
+    let root = RootView()
+      .environment(app)
+      .environment(app.palette)
+      .environment(app.library)
+      .environment(\.animationPolicy, AnimationPolicy(enabled: app.preferences.enableAnimations))
+    let hosting = NSHostingView(rootView: root)
+    hosting.sizingOptions = []
+    window.contentView = hosting
+    super.init(window: window)
+    window.delegate = self
+    restoreFrame()
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { fatalError() }
+
+  private func restoreFrame() {
+    guard let window else { return }
+    let defaults = app.defaults
+    if let string = defaults.string(forKey: Self.frameKey) {
+      var frame = NSRectFromString(string)
+      if let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(frame) }) ?? NSScreen.main {
+        let visible = screen.visibleFrame
+        frame.size.width = min(max(frame.width, Metrics.windowMinSize.width), visible.width)
+        frame.size.height = min(max(frame.height, Metrics.windowMinSize.height), visible.height)
+        frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
+        frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+      }
+      window.setFrame(frame, display: false)
+    } else if let screen = NSScreen.main {
+      window.setFrame(screen.visibleFrame, display: false)
+    }
+    app.windowWidth = window.frame.width
+    app.layout.updateWindowWidth(window.frame.width)
+  }
+
+  func showAndRestoreFullScreen() {
+    guard let window else { return }
+    window.makeKeyAndOrderFront(nil)
+    if app.defaults.bool(forKey: Self.fullScreenKey), !window.styleMask.contains(.fullScreen) {
+      window.toggleFullScreen(nil)
+    }
+  }
+
+  private func saveFrame() {
+    guard let window, !window.styleMask.contains(.fullScreen) else { return }
+    app.defaults.set(NSStringFromRect(window.frame), forKey: Self.frameKey)
+  }
+
+  // MARK: NSWindowDelegate
+
+  func windowDidResize(_ notification: Notification) {
+    guard let window else { return }
+    app.windowWidth = window.frame.width
+    app.layout.updateWindowWidth(window.frame.width)
+    saveFrame()
+  }
+
+  func windowDidMove(_ notification: Notification) { saveFrame() }
+
+  func windowWillEnterFullScreen(_ notification: Notification) {
+    (window as? MainWindow)?.setStandardButtonsHidden(false)
+    app.isFullScreen = true
+    app.defaults.set(true, forKey: Self.fullScreenKey)
+  }
+
+  func windowWillExitFullScreen(_ notification: Notification) {
+    app.layout.shiftTopBar = false
+  }
+
+  func windowDidExitFullScreen(_ notification: Notification) {
+    (window as? MainWindow)?.setStandardButtonsHidden(true)
+    app.isFullScreen = false
+    app.defaults.set(false, forKey: Self.fullScreenKey)
+  }
+
+  func windowDidBecomeKey(_ notification: Notification) { app.isKeyWindow = true }
+  func windowDidResignKey(_ notification: Notification) { app.isKeyWindow = false }
+}
+
+/// Main window subclass: Esc must not leave full screen (old `.onExitCommand {}` on MainView).
+final class MainWindow: NSWindow {
+  override func cancelOperation(_ sender: Any?) {}
+  override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { true }
+
+  func setStandardButtonsHidden(_ hidden: Bool) {
+    for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+      standardWindowButton(kind)?.isHidden = hidden
+    }
+  }
+}

@@ -4,8 +4,8 @@ import Foundation
 @MainActor
 public enum SubtabUseCase {
   /// The tab `tab` should become a child of (nearest tab above in its list sharing its parent), or nil
-  /// if not allowed (no workspace, shared without edit, snoozed, already a subtab, first tab, nothing above).
-  public static func attachmentParent(for tab: Tab) -> Tab? {
+  /// if not allowed (no workspace, already a subtab, first tab, nothing above).
+  public static func attachmentParent(for tab: BrowserTab) -> BrowserTab? {
     guard let workspace = tab.workspace else { return nil }
     guard tab.parent == nil else { return nil }
     guard workspace.tabsArray.first != tab else { return nil }
@@ -16,7 +16,7 @@ public enum SubtabUseCase {
 
   /// Where a subtab lands when promoted (just after its parent's remaining children), plus the
   /// parent-relative delta used by undo (nil when the parent isn't in the same workspace).
-  public static func promotionTarget(for tab: Tab) -> (newIndex: Int, parentDeltaIndex: Int?)? {
+  public static func promotionTarget(for tab: BrowserTab) -> (newIndex: Int, parentDeltaIndex: Int?)? {
     guard let workspace = tab.workspace, let parent = tab.parent else { return nil }
     guard let oldIndex = workspace.tabsArray.firstIndex(of: tab) else { return nil }
 

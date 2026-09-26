@@ -1,0 +1,320 @@
+import AppKit
+import os
+import DewCore
+import SwiftUI
+
+/// The sidebar's custom drag engine (ported rules): a SwiftUI `DragGesture` (10 pt) only STARTS
+/// the drag; tracking then comes from a local `NSEvent` monitor (`leftMouseDragged` / `leftMouseUp` / Esc) so it
+/// survives row re-creation and continues outside the window. The model is not mutated until mouse-up; the list
+/// renders the projection. Hit-testing: `NSTableView.row(at:)` for rows (O(log n)) + a small frame registry
+/// (workspace tiles, "+", split-screen target). The preview is a borderless non-activating `NSPanel` at
+/// `(mouse.x − w/2, mouse.y − h + 18)`.
+///
+/// Everything is derived from the events themselves (never `NSEvent.mouseLocation`/`pressedMouseButtons`) so
+/// synthetic events posted by E2E drive exactly the same path; `simulateDrag` feeds such events.
+@MainActor
+final class DragController {
+  unowned let app: AppState
+  weak var window: NSWindow?
+  weak var tabList: TabListController?
+  private var monitor: Any?
+  private var panel: DragPreviewPanel?
+  private var lastMouseUpNumber: Int?
+  private var cursorPushed = false
+  private let signposter = OSSignposter(subsystem: "com.dewbrowser.macos", category: "drag")
+  /// Per-event processing durations (ms) for perf reports.
+  private(set) var eventDurations: [Double] = []
+  var recordTimings = false
+
+  init(app: AppState) { self.app = app }
+
+  var isDragging: Bool { app.sidebar.isDragging }
+
+  // MARK: Start
+
+  func beginTabDrag(_ tab: BrowserTab) {
+    guard app.sidebar.tabDrag == nil, app.sidebar.workspaceDrag == nil, let window, tab.workspace != nil else { return }
+    let session = TabDragSession(draggingTab: tab)
+    app.sidebar.tabDrag = session
+    app.layout.isDraggingSidebarItem = true
+    // Open the split-screen drop target in hover mode for main tabs (restored at the end).
+    if !tab.displayInSideView && !app.rightPanel.showing {
+      app.rightPanel.showHover = true
+      app.rightPanel.showing = true
+      session.openedSplitScreenForDrag = true
+    }
+    showPanel(for: .tab(session), in: window)
+    installMonitor()
+    if let event = NSApp.currentEvent, event.type == .leftMouseDragged { handleDragged(event) }
+  }
+
+  func beginWorkspaceDrag(_ workspace: Workspace) {
+    guard app.sidebar.tabDrag == nil, app.sidebar.workspaceDrag == nil, let window, !workspace.isSpecial else { return }
+    let session = WorkspaceDragSession(draggingWorkspace: workspace, in: app.library)
+    app.sidebar.workspaceDrag = session
+    app.layout.isDraggingSidebarItem = true
+    showPanel(for: .workspace(workspace), in: window)
+    installMonitor()
+    if let event = NSApp.currentEvent, event.type == .leftMouseDragged { handleDragged(event) }
+  }
+
+  private func installMonitor() {
+    if !cursorPushed { NSCursor.closedHand.push(); cursorPushed = true }
+    guard monitor == nil else { return }
+    monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown]) { [weak self] event in
+      nonisolated(unsafe) let event = event
+      let consumed = MainActor.assumeIsolated { self?.process(event) ?? false }
+      return consumed ? nil : event
+    }
+  }
+
+  /// Returns true when the event was consumed by the drag.
+  private func process(_ event: NSEvent) -> Bool {
+    guard isDragging else { return false }
+    switch event.type {
+    case .leftMouseDragged:
+      handleDragged(event)
+      return true
+    case .leftMouseUp:
+      guard lastMouseUpNumber != event.eventNumber else { return true }
+      lastMouseUpNumber = event.eventNumber
+      handleMouseUp(event)
+      return true
+    case .keyDown where event.keyCode == 53: // Esc cancels (safe improvement)
+      finish()
+      return true
+    default:
+      return false
+    }
+  }
+
+  // MARK: Tracking
+
+  /// Window point in top-left coordinates (the content view's, y down).
+  private func topLeftPoint(_ event: NSEvent) -> CGPoint? {
+    guard let window, let content = window.contentView else { return nil }
+    let p = event.window === window ? event.locationInWindow : window.convertPoint(fromScreen: event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow)
+    return CGPoint(x: p.x, y: content.bounds.height - p.y)
+  }
+
+  private func screenPoint(_ event: NSEvent) -> CGPoint {
+    guard let w = event.window ?? window else { return event.locationInWindow }
+    return w.convertPoint(toScreen: event.locationInWindow)
+  }
+
+  func handleDragged(_ event: NSEvent) {
+    let start = recordTimings ? CACurrentMediaTime() : 0
+    let state = signposter.beginInterval("dragEvent")
+    defer {
+      signposter.endInterval("dragEvent", state)
+      if recordTimings { eventDurations.append((CACurrentMediaTime() - start) * 1000) }
+    }
+    guard let window, let point = topLeftPoint(event) else { return }
+    panel?.follow(screenPoint(event))
+    let size = window.contentView?.bounds.size ?? .zero
+    let outside = point.x < 0 || point.y < 0 || point.x > size.width || point.y > size.height
+
+    if let session = app.sidebar.tabDrag {
+      if session.isOutsideWindow != outside { session.isOutsideWindow = outside }
+      guard !outside else { session.hoveredTarget = nil; return }
+      var haptic = false
+      if let hit = tabListHit(point) {
+        switch hit.row.kind {
+        case .tab(let tab, _):
+          session.hoveredTarget = nil
+          haptic = session.updateVertical(over: tab, fractionY: hit.fractionY)
+          let labelFraction = tab.isSubTab && tab !== session.draggingTab
+            ? max(0, (hit.localX - Metrics.subTabIndent) / max(1, hit.width - Metrics.subTabIndent))
+            : hit.localX / max(1, hit.width)
+          haptic = session.updateHorizontal(fractionX: labelFraction) || haptic
+        case .createPage(let section):
+          if session.hoveredTarget != .createPage(section ?? .main), let ws = app.currentWorkspace {
+            session.enterCreatePage(section: section ?? .main, in: ws)
+          }
+        case .emptyDropArea(let section):
+          if session.hoveredTarget != .emptyArea(section) { session.hoveredTarget = .emptyArea(section); haptic = true }
+        case .header(let section):
+          session.hoveredTarget = .sectionHeader(section)
+        }
+      } else if let target = registryHit(point) {
+        if session.hoveredTarget != target {
+          if case .splitScreen(let toSide) = target { session.enterSplitScreenTarget(toSide: toSide) } else { session.hoveredTarget = target }
+        }
+      } else {
+        session.hoveredTarget = nil
+      }
+      if haptic { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
+    } else if let session = app.sidebar.workspaceDrag {
+      session.isOutsideWindow = outside
+      for (id, frame) in app.sidebar.dropFrames.workspaces where frame.contains(point) {
+        guard let ws = app.library.workspace(withID: id) else { continue }
+        if session.updateVertical(over: ws, fractionY: (point.y - frame.minY) / max(1, frame.height)) {
+          NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        }
+        break
+      }
+    }
+  }
+
+  private struct ListHit {
+    var row: SidebarRow
+    var fractionY: Double
+    var localX: CGFloat
+    var width: CGFloat
+  }
+
+  private func tabListHit(_ point: CGPoint) -> ListHit? {
+    guard let window, let tabList, let table = tabList.table, let content = window.contentView else { return nil }
+    let windowPoint = NSPoint(x: point.x, y: content.bounds.height - point.y)
+    let local = table.convert(windowPoint, from: nil)
+    guard let scroll = table.enclosingScrollView else { return nil }
+    let inScroll = scroll.convert(windowPoint, from: nil)
+    guard scroll.bounds.contains(inScroll) else { return nil }
+    let index = table.row(at: local)
+    guard index >= 0, let row = tabList.row(at: index) else { return nil }
+    let rect = table.rect(ofRow: index)
+    return ListHit(row: row, fractionY: Double((local.y - rect.minY) / max(1, rect.height)), localX: local.x - rect.minX, width: rect.width)
+  }
+
+  private func registryHit(_ point: CGPoint) -> SidebarDropTarget? {
+    let frames = app.sidebar.dropFrames
+    if let f = frames.splitScreen, f.contains(point) { return .splitScreen(toSide: true) }
+    if let f = frames.newWorkspaceButton, f.contains(point) { return .newWorkspaceButton }
+    for (id, f) in frames.workspaces where f.contains(point) {
+      if id != app.currentWorkspace?.id, let ws = app.library.workspace(withID: id), !ws.isSharedWithMe || true { return .workspace(id) }
+    }
+    return nil
+  }
+
+  // MARK: Drop
+
+  func handleMouseUp(_ event: NSEvent) {
+    if event.window != nil { handleDragged(event) }
+    let state = signposter.beginInterval("dropCommit")
+    defer { signposter.endInterval("dropCommit", state) }
+    if let session = app.sidebar.tabDrag {
+      let actions = app.actions
+      if session.isOutsideWindow {
+        TabDropResolver.dropOutsideWindow(session: session, actions: actions, effects: app.effects)
+      } else {
+        switch session.hoveredTarget {
+        case .emptyArea(let section): TabDropResolver.dropOnSection(section, session: session, actions: actions)
+        case .sectionHeader: break // headers swallow drops
+        case .workspace(let id):
+          if let ws = app.library.workspace(withID: id) { TabDropResolver.dropOnWorkspace(ws, session: session, actions: actions) }
+        case .newWorkspaceButton: TabDropResolver.dropOnNewWorkspaceButton(session: session, actions: actions)
+        case .splitScreen:
+          session.openedSplitScreenForDrag = false
+          TabDropResolver.dropOnSplitScreen(session: session, actions: actions)
+        case .createPage, nil:
+          if let point = topLeftPoint(event), tabListHit(point) != nil || session.hoveredTarget != nil {
+            TabDropResolver.dropOnList(session, actions: actions)
+          }
+        }
+      }
+    } else if let session = app.sidebar.workspaceDrag {
+      if let point = topLeftPoint(event), app.sidebar.dropFrames.workspaces.values.contains(where: { $0.contains(point) }) {
+        session.drop(actions: app.actions)
+      }
+    }
+    finish()
+  }
+
+  /// Ends the drag (drop or cancel): restores the split panel, cursor, hover.
+  func finish() {
+    if let monitor { NSEvent.removeMonitor(monitor) }
+    monitor = nil
+    if cursorPushed { NSCursor.pop(); cursorPushed = false }
+    panel?.orderOut(nil)
+    panel = nil
+    if let session = app.sidebar.tabDrag {
+      app.rightPanel.showHover = false
+      if session.draggingTab.displayInSideView {
+        app.rightPanel.sideViewType = .sideWebView
+      } else if session.openedSplitScreenForDrag {
+        app.rightPanel.showing = false
+      }
+    }
+    app.sidebar.tabDrag = nil
+    app.sidebar.workspaceDrag = nil
+    app.layout.isDraggingSidebarItem = false
+    app.refreshDisplayedTabs()
+  }
+
+  // MARK: Preview panel
+
+  private enum PreviewSubject { case tab(TabDragSession), workspace(Workspace) }
+
+  private func showPanel(for subject: PreviewSubject, in window: NSWindow) {
+    let width: CGFloat
+    let view: AnyView
+    switch subject {
+    case .tab(let session):
+      width = min(250, max(120, app.layout.savedLeftPanelWidth - 58))
+      view = AnyView(TabDragPreviewView(session: session, width: width))
+    case .workspace(let ws):
+      width = Metrics.workspaceTileSize + 20
+      view = AnyView(WorkspaceDragPreviewView(workspace: ws))
+    }
+    let panel = DragPreviewPanel(content: view.environment(app).environment(app.palette), size: NSSize(width: max(width, 190), height: 175))
+    panel.orderFront(nil)
+    self.panel = panel
+  }
+
+  // MARK: Test / E2E hook
+
+  /// Drives a drag through the real engine path with synthetic events: mouse-down on `from` (window top-left
+  /// coordinates), drags through `path`, releases at the last point. Returns after mouse-up.
+  func simulateDrag(tab: BrowserTab, path: [CGPoint]) {
+    guard let window, let content = window.contentView, let first = path.first else { return }
+    func event(_ type: NSEvent.EventType, _ p: CGPoint) -> NSEvent? {
+      NSEvent.mouseEvent(with: type, location: NSPoint(x: p.x, y: content.bounds.height - p.y), modifierFlags: [],
+                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                         eventNumber: Int.random(in: 1...Int(Int32.max)), clickCount: 1, pressure: 1)
+    }
+    beginTabDrag(tab)
+    for p in path { if let e = event(.leftMouseDragged, p) { handleDragged(e) } }
+    if let up = event(.leftMouseUp, path.last ?? first) { handleMouseUp(up) }
+  }
+}
+
+/// Borderless, non-activating floating panel that follows the cursor.
+final class DragPreviewPanel: NSPanel {
+  init(content: some View, size: NSSize) {
+    super.init(contentRect: NSRect(origin: .zero, size: size), styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
+               backing: .buffered, defer: false)
+    isFloatingPanel = true
+    level = .floating
+    collectionBehavior.insert(.fullScreenAuxiliary)
+    hidesOnDeactivate = true
+    backgroundColor = .clear
+    isOpaque = false
+    hasShadow = false
+    ignoresMouseEvents = true
+    let hosting = NSHostingView(rootView: content.frame(width: size.width, height: size.height, alignment: .top))
+    hosting.sizingOptions = []
+    contentView = hosting
+  }
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+
+  /// Row centred horizontally on the cursor, its vertical midpoint on the cursor (origin = mouse − (w/2, h − 18)).
+  func follow(_ screenPoint: CGPoint) {
+    setFrameOrigin(NSPoint(x: screenPoint.x - frame.width / 2, y: screenPoint.y - frame.height + 18))
+  }
+}
+
+/// Starts a tab drag from a row (apply to the row's button LABEL, like the old `.drag(item:)`).
+struct TabDragSourceModifier: ViewModifier {
+  let tab: BrowserTab
+  @Environment(AppState.self) private var app
+  func body(content: Content) -> some View {
+    content.gesture(DragGesture(minimumDistance: 10).onChanged { _ in
+      app.dragController.beginTabDrag(tab)
+    })
+  }
+}
+
+extension View {
+  func tabDragSource(_ tab: BrowserTab) -> some View { modifier(TabDragSourceModifier(tab: tab)) }
+}

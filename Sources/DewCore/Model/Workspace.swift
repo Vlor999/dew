@@ -2,7 +2,7 @@ import Foundation
 import Observation
 
 /// A workspace ("space") in the sidebar: one ordered tab list (the single source of order for the
-/// Main / Side sections, which are filters over it), active tab pointers and settings.
+/// Shared / Main / Side sections, which are filters over it), active tab pointers and settings.
 ///
 /// The API follows a Core Data entity's (`tabsArray`, `insertIntoTabs(_:at:)`, `primaryTabs`, …).
 @MainActor
@@ -37,12 +37,12 @@ public final class Workspace: Identifiable, Hashable, CustomStringConvertible {
   public var createdAt: Date
 
   /// Current main-pane page.
-  public var primaryTab: Tab? { didSet { if oldValue !== primaryTab { touch() } } }
+  public var primaryTab: BrowserTab? { didSet { if oldValue !== primaryTab { touch() } } }
   /// Current side-pane (split screen) page.
-  public var secondaryTab: Tab? { didSet { if oldValue !== secondaryTab { touch() } } }
+  public var secondaryTab: BrowserTab? { didSet { if oldValue !== secondaryTab { touch() } } }
 
   /// The ordered pages. Mutate only through `insertIntoTabs` / `removeFromTabs` / `addToTabs`.
-  public private(set) var tabs: [Tab] = []
+  public private(set) var tabs: [BrowserTab] = []
 
   @ObservationIgnored public internal(set) weak var library: BrowserLibrary?
   @ObservationIgnored public internal(set) var sortKey: Double = 0
@@ -64,13 +64,13 @@ public final class Workspace: Identifiable, Hashable, CustomStringConvertible {
 
   // MARK: Ordered tabs
 
-  public var tabsArray: [Tab] { tabs }
+  public var tabsArray: [BrowserTab] { tabs }
 
-  public func addToTabs(_ tab: Tab) {
+  public func addToTabs(_ tab: BrowserTab) {
     insertIntoTabs(tab, at: tabs.count)
   }
 
-  public func removeFromTabs(_ tab: Tab) {
+  public func removeFromTabs(_ tab: BrowserTab) {
     guard let index = tabs.firstIndex(of: tab) else { return }
     tabs.remove(at: index)
     library?.changeLog.touch(tab)
@@ -78,7 +78,7 @@ public final class Workspace: Identifiable, Hashable, CustomStringConvertible {
   }
 
   /// Inserts (or moves, if already present) `tab` at `index` (clamped to `0...count`).
-  public func insertIntoTabs(_ tab: Tab, at index: Int) {
+  public func insertIntoTabs(_ tab: BrowserTab, at index: Int) {
     if let existing = tabs.firstIndex(of: tab) { tabs.remove(at: existing) }
     if let other = tab.workspace, other !== self { other.removeFromTabs(tab) }
     let i = min(max(0, index), tabs.count)
@@ -88,12 +88,12 @@ public final class Workspace: Identifiable, Hashable, CustomStringConvertible {
     library?.changeLog.touch(tab)
   }
 
-  public func insertIntoTabs(_ newTabs: [Tab], at index: Int) {
+  public func insertIntoTabs(_ newTabs: [BrowserTab], at index: Int) {
     for (offset, tab) in newTabs.enumerated() { insertIntoTabs(tab, at: index + offset) }
   }
 
   /// Replaces the whole list without recording changes (session restore / import). Keys are taken as-is.
-  public func restoreTabs(_ restored: [Tab]) {
+  public func restoreTabs(_ restored: [BrowserTab]) {
     tabs = restored
     for tab in restored { tab._setWorkspace(self) }
   }
@@ -113,14 +113,14 @@ public final class Workspace: Identifiable, Hashable, CustomStringConvertible {
 
   // MARK: Sections (filters over `tabs`, keeping its order)
 
-  public var primaryTabs: [Tab] { tabs.filter { !$0.displayInSideView } }
-  public var secondaryTabs: [Tab] { tabs.filter { $0.displayInSideView } }
+  public var primaryTabs: [BrowserTab] { tabs.filter { !$0.displayInSideView } }
+  public var secondaryTabs: [BrowserTab] { tabs.filter { $0.displayInSideView } }
 
-  public func tabList(for tab: Tab) -> [Tab] {
+  public func tabList(for tab: BrowserTab) -> [BrowserTab] {
     tab.displayInSideView ? secondaryTabs : primaryTabs
   }
 
-  public func section(of tab: Tab) -> TabSection {
+  public func section(of tab: BrowserTab) -> TabListSection {
     tab.displayInSideView ? .side : .main
   }
 
@@ -152,7 +152,7 @@ public final class Workspace: Identifiable, Hashable, CustomStringConvertible {
   }
 
   /// The tab shown in the focused pane.
-  public var activeTab: Tab? {
+  public var activeTab: BrowserTab? {
     liveState.focusedOn == .secondary ? (secondaryTab ?? primaryTab) : (primaryTab ?? secondaryTab)
   }
 
@@ -185,7 +185,7 @@ public enum WorkspaceIcon: Hashable, Sendable {
   case symbolOrEmoji(String)
 }
 
-public enum TabSection: String, Hashable, Sendable, CaseIterable {
+public enum TabListSection: String, Hashable, Sendable, CaseIterable {
   case main, side
 }
 
@@ -198,9 +198,9 @@ public final class WorkspaceLiveState {
   public enum EditingAttribute: String, Sendable { case title, icon, settings }
   public var focusedOn: FocusedPane = .primary
   /// Multi-select (ordered). Non-empty = select mode.
-  public var selection: [Tab] = []
+  public var selection: [BrowserTab] = []
   public var editingAttribute: EditingAttribute?
-  public var hoveringTab: Tab?
+  public var hoveringTab: BrowserTab?
   public var lastAccessed: Date?
   public var isAdmin = false
   public var members: [String] = []
@@ -211,7 +211,7 @@ extension Workspace {
   /// Nothing in Quick is locked (it has no Locked section): a page
   /// coming in, by any way (a move, a drop, an unpinned applet, an Undo, another Mac), lets go of its lock. A move into
   /// Quick keeps what it had for its Undo (`BrowserActions.moveTab`). Whatever `LockedSection.isEnabled` is.
-  static func settleIntoQuick(_ tab: Tab) {
+  static func settleIntoQuick(_ tab: BrowserTab) {
     if tab.locked { tab.locked = false }
     if tab.lockedURL != nil { tab.lockedURL = nil }
   }

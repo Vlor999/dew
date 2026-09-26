@@ -20,7 +20,7 @@ public final class AppFocusState {
   public enum FocusTarget: String, CaseIterable, Hashable, Sendable {
     case app, primary, secondary
 
-    /// Focus-cycling rule (⌥Tab-style switch between main and side page):
+    /// Focus-cycling rule (⌥BrowserTab-style switch between main and side page):
     /// from primary go to secondary only if `includeSecondary`; from secondary or app go to primary only
     /// if `includePrimary`, otherwise secondary.
     public func nextFocus(includePrimary: Bool, includeSecondary: Bool) -> FocusTarget {

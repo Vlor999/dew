@@ -4,7 +4,7 @@ import Foundation
 @MainActor
 public enum LockedTabOrdering {
   /// Where `tab` must move so locked tabs stay ahead of unlocked ones in its parent group, or nil.
-  public static func reorderTarget(for tab: Tab, orderedLockedTabList: Bool) -> (tab: Tab, isAbove: Bool)? {
+  public static func reorderTarget(for tab: BrowserTab, orderedLockedTabList: Bool) -> (tab: BrowserTab, isAbove: Bool)? {
     guard orderedLockedTabList else { return nil }
     guard let workspace = tab.workspace else { return nil }
 
@@ -18,7 +18,7 @@ public enum LockedTabOrdering {
 
     guard let currentIndex = tabListToOrder.firstIndex(of: tab) else { return nil }
 
-    var relativePosition: (tab: Tab, isAbove: Bool)?
+    var relativePosition: (tab: BrowserTab, isAbove: Bool)?
     if let lastLockedTab {
       let tabAbove = tabListToOrder.dropFirst(firstUnlockedTabIndex).prefix { $0.parent == lastLockedTab }.last ?? lastLockedTab
       relativePosition = (tabAbove, false)
@@ -39,7 +39,7 @@ public enum LockedTabOrdering {
 public enum TabRemovalSelection {
   /// Whether `tab` is the last in its relevant list (siblings for a subtab; primary/secondary list
   /// otherwise, accounting for a collapsed trailing subtree). Last ⇒ focus the previous tab; else the next.
-  public static func removedTabIsLast(_ tab: Tab, in workspace: Workspace) -> Bool {
+  public static func removedTabIsLast(_ tab: BrowserTab, in workspace: Workspace) -> Bool {
     let primary = !tab.displayInSideView
     if let parent = tab.parent {
       let childTabs = workspace.tabsArray.filter { $0.parent == parent }
@@ -60,15 +60,15 @@ public enum TabRemovalSelection {
 @MainActor
 public enum TabRemovalUseCase {
   /// The tab's children in workspace order (children not in the workspace are skipped).
-  public static func orderedChildren(of tab: Tab, in workspace: Workspace) -> [Tab] {
-    tab.childTabs.compactMap { child -> (Int, Tab)? in
+  public static func orderedChildren(of tab: BrowserTab, in workspace: Workspace) -> [BrowserTab] {
+    tab.childTabs.compactMap { child -> (Int, BrowserTab)? in
       guard let index = workspace.tabsArray.firstIndex(of: child) else { return nil }
       return (index, child)
     }.sorted { $0.0 < $1.0 }.map { $0.1 }
   }
 
   /// Where an undone removal re-inserts the tab, computed at undo time.
-  public static func undoRestoreIndex(for tab: Tab, in workspace: Workspace, removedIndex: Int, parentDeltaIndex: Int?) -> Int {
+  public static func undoRestoreIndex(for tab: BrowserTab, in workspace: Workspace, removedIndex: Int, parentDeltaIndex: Int?) -> Int {
     var newIndex: Int
     if let parent = tab.parent, let parentDeltaIndex, let parentIndex = workspace.tabsArray.firstIndex(of: parent) {
       let survivors = parent.childTabs.filter { !$0.liveState.pendingDeletion }.count
@@ -80,8 +80,8 @@ public enum TabRemovalUseCase {
   }
 
   /// Re-inserts the captured subtree (reversed, so order survives insertion at one index) and the tab.
-  /// Shared children stay gone; side-view/locked children were only detached, so they're re-attached.
-  public static func restoreSubtree(_ children: [Tab], and tab: Tab, in workspace: Workspace, at newIndex: Int) {
+  /// Side-view/locked children were only detached, so they're re-attached.
+  public static func restoreSubtree(_ children: [BrowserTab], and tab: BrowserTab, in workspace: Workspace, at newIndex: Int) {
     for child in children.reversed() {
       if child.displayInSideView || child.locked {
         workspace.removeFromTabs(child)
@@ -100,7 +100,7 @@ public enum TabRemovalUseCase {
 /// Lock/unlock selection filter.
 @MainActor
 public enum TabLockingUseCase {
-  public static func selectionToLock(from tabs: [Tab]) -> [Tab] {
+  public static func selectionToLock(from tabs: [BrowserTab]) -> [BrowserTab] {
     let containsTopLevelTab = tabs.contains { $0.parent == nil }
     return tabs.filter { !containsTopLevelTab || $0.parent == nil }
   }

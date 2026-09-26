@@ -10,7 +10,7 @@ import AppKit
 // - `BrowserHandle.view` may be moved to ANY NSWindow/superview (mini-window, popup modal, split pane);
 //   the engine re-syncs Chromium (frame, Space, backing scale) itself. Visibility comes only from `setVisible`.
 // - `BrowserID.rawValue` equals the extension API tabId (CefBrowser::GetIdentifier()); it changes if a page is
-//   discarded and recreated, so the app maps its own Tab UUIDs to BrowserIDs.
+//   discarded and recreated, so the app maps its own BrowserTab UUIDs to BrowserIDs.
 // - `didOpenChild` is delivered on the next main-actor turn after `willOpen` returned `.allow`.
 // - `state.url` is the committed (visible) URL.
 

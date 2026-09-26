@@ -155,7 +155,7 @@ public final class SessionStore {
                     createdAt: ws.createdAt)
   }
 
-  static func record(for tab: Tab, in ws: Workspace) -> TabRecord {
+  static func record(for tab: BrowserTab, in ws: Workspace) -> TabRecord {
     TabRecord(id: tab.id.uuidString, workspaceId: ws.id.uuidString, sortKey: tab.sortKey, parentId: tab.parent?.id.uuidString,
               url: tab.url?.absoluteString, title: tab.title, overriddenTitle: tab.overriddenTitle,
               faviconURL: tab.faviconURL?.absoluteString, displayInSideView: tab.displayInSideView,
@@ -239,11 +239,11 @@ public final class SessionStore {
         ws.activeExtensionIds = decode(r.activeExtensionIds)
         ws.sortKey = r.sortKey
 
-        var byID: [String: Tab] = [:]
-        var tabs: [Tab] = []
+        var byID: [String: BrowserTab] = [:]
+        var tabs: [BrowserTab] = []
         for tr in tabsByWorkspace[r.id] ?? [] {
           guard let tid = UUID(uuidString: tr.id) else { continue }
-          let tab = Tab(id: tid, url: tr.url.flatMap(URL.init(string:)), title: tr.title, createdAt: tr.createdAt)
+          let tab = BrowserTab(id: tid, url: tr.url.flatMap(URL.init(string:)), title: tr.title, createdAt: tr.createdAt)
           tab.overriddenTitle = tr.overriddenTitle
           tab.faviconURL = tr.faviconURL.flatMap(URL.init(string:))
           tab.displayInSideView = tr.displayInSideView
@@ -297,8 +297,8 @@ public final class SessionStore {
 /// parent's family, same area (side/main) as the parent. Violations are detached to top level.
 @MainActor
 public enum TabTreeRepair {
-  public static func link(_ tabs: [Tab], parentID: (Tab) -> Tab?) {
-    var currentRoot: Tab?
+  public static func link(_ tabs: [BrowserTab], parentID: (BrowserTab) -> BrowserTab?) {
+    var currentRoot: BrowserTab?
     for tab in tabs {
       if var parent = parentID(tab) {
         // Flatten grandchildren.
