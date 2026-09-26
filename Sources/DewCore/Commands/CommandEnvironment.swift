@@ -53,6 +53,8 @@ public final class CommandEnvironment {
   public let registry: CommandRegistry
   /// Tokenised history for Lazy Search, kept across presentations.
   public let lazySearchCache = LazySearchIndexCache()
+  /// The app's extensions system (pinned icons, manager, popups); commands prefer it over the context hooks.
+  public weak var extensions: (any ExtensionCommandHandling)?
   public var timing = Timing()
   public var now: () -> Date = Date.init
   /// Current keyboard focus (installed by the AppKit monitor; derived from the context by default).
@@ -302,7 +304,7 @@ extension CommandEnvironment: ModalCenterDelegate {
   public func modalCenterClosePopup() { run(.closePopup) }
 
   public func modalCenterToggleExtensionPopup(_ extensionID: String) {
-    context.toggleExtensionPopup(extensionID)
+    toggleExtensionPopup(extensionID)
     modals.dismiss()
   }
 

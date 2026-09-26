@@ -6,10 +6,10 @@ extension Commands {
       CommandDefinition(.favoriteExtensionsLauncher, row: { _ in
         CommandRow(title: "Launch pinned extensions", icon: .symbol("puzzlepiece.extension.fill"), category: .extensions, keywords: "chrome plug-in", priority: .high)
       }) { inv in
-        let active = inv.context.activeExtensions
+        let active = inv.env.activeExtensions
         switch active.count {
         case 0: inv.env.run(.toggleExtensionsManager, keyboardShortcut: inv.keyboardShortcut)
-        case 1: inv.context.toggleExtensionPopup(active[0].id)
+        case 1: inv.env.toggleExtensionPopup(active[0].id)
         default:
           // Old guard checked `.lazySearch` (bug: pressing E again didn't close the launcher); fixed to toggle.
           if inv.modals.modal == .extensionLauncher { inv.modals.dismiss() } else { inv.modals.present(.extensionLauncher, keyboardShortcut: inv.keyboardShortcut) }
@@ -26,7 +26,7 @@ extension Commands {
       CommandDefinition(.importUnpackedExtension, row: { _ in
         CommandRow(title: "Install unpacked extensions", icon: .symbol("puzzlepiece.extension.fill"), category: .extensions,
                    keywords: "chrome plug-in custom unpackaged", priority: .high)
-      }) { inv in inv.context.importUnpackedExtension() },
+      }) { inv in inv.env.importUnpackedExtension() },
     ]
   }
 

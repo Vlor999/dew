@@ -83,7 +83,7 @@ public struct LazySearchSnapshot: Sendable {
       workspaces: ctx.workspaces, currentWorkspaceID: ctx.currentWorkspaceID, tabs: ctx.tabs, recentlyClosedTabs: ctx.recentlyClosedTabs,
       primaryTabID: ctx.primaryTabID, secondaryTabID: ctx.secondaryTabID, history: history,
       currentWorkspaceTopHits: ctx.currentWorkspaceID.map { ctx.workspaceTopHits($0) } ?? [], commands: commands,
-      extensions: ctx.activeExtensions, searchEngine: env.settings.settings.preferredSearchEngine,
+      extensions: env.activeExtensions, searchEngine: env.settings.settings.preferredSearchEngine,
       walkthroughOnPagesStep: ctx.chrome.walkthroughOnPagesStep,
       now: env.now(), historyTokens: env.lazySearchCache.table, domains: env.lazySearchCache.rankedDomains(history, now: env.now()))
   }
