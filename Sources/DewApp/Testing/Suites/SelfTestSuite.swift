@@ -198,17 +198,33 @@ final class SelfTestSuites: E2ESuiteProvider {
         }
         let good = E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("b", "a"), t("c", "a"), t("d"), t("s", nil, .side)], primaryTabID: "a", secondaryTabID: "s")
         ctx.expect(E2ETabInvariants.check([good]).isEmpty, "valid tree passes", "\(E2ETabInvariants.check([good]))")
-        let cases: [(String, E2EWorkspaceSnapshot)] = [
-          ("depth", E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("b", "a"), t("c", "b")])),
-          ("contiguity", E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("x"), t("b", "a")])),
-          ("same-area", E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("b", "a", .side)])),
-          ("first-not-subpage", E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("b", "z"), t("z")])),
-          ("primary", E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("s", nil, .side)], primaryTabID: "s")),
+        func lockedTab(_ id: String, locked: Bool) -> E2ETabSnapshot { var x = t(id); x.isLocked = locked; return x }
+        var special = E2EWorkspaceSnapshot(id: "s", title: "S", isSpecial: true, tabs: [], index: 0)
+        special.index = 0
+        var regularAfter = E2EWorkspaceSnapshot(id: "r", title: "R", tabs: [t("r1")])
+        regularAfter.index = 1
+        var pending = E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a")])
+        pending.pendingDeletionInList = 1
+        let cases: [(String, [E2EWorkspaceSnapshot], E2ETreeContext)] = [
+          ("2-depth", [E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("b", "a"), t("c", "b")])], E2ETreeContext()),
+          ("3-contiguity", [E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("x"), t("b", "a")])], E2ETreeContext()),
+          ("4-same-area", [E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("b", "a", .side)])], E2ETreeContext()),
+          ("6-first-not-subpage", [E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("b", "z"), t("z")])], E2ETreeContext()),
+          ("7-primary", [E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("s", nil, .side)], primaryTabID: "s")], E2ETreeContext()),
+          ("8-pending-deletion", [pending], E2ETreeContext()),
+          ("9-locked-order", [E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [lockedTab("a", locked: false), lockedTab("b", locked: true)])],
+           E2ETreeContext(renderedTabRows: nil, renderedWorkspaceID: nil, orderedLockedTabList: true)),
+          ("10-special-last", [special, regularAfter], E2ETreeContext()),
+          ("1-order", [E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("b")])],
+           E2ETreeContext(renderedTabRows: ["b", "a"], renderedWorkspaceID: "w", orderedLockedTabList: false)),
         ]
-        for (rule, ws) in cases {
-          let v = E2ETabInvariants.check([ws])
+        for (rule, wss, c) in cases {
+          let v = E2ETabInvariants.check(wss, context: c)
           ctx.expect(v.contains { $0.rule == rule }, "detects \(rule)", "\(v)")
         }
+        let disk = [E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("b"), t("a")])]
+        ctx.expect(E2ETabInvariants.persisted(live: [E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("b")])], disk: disk)
+                    .contains { $0.rule == "11-persistence" }, "detects 11-persistence (order differs on disk)")
         let dup = E2ETabInvariants.check([good, E2EWorkspaceSnapshot(id: "w2", title: "W2", tabs: [t("a")])])
         ctx.expect(dup.contains { $0.rule == "unique" }, "detects a tab in two workspaces")
         let cons = E2ETabInvariants.conservation(before: [good], after: [E2EWorkspaceSnapshot(id: "w", title: "W", tabs: [t("a"), t("b", "a")])])
