@@ -63,6 +63,7 @@ struct RootView: View {
     .onChange(of: app.currentWorkspace?.id) { _, _ in app.refreshDisplayedTabs(immediately: true) }
     .onChange(of: app.displayedPrimaryTab?.liveState.themeColor) { _, _ in app.updatePalette() }
     .onChange(of: app.preferences.colorScheme) { _, _ in app.updatePalette() }
+    .onChange(of: app.modals.current?.id) { _, _ in app.updateMouseShield() }
   }
 
   private func input(size: CGSize) -> ShellGeometry.Input {

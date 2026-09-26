@@ -30,6 +30,7 @@ final class AppState {
   let sidebar: SidebarUIState
   @ObservationIgnored private(set) var effects: AppEffects!
   @ObservationIgnored private(set) var dragController: DragController!
+  @ObservationIgnored private(set) var edgeReveal: EdgeRevealController!
   @ObservationIgnored let keyHandlerBox = KeyHandlerBox()
 
   // Window state
@@ -71,6 +72,7 @@ final class AppState {
     rightPanel.windowWidthProvider = { [weak self] in self?.windowWidth }
     effects = AppEffects(app: self)
     dragController = DragController(app: self)
+    edgeReveal = EdgeRevealController(app: self)
     actions.effects = effects
     runtime.host = effects
     engine.setUserScripts(PageScripts.all)
