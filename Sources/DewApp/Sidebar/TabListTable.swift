@@ -107,9 +107,18 @@ final class TabListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     let newRows = withObservationTracking {
       SidebarRowsBuilder.rows(for: workspace, drag: app.sidebar.tabDrag)
     } onChange: { [weak self] in
-      Task { @MainActor [weak self] in
-        guard let self, self.generation == gen else { return }
-        self.scheduleRebuild()
+      // Model mutations happen on the main actor, so this fires synchronously there; mark dirty now and
+      // coalesce the rebuild to the end of the current runloop turn.
+      if Thread.isMainThread {
+        MainActor.assumeIsolated {
+          guard let self, self.generation == gen else { return }
+          self.scheduleRebuild()
+        }
+      } else {
+        Task { @MainActor [weak self] in
+          guard let self, self.generation == gen else { return }
+          self.scheduleRebuild()
+        }
       }
     }
     signposter.endInterval("buildRows", state)
