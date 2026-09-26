@@ -135,7 +135,19 @@ enum UIPerf {
         result["indentUnderRowAbove"] = mover.parent === (over.parent ?? over)
       }
     }
+    // Full path with posted NSEvents (SwiftUI gesture start → local monitor → drop): move the first top-level page
+    // below the third one.
+    let tops4 = ws.primaryTabs.filter { !$0.isSubTab }
+    if tops4.count > 3, let from = app.dragController.rowFrame(tabID: tops4[0].id), let to = app.dragController.rowFrame(tabID: tops4[2].id) {
+      let mover = tops4[0], anchor = tops4[2]
+      await app.dragController.postDrag(from: CGPoint(x: from.midX - 40, y: from.midY),
+                                        path: [CGPoint(x: from.midX - 40, y: from.midY + 20), CGPoint(x: to.minX + to.width * 0.3, y: to.minY + to.height * 0.8)])
+      try? await Task.sleep(for: .milliseconds(200))
+      let after = ws.primaryTabs.filter { !$0.isSubTab }
+      result["postedEventsReorder"] = (after.firstIndex(of: mover) ?? -1) == (after.firstIndex(of: anchor) ?? -9) + 1
+    }
     result["ok"] = (result["reorderBelowTarget"] as? Bool ?? false) && (result["indentUnderRowAbove"] as? Bool ?? false)
+      && (result["postedEventsReorder"] as? Bool ?? false)
     return result
   }
 

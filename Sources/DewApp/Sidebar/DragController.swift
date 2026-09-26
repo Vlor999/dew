@@ -261,7 +261,46 @@ final class DragController {
     self.panel = panel
   }
 
-  // MARK: Test / E2E hook
+  // MARK: Test / E2E hooks
+
+  /// Window (top-left) frame of the row showing `tabID`, scrolling it into view first.
+  func rowFrame(tabID: UUID) -> CGRect? {
+    guard let window, let content = window.contentView, let tabList, let table = tabList.table,
+          let i = tabList.rows.firstIndex(where: { $0.tab?.id == tabID }) else { return nil }
+    table.scrollRowToVisible(i)
+    let r = table.convert(table.rect(ofRow: i), to: nil)
+    return CGRect(x: r.minX, y: content.bounds.height - r.maxY, width: r.width, height: r.height)
+  }
+
+  /// Posts REAL mouse events through `NSApp.postEvent` (mouse-down on `start`, drags along `path` in ≥ 4 steps per
+  /// segment, mouse-up at the end), so the row's drag, the local monitor and the drop run exactly as for a user.
+  func postDrag(from start: CGPoint, path: [CGPoint], stepDelay: Duration = .milliseconds(8)) async {
+    guard let window, let content = window.contentView else { return }
+    func post(_ type: NSEvent.EventType, _ p: CGPoint, _ n: Int) {
+      let location = NSPoint(x: p.x, y: content.bounds.height - p.y)
+      if let e = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                    windowNumber: window.windowNumber, context: nil, eventNumber: n, clickCount: 1,
+                                    pressure: type == .leftMouseUp ? 0 : 1) {
+        NSApp.postEvent(e, atStart: false)
+      }
+    }
+    var n = Int.random(in: 1000...1_000_000)
+    post(.leftMouseDown, start, n)
+    try? await Task.sleep(for: stepDelay)
+    var last = start
+    for target in path {
+      for k in 1...4 {
+        let t = CGFloat(k) / 4
+        n += 1
+        post(.leftMouseDragged, CGPoint(x: last.x + (target.x - last.x) * t, y: last.y + (target.y - last.y) * t), n)
+        try? await Task.sleep(for: stepDelay)
+      }
+      last = target
+    }
+    n += 1
+    post(.leftMouseUp, last, n)
+    try? await Task.sleep(for: .milliseconds(50))
+  }
 
   /// Drives a drag through the real engine path with synthetic events: mouse-down on `from` (window top-left
   /// coordinates), drags through `path`, releases at the last point. Returns after mouse-up.
