@@ -1,0 +1,486 @@
+import AppKit
+import Foundation
+import os
+
+/// UI hooks the runtime needs from the app (prompts, popups, downloads, keyboard). All optional.
+@MainActor
+public protocol TabRuntimeHost: AnyObject {
+  /// A page-initiated popup (window.open with features) should be shown in the popup modal for `source`.
+  func presentPopup(_ popup: any BrowserHandle, for source: Tab)
+  /// A popup's browser closed (window.close()).
+  func popupDidClose(_ popup: any BrowserHandle)
+  /// Document PiP window (documentPictureInPicture.requestWindow()).
+  func presentPictureInPictureWindow(_ browser: any BrowserHandle, for source: Tab?)
+  func present(jsDialog: any JSDialogRequest, for tab: Tab?) -> Bool
+  func present(permission: any PermissionRequest, for tab: Tab?)
+  func present(mediaCapture: any MediaCaptureRequest, for tab: Tab?)
+  func present(httpAuth: any HTTPAuthRequest, for tab: Tab?)
+  func present(certificateError: any CertificateErrorRequest, for tab: Tab?)
+  func present(fileChooser: any FileChooserRequest, for tab: Tab?)
+  func present(externalProtocol: any ExternalProtocolRequest, for tab: Tab?)
+  /// Keyboard pipeline (command-bar track). Return true if the app handled the key.
+  func handleKeyEvent(_ event: NSEvent, from tab: Tab?, isPreDispatch: Bool) -> Bool
+  func downloadStarted(_ item: any DownloadItem)
+  func downloadUpdated(_ item: any DownloadItem)
+  func linkHovered(_ url: URL?, in tab: Tab?)
+}
+
+public extension TabRuntimeHost {
+  func presentPopup(_ popup: any BrowserHandle, for source: Tab) {}
+  func popupDidClose(_ popup: any BrowserHandle) {}
+  func presentPictureInPictureWindow(_ browser: any BrowserHandle, for source: Tab?) {}
+  func present(jsDialog: any JSDialogRequest, for tab: Tab?) -> Bool { false }
+  func present(permission: any PermissionRequest, for tab: Tab?) { permission.respond(.deny, remember: false) }
+  func present(mediaCapture: any MediaCaptureRequest, for tab: Tab?) { mediaCapture.respond(allowed: [], remember: false) }
+  func present(httpAuth: any HTTPAuthRequest, for tab: Tab?) { httpAuth.respond(username: nil, password: nil) }
+  func present(certificateError: any CertificateErrorRequest, for tab: Tab?) { certificateError.respond(proceed: false) }
+  func present(fileChooser: any FileChooserRequest, for tab: Tab?) { fileChooser.respond(urls: nil) }
+  func present(externalProtocol: any ExternalProtocolRequest, for tab: Tab?) { externalProtocol.respond(open: false, remember: false) }
+  func handleKeyEvent(_ event: NSEvent, from tab: Tab?, isPreDispatch: Bool) -> Bool { false }
+  func downloadStarted(_ item: any DownloadItem) {}
+  func downloadUpdated(_ item: any DownloadItem) {}
+  func linkHovered(_ url: URL?, in tab: Tab?) {}
+}
+
+/// Binds model tabs to engine browsers: lazy creation, visibility/activation, state mirroring
+/// into `Tab` + `TabLiveState`, history recording, the popup decision table, suspension, crash reload.
+@MainActor
+public final class TabRuntime {
+  public let engine: any BrowserEngine
+  public let library: BrowserLibrary
+  public let actions: BrowserActions
+  public let preferences: Preferences
+  public let history: HistoryStore?
+  public weak var host: (any TabRuntimeHost)?
+
+  private var browsers: [UUID: any BrowserHandle] = [:]
+  private var tabIDByBrowser: [BrowserID: UUID] = [:]
+  /// Popup browsers (modal) keyed by browser id → source tab id.
+  private var popups: [BrowserID: UUID] = [:]
+  private var popupHandles: [BrowserID: any BrowserHandle] = [:]
+  /// Tabs whose browser is currently shown somewhere (main pane, side pane, mini-windows).
+  public private(set) var visibleTabIDs: Set<UUID> = []
+  private var lastRecordedURL: [UUID: URL] = [:]
+  private let delegateProxy = DelegateProxy()
+  private let log = Logger(subsystem: "com.dewbrowser.macos", category: "runtime")
+
+  public init(engine: any BrowserEngine, library: BrowserLibrary, actions: BrowserActions, preferences: Preferences, history: HistoryStore?) {
+    self.engine = engine
+    self.library = library
+    self.actions = actions
+    self.preferences = preferences
+    self.history = history
+    delegateProxy.runtime = self
+    engine.delegate = delegateProxy
+  }
+
+  // MARK: Lookup
+
+  public func browser(for tab: Tab) -> (any BrowserHandle)? { browsers[tab.id] }
+
+  public func tab(for browser: any BrowserHandle) -> Tab? {
+    guard let id = tabIDByBrowser[browser.id] else { return nil }
+    return findTab(id)
+  }
+
+  private func findTab(_ id: UUID) -> Tab? {
+    library.tab(withID: id) ?? pendingTabs[id]
+  }
+  /// Tabs not (yet/any more) in a workspace list but still owning a browser (popup adoption, limbo).
+  private var pendingTabs: [UUID: Tab] = [:]
+
+  public var loadedTabCount: Int { browsers.count }
+
+  // MARK: Lifecycle
+
+  /// Returns the tab's browser, creating it (and loading the tab URL) if needed. New Pages have no browser.
+  @discardableResult
+  public func ensureBrowser(for tab: Tab, startsHidden: Bool = false) -> (any BrowserHandle)? {
+    if let b = browsers[tab.id] { return b }
+    guard let url = tab.url, !tab.isNewPage else { return nil }
+    let profile = tab.workspace?.profileKind ?? .shared
+    let config = BrowserConfig(initialURL: nil, profile: profile, backgroundColor: RGBA(r: 1, g: 1, b: 1), startsHidden: startsHidden)
+    let handle = engine.createBrowser(config)
+    attach(handle, to: tab)
+    tab.liveState.loadState = .loading(0)
+    handle.load(url)
+    tab.lastAccessed = tab.lastAccessed ?? Date()
+    return handle
+  }
+
+  /// Adopts an engine-created browser (popup child, unparented) for `tab`.
+  public func attach(_ handle: any BrowserHandle, to tab: Tab) {
+    handle.delegate = delegateProxy
+    browsers[tab.id] = handle
+    tabIDByBrowser[handle.id] = tab.id
+    if tab.workspace == nil { pendingTabs[tab.id] = tab }
+    tab.liveState.hasBrowser = true
+    apply(handle.state, to: tab, changed: .all)
+  }
+
+  /// Drops the tab's browser (done, snooze, suspension, archive). The tab keeps its URL (URL-only restore).
+  public func unload(_ tab: Tab) {
+    guard let handle = browsers.removeValue(forKey: tab.id) else { return }
+    tabIDByBrowser[handle.id] = nil
+    pendingTabs[tab.id] = nil
+    visibleTabIDs.remove(tab.id)
+    handle.view.removeFromSuperview()
+    handle.close(force: true)
+    let live = tab.liveState
+    live.hasBrowser = false
+    live.loadState = .notLoaded
+    live.canGoBack = false
+    live.canGoForward = false
+    live.isAudible = false
+    live.hasVideo = false
+    live.isInPictureInPicture = false
+    live.isEditableFocused = false
+    live.startedFirstLoad = false
+    live.findResult = nil
+    live.isFinding = false
+  }
+
+  /// Declares which tabs are on screen. Visible browsers render; the rest are hidden (throttled).
+  public func setVisibleTabs(_ tabs: [Tab]) {
+    let ids = Set(tabs.map(\.id))
+    for (id, handle) in browsers {
+      let visible = ids.contains(id)
+      if visible != visibleTabIDs.contains(id) || !visible { handle.setVisible(visible) }
+    }
+    visibleTabIDs = ids
+  }
+
+  /// The active page of the focused pane: `activate()` on every switch (extension active-tab semantics).
+  public func activate(_ tab: Tab) {
+    guard let handle = ensureBrowser(for: tab) else { return }
+    handle.setVisible(true)
+    handle.activate()
+    tab.lastAccessed = Date()
+  }
+
+  // MARK: Navigation
+
+  public func navigate(_ tab: Tab, to url: URL) {
+    tab.url = url
+    tab.liveState.lastErrorCleared()
+    if url.absoluteString.hasPrefix(Tab.newPageURLPrefix) { unload(tab); return }
+    if let b = browsers[tab.id] { b.load(url) } else { ensureBrowser(for: tab) }
+    if let ws = tab.workspace { actions.noteNavigation(in: ws) }
+  }
+
+  public func goBack(_ tab: Tab) {
+    if let b = browsers[tab.id], b.state.canGoBack { b.goBack(); return }
+    // "Back" on a tab opened from another tab closes it and returns to the opener.
+    if let opener = tab.liveState.opener, opener.workspace != nil {
+      actions.removeTab(tab, userInitiated: false, canUndo: true)
+      actions.goToTab(opener)
+    }
+  }
+  public func goForward(_ tab: Tab) { browsers[tab.id]?.goForward() }
+  public func reload(_ tab: Tab, ignoringCache: Bool = false) {
+    if let b = browsers[tab.id] { b.reload(ignoringCache: ignoringCache) } else { ensureBrowser(for: tab) }
+  }
+  public func stop(_ tab: Tab) { browsers[tab.id]?.stopLoading() }
+  public func canGoBack(_ tab: Tab) -> Bool { tab.liveState.canGoBack || (tab.liveState.opener?.workspace != nil) }
+
+  // MARK: Popups (modal)
+
+  public func popupSource(of popup: any BrowserHandle) -> Tab? { popups[popup.id].flatMap(findTab) }
+
+  public func closePopup(_ popup: any BrowserHandle) {
+    guard let sourceID = popups.removeValue(forKey: popup.id) else { return }
+    popupHandles[popup.id] = nil
+    findTab(sourceID)?.liveState.popupBrowserID = nil
+    popup.close(force: false)
+  }
+
+  /// "Send to side" / "Pop-out to mini-window": reuse the popup's browser as a real tab.
+  @discardableResult
+  public func adoptPopup(_ popup: any BrowserHandle, inSide: Bool, asChildOf parent: Tab?) -> Tab? {
+    guard let sourceID = popups.removeValue(forKey: popup.id) else { return nil }
+    popupHandles[popup.id] = nil
+    let source = findTab(sourceID)
+    source?.liveState.popupBrowserID = nil
+    let url = popup.state.url ?? URL(string: "about:blank")!
+    guard let tab = actions.createTab(in: source?.workspace, url: url, switchToTab: true, displayInSideView: inSide,
+                                      parent: inSide ? nil : parent, title: popup.state.title) else { return nil }
+    attach(popup, to: tab)
+    return tab
+  }
+
+  // MARK: Suspension
+
+  /// Drops browsers that are hidden and either idle > 12 h or not among the 10 most recently accessed.
+  public func runSuspensionPass(now: Date = Date()) {
+    guard preferences.enableAutomaticPageSuspension else { return }
+    let candidates = browsers.keys.compactMap(findTab).map { tab in
+      SuspensionPolicy.Candidate(id: tab.id, lastAccessed: tab.lastAccessed, isVisible: visibleTabIDs.contains(tab.id),
+                                 isPlayingAudio: tab.liveState.isPlayingAudio, inMiniWindow: tab.liveState.miniWindowID != nil,
+                                 isCapturingMedia: browsers[tab.id].map { $0.state.isCapturingCamera || $0.state.isCapturingMicrophone || $0.state.isCapturingScreen } ?? false,
+                                 notificationsAlwaysAllowed: library.pagePreference(for: tab.url)?.notifications == .always,
+                                 hasPopup: tab.liveState.popupBrowserID != nil)
+    }
+    for id in SuspensionPolicy.tabsToSuspend(candidates, now: now) {
+      if let tab = findTab(id) { unload(tab) }
+    }
+  }
+
+  // MARK: State mirroring
+
+  func apply(_ state: BrowserState, to tab: Tab, changed: BrowserState.Fields) {
+    let live = tab.liveState
+    if changed.contains(.url), let url = state.url, !url.absoluteString.isEmpty, url.absoluteString != "about:blank" || tab.url == nil {
+      if tab.url != url { tab.url = url }
+    }
+    if changed.contains(.title), !state.title.isEmpty, tab.title != state.title { tab.title = state.title }
+    if changed.contains(.loading) {
+      if let error = state.lastError, error.code != -3 {
+        live.loadState = .loaded(error)
+      } else if state.isLoading {
+        live.loadState = .loading(state.progress)
+        live.startedFirstLoad = live.startedFirstLoad || state.progress > 0.1
+      } else {
+        live.loadState = .loaded(nil)
+        live.startedFirstLoad = true
+        recordHistory(for: tab, state: state)
+      }
+    }
+    if changed.contains(.navigation) {
+      live.canGoBack = state.canGoBack
+      live.canGoForward = state.canGoForward
+    }
+    if changed.contains(.favicon), let f = state.faviconURL, tab.faviconURL != f { tab.faviconURL = f }
+    if changed.contains(.audio) { live.isAudible = state.isAudible; live.isMuted = state.isMuted }
+    if changed.contains(.fullscreen) { live.isFullscreen = state.isFullscreen }
+    if changed.contains(.colors) { live.themeColor = state.themeColor; live.pageTopColor = state.pageTopColor }
+    if changed.contains(.zoom) { live.zoomLevel = state.zoomLevel }
+    if changed.contains(.crash) { live.isCrashed = state.isCrashed }
+    if changed.contains(.media) { live.hasVideo = state.hasVideo; live.isInPictureInPicture = state.isInPictureInPicture }
+    if changed.contains(.focus) { live.isEditableFocused = state.isEditableFocused }
+    live.isSecure = state.isSecure
+  }
+
+  private func recordHistory(for tab: Tab, state: BrowserState) {
+    guard let history, let url = state.url, HistoryStore.shouldRecord(url), lastRecordedURL[tab.id] != url else { return }
+    lastRecordedURL[tab.id] = url
+    if let ws = tab.workspace { actions.noteNavigation(in: ws) }
+    let request = AddToHistoryUseCase.Request(url: url, title: state.title, favicon: state.faviconURL,
+                                              workspaceId: tab.workspace?.id, tabId: tab.id)
+    Task { [weak tab] in
+      let result = try? await history.recordVisit(request)
+      if let title = result?.titleForTab, let tab { await MainActor.run { tab.overriddenTitle = title } }
+    }
+  }
+
+  // MARK: Delegate handling
+
+  fileprivate func stateChanged(_ browser: any BrowserHandle, _ changed: BrowserState.Fields) {
+    guard let tab = tab(for: browser) else { return }
+    apply(browser.state, to: tab, changed: changed)
+  }
+
+  fileprivate func faviconChanged(_ browser: any BrowserHandle, _ image: NSImage?) {
+    tab(for: browser)?.liveState.faviconImage = image
+  }
+
+  /// Decision table for page-initiated windows. Always let Chromium create the child so
+  /// `window.opener` survives (never cancel + reload).
+  fileprivate func willOpen(_ browser: any BrowserHandle, url: URL?, disposition: OpenDisposition, features: PopupFeatures, userGesture: Bool) -> OpenDecision {
+    switch disposition {
+    case .currentTab: return .allow
+    case .saveToDisk: return .allow
+    default: return .allow
+    }
+  }
+
+  fileprivate func didOpenChild(_ browser: any BrowserHandle, child: any BrowserHandle, disposition: OpenDisposition, features: PopupFeatures) {
+    let source = tab(for: browser) ?? popupSource(of: browser)
+    let url = child.state.url ?? URL(string: "about:blank")!
+    switch disposition {
+    case .newPopup:
+      guard let source else { fallthrough }
+      popups[child.id] = source.id
+      popupHandles[child.id] = child
+      child.delegate = delegateProxy
+      source.liveState.popupBrowserID = child.id
+      host?.presentPopup(child, for: source)
+    case .newPictureInPicture:
+      child.delegate = delegateProxy
+      host?.presentPictureInPictureWindow(child, for: source)
+    case .newWindow:
+      // ⇧-click: new tab in the other pane, switched to, no parent.
+      let inSide = !(source?.displayInSideView ?? false)
+      if let tab = actions.createTab(in: source?.workspace, url: url, switchToTab: true, displayInSideView: inSide) {
+        attach(child, to: tab)
+        tab.liveState.opener = source
+      }
+    case .newBackgroundTab, .newForegroundTab, .offTheRecord, .other, .currentTab, .saveToDisk:
+      let foreground = disposition != .newBackgroundTab
+      let workspace = source?.workspace ?? library.currentWorkspace
+      if let tab = actions.createTab(in: workspace, url: url, switchToTab: foreground, displayInSideView: source?.displayInSideView ?? false,
+                                     parent: source) {
+        attach(child, to: tab)
+        tab.liveState.opener = source
+        if foreground { actions.goToTab(tab, userInitiated: false) }
+      }
+    }
+  }
+
+  fileprivate func requestClose(_ browser: any BrowserHandle) {
+    if popups[browser.id] != nil {
+      closePopup(browser)
+      host?.popupDidClose(browser)
+      return
+    }
+    guard let tab = tab(for: browser) else { browser.close(force: true); return }
+    actions.removeTab(tab, userInitiated: false, canUndo: true, showLockWarning: false)
+  }
+
+  fileprivate func didClose(_ browser: any BrowserHandle) {
+    if popups.removeValue(forKey: browser.id) != nil {
+      popupHandles[browser.id] = nil
+      host?.popupDidClose(browser)
+    }
+    guard let id = tabIDByBrowser.removeValue(forKey: browser.id) else { return }
+    if browsers[id]?.id == browser.id { browsers[id] = nil }
+    if let tab = findTab(id) { tab.liveState.hasBrowser = false; tab.liveState.loadState = .notLoaded }
+    pendingTabs[id] = nil
+  }
+
+  fileprivate func renderProcessTerminated(_ browser: any BrowserHandle) {
+    guard let tab = tab(for: browser) else { return }
+    tab.liveState.isCrashed = true
+    // Visible tab: recreate and reload.
+    if visibleTabIDs.contains(tab.id) {
+      unload(tab)
+      ensureBrowser(for: tab)
+    }
+  }
+
+  fileprivate func decidePolicy(_ browser: any BrowserHandle, _ request: NavigationRequest) -> NavigationPolicy {
+    guard request.isMainFrame else { return .allow }
+    let scheme = request.url.scheme?.lowercased() ?? ""
+    if scheme == "dew" || scheme == "sigmaos" { return .cancel }
+    return .allow
+  }
+
+  fileprivate func activationRequested(_ browser: any BrowserHandle, _ reason: ActivationReason) {
+    guard let tab = tab(for: browser) else { return }
+    actions.goToTab(tab, userInitiated: false)
+  }
+
+  fileprivate func findResult(_ browser: any BrowserHandle, _ result: FindResult) {
+    tab(for: browser)?.liveState.findResult = result
+  }
+
+  fileprivate func focusChanged(_ browser: any BrowserHandle, _ focused: Bool) {
+    guard focused, let tab = tab(for: browser), let ws = tab.workspace else { return }
+    ws.liveState.focusedOn = tab.displayInSideView ? .secondary : .primary
+  }
+
+  fileprivate func unparented(_ browser: any BrowserHandle, disposition: OpenDisposition) {
+    let url = browser.state.url ?? URL(string: "about:blank")!
+    if let tab = actions.createTab(in: library.currentWorkspace, url: url, switchToTab: disposition != .newBackgroundTab) {
+      attach(browser, to: tab)
+    }
+  }
+
+  // MARK: Engine delegate proxy (keeps TabRuntime's API free of the delegate protocols)
+
+  @MainActor
+  final class DelegateProxy: BrowserHandleDelegate, BrowserEngineDelegate {
+    weak var runtime: TabRuntime?
+
+    func browserDidUpdateState(_ browser: any BrowserHandle, changed: BrowserState.Fields) { runtime?.stateChanged(browser, changed) }
+    func browser(_ browser: any BrowserHandle, didUpdateFavicon image: NSImage?) { runtime?.faviconChanged(browser, image) }
+    func browser(_ browser: any BrowserHandle, willOpen url: URL?, disposition: OpenDisposition, features: PopupFeatures, userGesture: Bool) -> OpenDecision {
+      runtime?.willOpen(browser, url: url, disposition: disposition, features: features, userGesture: userGesture) ?? .allow
+    }
+    func browser(_ browser: any BrowserHandle, didOpenChild child: any BrowserHandle, disposition: OpenDisposition, features: PopupFeatures) {
+      runtime?.didOpenChild(browser, child: child, disposition: disposition, features: features)
+    }
+    func browser(_ browser: any BrowserHandle, decidePolicyFor request: NavigationRequest) -> NavigationPolicy {
+      runtime?.decidePolicy(browser, request) ?? .allow
+    }
+    func browserDidRequestClose(_ browser: any BrowserHandle) { runtime?.requestClose(browser) }
+    func browserDidClose(_ browser: any BrowserHandle) { runtime?.didClose(browser) }
+    func browser(_ browser: any BrowserHandle, requestsPermission request: any PermissionRequest) {
+      if let host = runtime?.host { host.present(permission: request, for: runtime?.tab(for: browser)) } else { request.respond(.deny, remember: false) }
+    }
+    func browser(_ browser: any BrowserHandle, requestsMediaCapture request: any MediaCaptureRequest) {
+      if let host = runtime?.host { host.present(mediaCapture: request, for: runtime?.tab(for: browser)) } else { request.respond(allowed: [], remember: false) }
+    }
+    func browser(_ browser: any BrowserHandle, requestsHTTPAuth request: any HTTPAuthRequest) {
+      if let host = runtime?.host { host.present(httpAuth: request, for: runtime?.tab(for: browser)) } else { request.respond(username: nil, password: nil) }
+    }
+    func browser(_ browser: any BrowserHandle, requestsCertificateDecision request: any CertificateErrorRequest) {
+      if let host = runtime?.host { host.present(certificateError: request, for: runtime?.tab(for: browser)) } else { request.respond(proceed: false) }
+    }
+    func browser(_ browser: any BrowserHandle, requestsClientCertificate request: any ClientCertificateRequest) { request.respond(selectedIndex: nil) }
+    func browser(_ browser: any BrowserHandle, requestsFileChooser request: any FileChooserRequest) {
+      if let host = runtime?.host { host.present(fileChooser: request, for: runtime?.tab(for: browser)) } else { request.respond(urls: nil) }
+    }
+    func browser(_ browser: any BrowserHandle, requestsExternalProtocol request: any ExternalProtocolRequest) {
+      if let host = runtime?.host { host.present(externalProtocol: request, for: runtime?.tab(for: browser)) } else { request.respond(open: false, remember: false) }
+    }
+    func browser(_ browser: any BrowserHandle, requestsActivation reason: ActivationReason) { runtime?.activationRequested(browser, reason) }
+    func browser(_ browser: any BrowserHandle, didHoverLink url: URL?) { runtime?.host?.linkHovered(url, in: runtime?.tab(for: browser)) }
+    func browser(_ browser: any BrowserHandle, renderProcessTerminated reason: String) { runtime?.renderProcessTerminated(browser) }
+    func browser(_ browser: any BrowserHandle, requestsJSDialog request: any JSDialogRequest) -> Bool {
+      runtime?.host?.present(jsDialog: request, for: runtime?.tab(for: browser)) ?? false
+    }
+    func browser(_ browser: any BrowserHandle, findResult: FindResult) { runtime?.findResult(browser, findResult) }
+    func browser(_ browser: any BrowserHandle, handleKeyEvent event: NSEvent, isPreDispatch: Bool) -> Bool {
+      runtime?.host?.handleKeyEvent(event, from: runtime?.tab(for: browser), isPreDispatch: isPreDispatch) ?? false
+    }
+    func browser(_ browser: any BrowserHandle, didChangeFocus focused: Bool) { runtime?.focusChanged(browser, focused) }
+
+    func engine(_ engine: any BrowserEngine, didStartDownload item: any DownloadItem) { runtime?.host?.downloadStarted(item) }
+    func engine(_ engine: any BrowserEngine, downloadDidUpdate item: any DownloadItem) { runtime?.host?.downloadUpdated(item) }
+    func engine(_ engine: any BrowserEngine, didCreateUnparentedBrowser browser: any BrowserHandle, disposition: OpenDisposition) {
+      runtime?.unparented(browser, disposition: disposition)
+    }
+  }
+}
+
+extension TabLiveState {
+  func lastErrorCleared() {
+    if loadState.hasError { loadState = .notLoaded }
+  }
+}
+
+/// Automatic page suspension: a hidden page is dropped when idle for more than 12 h or when it
+/// is not among the 10 most recently accessed; never while audible, capturing, in a mini-window, holding a popup,
+/// or when its site may always show notifications.
+public enum SuspensionPolicy {
+  public struct Candidate: Sendable {
+    public var id: UUID
+    public var lastAccessed: Date?
+    public var isVisible: Bool
+    public var isPlayingAudio: Bool
+    public var inMiniWindow: Bool
+    public var isCapturingMedia: Bool
+    public var notificationsAlwaysAllowed: Bool
+    public var hasPopup: Bool
+    public init(id: UUID, lastAccessed: Date?, isVisible: Bool, isPlayingAudio: Bool = false, inMiniWindow: Bool = false,
+                isCapturingMedia: Bool = false, notificationsAlwaysAllowed: Bool = false, hasPopup: Bool = false) {
+      self.id = id; self.lastAccessed = lastAccessed; self.isVisible = isVisible; self.isPlayingAudio = isPlayingAudio
+      self.inMiniWindow = inMiniWindow; self.isCapturingMedia = isCapturingMedia
+      self.notificationsAlwaysAllowed = notificationsAlwaysAllowed; self.hasPopup = hasPopup
+    }
+  }
+
+  public static let maxIdle: TimeInterval = 12 * 3600
+  public static let keepRecent = 10
+
+  public static func tabsToSuspend(_ candidates: [Candidate], now: Date) -> [UUID] {
+    let ranked = candidates.filter { !$0.inMiniWindow }
+      .sorted { ($0.lastAccessed ?? .distantPast) > ($1.lastAccessed ?? .distantPast) }
+    let recent = Set(ranked.prefix(keepRecent).map(\.id))
+    return candidates.filter { c in
+      guard !c.isVisible, !c.isPlayingAudio, !c.inMiniWindow, !c.isCapturingMedia, !c.notificationsAlwaysAllowed, !c.hasPopup else { return false }
+      let idle = now.timeIntervalSince(c.lastAccessed ?? .distantPast) > maxIdle
+      return idle || !recent.contains(c.id)
+    }.map(\.id)
+  }
+}
