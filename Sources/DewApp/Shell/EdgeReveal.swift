@@ -94,9 +94,37 @@ final class EdgeRevealController {
 
   // MARK: Top bar
 
+  private var shiftTask: Task<Void, Never>?
+
+  /// Full screen: when the pointer reaches the menu-bar zone and the top bar floats, push the bar down 30 pt (notch) /
+  /// 52 pt; un-shift at ≥ 28 / ≥ 98 pt below the top (immediately at ≥ 180).
+  private func handleMenuBarShift(yFromTop: CGFloat, hasNotch: Bool) {
+    guard app.isFullScreen, layout.topBarFloating else {
+      if layout.shiftTopBar { layout.shiftTopBar = false }
+      return
+    }
+    if !layout.shiftTopBar {
+      if yFromTop <= 1 {
+        if hasNotch {
+          withAnimation(.linear(duration: 0.1)) { layout.shiftTopBar = true }
+        } else if shiftTask == nil {
+          shiftTask = delayed(.milliseconds(50)) { [weak self] in
+            self?.shiftTask = nil
+            withAnimation(.linear(duration: 0.1)) { self?.layout.shiftTopBar = true }
+          }
+        }
+      } else {
+        shiftTask?.cancel(); shiftTask = nil
+      }
+    } else if yFromTop >= 180 || yFromTop >= (hasNotch ? 28 : 98) + ShellGeometry.topBarHeight {
+      layout.shiftTopBar = false
+    }
+  }
+
   private func handleTopBar(yFromTop: CGFloat, size: CGSize) {
-    guard layout.topBarFloating else { return }
     let hasNotch = (window?.screen?.safeAreaInsets.top ?? 0) > 0
+    handleMenuBarShift(yFromTop: yFromTop, hasNotch: hasNotch)
+    guard layout.topBarFloating else { return }
     if !layout.showTopBar {
       if yFromTop <= 1 + layout.shiftTopBarAmount(hasNotch: hasNotch) {
         if topRevealTask == nil {
