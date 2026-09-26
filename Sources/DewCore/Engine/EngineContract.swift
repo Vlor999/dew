@@ -76,6 +76,9 @@ public struct BrowserState: Equatable, Sendable {
   public var hasVideo: Bool = false
   public var isInPictureInPicture: Bool = false
   public var isSecure: Bool = false
+  /// An editable element (input/textarea/contenteditable) in the page has keyboard focus.
+  /// Drives the shortcut pipeline (single-key shortcuts are suppressed while typing).
+  public var isEditableFocused: Bool = false
   public init() {}
 
   public struct Fields: OptionSet, Sendable {
@@ -92,6 +95,7 @@ public struct BrowserState: Equatable, Sendable {
     public static let zoom = Fields(rawValue: 1 << 8)
     public static let crash = Fields(rawValue: 1 << 9)
     public static let media = Fields(rawValue: 1 << 10)     // hasVideo / isInPictureInPicture
+    public static let focus = Fields(rawValue: 1 << 11)     // isEditableFocused
     public static let all = Fields(rawValue: ~0)
   }
 }
@@ -306,6 +310,21 @@ public enum ExtensionPopupPresentation: Sendable {
   var webStoreURL: URL { get }
 }
 
+// MARK: User scripts
+
+/// JavaScript injected by Dew into pages (main world). Scripts may call
+/// `window.dew.postMessage(name, body)` which arrives at `BrowserHandleDelegate.didReceiveScriptMessage`.
+public struct UserScript: Sendable, Hashable {
+  public enum InjectionTime: Sendable, Hashable { case documentStart, documentEnd }
+  public var name: String
+  public var source: String
+  public var injectionTime: InjectionTime
+  public var allFrames: Bool
+  public init(name: String, source: String, injectionTime: InjectionTime = .documentEnd, allFrames: Bool = false) {
+    self.name = name; self.source = source; self.injectionTime = injectionTime; self.allFrames = allFrames
+  }
+}
+
 // MARK: Engine
 
 @MainActor public protocol BrowserEngineDelegate: AnyObject {
@@ -321,6 +340,8 @@ public enum ExtensionPopupPresentation: Sendable {
   /// e.g. "Chromium 154.0.8037.58 (CEF 154.0.28)".
   var versionDescription: String { get }
   func createBrowser(_ config: BrowserConfig) -> any BrowserHandle
+  /// Scripts injected into every browser created after the call (and into new documents of existing ones).
+  func setUserScripts(_ scripts: [UserScript])
   func clearBrowsingData(profile: ProfileKind, since: Date?) async
   /// Import cookies (SigmaOS / other browsers) into a profile.
   func setCookies(_ cookies: [HTTPCookie], profile: ProfileKind) async -> Int
