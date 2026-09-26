@@ -123,7 +123,6 @@ struct LazySearchRow: View {
   }
 }
 
-
 /// Section header (body, `secondary 0.8`, h20 / top 12 / bottom 5).
 struct LazySearchSectionHeader: View {
   let title: String
