@@ -12,8 +12,12 @@ final class SelfTestSuites: E2ESuiteProvider {
       s.test("input: local NSEvent monitors see posted events (postEvent) — sendEvent bypasses them", requires: [.foreground]) { ctx in
         let w = try await ctx.testWindow("monitor")
         var seen: [NSEvent.EventType] = []
+        var mouseNumbers: [Int] = []
         let monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .leftMouseDragged]) { e in
-          if e.window === w { seen.append(e.type) }
+          if e.window === w {
+            seen.append(e.type)
+            if e.type != .keyDown { mouseNumbers.append(e.eventNumber) }
+          }
           return e
         }
         ctx.onCleanup { if let monitor { NSEvent.removeMonitor(monitor) } }
@@ -26,6 +30,8 @@ final class SelfTestSuites: E2ESuiteProvider {
         ctx.expect(seen.contains(.keyDown), "monitor saw posted keyDown", "\(seen)")
         ctx.expect(seen.contains(.leftMouseDown), "monitor saw posted leftMouseDown", "\(seen)")
         ctx.expect(seen.filter { $0 == .leftMouseDragged }.count >= 5, "monitor saw posted drag events", "\(seen.count)")
+        ctx.expect(Set(mouseNumbers).count == mouseNumbers.count && mouseNumbers == mouseNumbers.sorted(),
+                   "synthetic mouse events carry unique increasing eventNumbers (like hardware)", "\(mouseNumbers.prefix(5))")
         let before = seen.count
         await E2EInput.press("w", in: w, via: .send)
         await E2EInput.settle(0.1)

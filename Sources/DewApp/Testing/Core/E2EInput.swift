@@ -30,6 +30,11 @@ enum E2EInput {
 
   static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
+  /// Hardware mouse events carry increasing event numbers; code de-duplicating on `eventNumber` (e.g. a drag engine
+  /// ignoring a repeated mouse-up) would otherwise see every synthetic event as the same one.
+  private static var eventCounter = Int(Int32.max / 2) + Int.random(in: 0..<100_000)
+  static func nextEventNumber() -> Int { eventCounter += 1; return eventCounter }
+
   /// Lets the run loop drain posted events (a posted event is handled on the next run-loop pass).
   static func settle(_ seconds: TimeInterval = 0.016) async {
     try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
@@ -40,7 +45,7 @@ enum E2EInput {
   static func mouseEvent(_ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow, modifiers: NSEvent.ModifierFlags = [],
                          clickCount: Int = 1, pressure: Float = 1) -> NSEvent? {
     NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers, timestamp: now, windowNumber: window.windowNumber,
-                       context: nil, eventNumber: 0, clickCount: clickCount, pressure: pressure)
+                       context: nil, eventNumber: nextEventNumber(), clickCount: clickCount, pressure: pressure)
   }
 
   static func move(to point: NSPoint, in window: NSWindow, modifiers: NSEvent.ModifierFlags = [], via: Delivery? = nil) async {

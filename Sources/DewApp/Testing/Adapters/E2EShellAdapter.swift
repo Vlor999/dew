@@ -54,7 +54,7 @@ final class E2EShellAdapter: E2EShellDriving {
 
   func e2eReloadPersistedWorkspaces() async -> [E2EWorkspaceSnapshot]? {
     guard let app else { return nil }
-    app.session.flushSynchronously()
+    await app.session.waitForWrites()   // flush + wait for the write-behind actor
     guard let disk = try? SessionStore.loadLibrary(from: app.database) else { return nil }
     return Self.snapshots(disk)
   }
@@ -143,9 +143,11 @@ final class E2EShellAdapter: E2EShellDriving {
 
   // MARK: Geometry (window coordinates, y up)
 
+  /// SwiftUI `.global` frames are window top-left based (= DragController's topLeftPoint space) → AppKit window coords.
   private func windowRect(fromTopLeft f: CGRect) -> NSRect? {
-    guard let content = e2eMainWindow?.contentView else { return nil }
-    return content.convert(NSRect(x: f.minX, y: content.bounds.height - f.maxY, width: f.width, height: f.height), to: nil)
+    guard let window = e2eMainWindow, let content = window.contentView else { return nil }
+    let h = content.convert(content.bounds, to: nil).height
+    return NSRect(x: f.minX, y: h - f.maxY, width: f.width, height: f.height)
   }
 
   private func rowIndex(_ tabID: String) -> Int? {
@@ -164,6 +166,12 @@ final class E2EShellAdapter: E2EShellDriving {
   func e2eWorkspaceTileFrame(workspaceID: String) -> NSRect? {
     guard let app, let id = UUID(uuidString: workspaceID), let f = app.sidebar.dropFrames.workspaces[id] else { return nil }
     return windowRect(fromTopLeft: f)
+  }
+
+  func debugDropFrames() -> String {
+    guard let app, let content = e2eMainWindow?.contentView else { return "" }
+    let f = app.sidebar.dropFrames
+    return "content \(content.bounds.size) isFlipped=\(content.isFlipped) tiles(topLeft) \(f.workspaces.values.map { "\($0)" }) plus \(String(describing: f.newWorkspaceButton))"
   }
 
   func e2eSplitDropTargetFrame() -> NSRect? { app?.sidebar.dropFrames.splitScreen.flatMap(windowRect(fromTopLeft:)) }

@@ -143,6 +143,7 @@ final class E2ERunner {
     }
     let ctx = E2EContext(runner: self, suiteContext: suiteCtx, test: test.name)
     let ghostBefore = environment.ghostKeyEvents.count
+    let focusBefore = environment.focusLosses.count
     let signpost = e2eSignposter.beginInterval("test", id: e2eSignposter.makeSignpostID(), "\(suite.name, privacy: .public)/\(test.name, privacy: .public)")
     let outcome = await withTimeout(test.timeout, { try await test.body(ctx) })
     e2eSignposter.endInterval("test", signpost)
@@ -164,6 +165,12 @@ final class E2ERunner {
     case .threw(let e): status = .error; reason = "\(type(of: e)): \(e)"
     }
     if status == .failed && reason == nil { reason = ctx.assertions.first { !$0.passed }.map { $0.description + ($0.detail.map { " — \($0)" } ?? "") } }
+    // Results under a focus steal are unreliable (clicks activate instead of clicking, keys go elsewhere).
+    let losses = environment.focusLosses.dropFirst(focusBefore)
+    if (status == .failed || status == .error), let loss = losses.first, test.requirements.contains(.foreground) {
+      status = .envBlocked
+      reason = "app lost focus during the test (frontmost: \(loss.frontmost)); failure not attributable — \(reason ?? "")"
+    }
     if (status == .failed || status == .error), let w = ctx.guardWindow ?? NSApp.keyWindow {
       ctx.capture(w, "failure")
     }

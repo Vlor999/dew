@@ -8,13 +8,27 @@ final class E2EEnvironment {
   /// Windows created by the runner or the app shell (never considered Chromium "ghost" windows).
   private var knownWindows = Set<ObjectIdentifier>()
   private(set) var ghostKeyEvents: [(time: Date, className: String, title: String)] = []
+  /// Times the app stopped being active, with the app that took over (another agent's app, SecurityAgent, …).
+  private(set) var focusLosses: [(time: Date, frontmost: String)] = []
   private var observer: NSObjectProtocol?
+  private var resignObserver: NSObjectProtocol?
 
   init() {
     observer = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
       let window = note.object as? NSWindow
       guard let window else { return }
       MainActor.assumeIsolated { self?.windowBecameKey(window) }
+    }
+    resignObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.appResigned() }
+    }
+  }
+
+  private func appResigned() {
+    // The frontmost app is updated asynchronously; sample it shortly after.
+    let when = Date()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+      MainActor.assumeIsolated { self.focusLosses.append((when, self.frontmostAppDescription)) }
     }
   }
 
