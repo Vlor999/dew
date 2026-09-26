@@ -1,0 +1,193 @@
+import AppKit
+import DewCore
+import SwiftUI
+
+/// Developer tooling for visual verification without Screen Recording permission (UI track).
+///
+/// Launch flags (unknown flags are passed through by `LaunchOptions`):
+/// - `--ui-demo` seeds demo workspaces/tabs when the library is empty.
+/// - `--ui-demo-tabs=N` seeds N extra tabs (perf).
+/// - `--ui-scenario=a,b,…|all` runs scenarios, capturing the main window after each into
+///   `--ui-snapshot-dir=<dir>` (PNG via in-process `CGWindowListCreateImage`), then quits unless `--ui-stay`.
+@MainActor
+enum UIScenarios {
+  static func run(app: AppState, window: NSWindow, options: LaunchOptions) {
+    let flags = options.passthroughSwitches
+    if flags["ui-demo"] != nil || flags["ui-demo-tabs"] != nil {
+      DemoContent.seed(app: app, extraTabs: flags["ui-demo-tabs"].flatMap { $0 }.flatMap(Int.init) ?? 0)
+    }
+    guard let list = flags["ui-scenario"].flatMap({ $0 }) else { return }
+    let dir = URL(fileURLWithPath: (flags["ui-snapshot-dir"].flatMap { $0 } ?? "/tmp/dew-ui-snapshots") as String)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let names = list == "all" ? Scenario.allCases.map(\.rawValue) : list.split(separator: ",").map(String.init)
+    let stay = flags["ui-stay"] != nil
+    Task { @MainActor in
+      try? await Task.sleep(for: .milliseconds(900))
+      for name in names {
+        guard let scenario = Scenario(rawValue: name) else { continue }
+        await scenario.perform(app: app, window: window)
+        try? await Task.sleep(for: .milliseconds(700))
+        WindowSnapshot.write(window: window, to: dir.appendingPathComponent("\(name).png"))
+        await scenario.reset(app: app)
+        try? await Task.sleep(for: .milliseconds(300))
+      }
+      FileHandle.standardError.write("ui-scenarios done: \(dir.path)\n".data(using: .utf8)!)
+      if !stay { NSApp.terminate(nil) }
+    }
+  }
+
+  enum Scenario: String, CaseIterable {
+    case main, hover, split, floating, drag, error, popup, toast, find, newpage, dark, confirm, downloads, extensions, miniwindow
+
+    @MainActor
+    func perform(app: AppState, window: NSWindow) async {
+      let ws = app.currentWorkspace
+      switch self {
+      case .main:
+        if let t = ws?.primaryTabs.dropFirst(1).first { app.actions.goToTab(t) }
+      case .hover:
+        break
+      case .split:
+        if let side = ws?.secondaryTabs.first { app.actions.goToTab(side) }
+        app.effects.setSplitScreen(open: true)
+      case .floating:
+        app.layout.toggleLeftPanel(focusMode: false)
+      case .drag:
+        guard let ws, ws.primaryTabs.count > 3, let table = app.dragController.tabList?.table else { return }
+        let tab = ws.primaryTabs[1]
+        // Start the drag and move over the 4th main row without releasing (snapshot shows the projection).
+        app.dragController.beginTabDrag(tab)
+        if let rowIndex = app.dragController.tabList?.rows.firstIndex(where: { $0.tab === ws.primaryTabs[3] }) {
+          let rect = table.rect(ofRow: rowIndex)
+          let inWindow = table.convert(NSPoint(x: rect.midX + rect.width * 0.3, y: rect.maxY - 6), to: nil)
+          if let e = NSEvent.mouseEvent(with: .leftMouseDragged, location: inWindow, modifierFlags: [], timestamp: 0,
+                                        windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1) {
+            app.dragController.handleDragged(e)
+          }
+        }
+      case .error:
+        if let ws, let t = app.actions.createTab(in: ws, url: URL(string: "https://error.test/-105")!, switchToTab: true) {
+          app.runtime.ensureBrowser(for: t)
+        }
+      case .popup:
+        if let t = ws?.primaryTab, let b = app.runtime.browser(for: t) as? MockBrowserHandle {
+          b.simulateWindowOpen(url: URL(string: "https://accounts.example.com/signin"), disposition: .newPopup,
+                               features: PopupFeatures(width: 480, height: 560, isPopup: true))
+        }
+      case .toast:
+        if let t = ws?.primaryTabs.last { app.actions.removeTab(t) }
+      case .find:
+        if let t = app.focusedTab {
+          t.liveState.findQuery = "lorem"
+          t.liveState.isFinding = true
+          app.runtime.browser(for: t)?.find("lorem", forward: true, matchCase: false, findNext: false)
+        }
+      case .newpage:
+        app.newPage()
+      case .dark:
+        app.preferences.colorScheme = .dark
+        app.updatePalette()
+      case .confirm:
+        if let ws { app.actions.confirmClearWorkspace(ws) }
+      case .downloads:
+        (app.engine as? MockBrowserEngine)?.simulateDownload(filename: "Quarterly report.pdf", duration: .seconds(30))
+        app.rightPanel.sideViewType = .downloadManager
+        app.rightPanel.showing = true
+      case .extensions:
+        app.rightPanel.sideViewType = .extensions
+        app.rightPanel.showing = true
+      case .miniwindow:
+        if let t = ws?.primaryTabs.first { app.effects.openMiniWindows(for: [t]) }
+      }
+    }
+
+    @MainActor
+    func reset(app: AppState) async {
+      switch self {
+      case .split, .downloads, .extensions:
+        app.rightPanel.showing = false
+        app.rightPanel.sideViewType = .home
+      case .floating:
+        app.layout.toggleLeftPanel(focusMode: false)
+      case .drag:
+        app.dragController.finish()
+      case .popup, .confirm:
+        while app.modals.current != nil { app.modals.dismiss() }
+      case .dark:
+        app.preferences.colorScheme = .magic
+        app.updatePalette()
+      case .find:
+        app.focusedTab?.liveState.isFinding = false
+      case .miniwindow:
+        for t in app.effects.miniWindowTabs { app.effects.miniWindows.close(tabID: t.id) }
+      default:
+        break
+      }
+      app.refreshDisplayedTabs(immediately: true)
+    }
+  }
+}
+
+/// Demo data for screenshots / manual testing.
+@MainActor
+enum DemoContent {
+  static func seed(app: AppState, extraTabs: Int) {
+    let lib = app.library
+    let actions = app.actions
+    guard lib.allTabs.isEmpty else { return }
+    let home = lib.currentWorkspace ?? actions.ensureWorkspaceExists()
+    home.title = "Home"
+    home.icon = "🏠"
+    func add(_ ws: Workspace, _ url: String, title: String, parent: BrowserTab? = nil, side: Bool = false) -> BrowserTab {
+      let tab = CreateTabUseCase().execute(.init(workspace: ws, url: URL(string: url)!, title: title, displayInSideView: side, parent: parent,
+                                                 createLastTab: true))
+      return tab
+    }
+    let gh = add(home, "https://github.com/dewbrowser", title: "dewbrowser · GitHub")
+    _ = add(home, "https://github.com/dewbrowser/pulls", title: "Pull requests", parent: gh)
+    _ = add(home, "https://github.com/dewbrowser/issues", title: "Issues", parent: gh)
+    let news = add(home, "https://news.ycombinator.com", title: "Hacker News")
+    news.locked = true
+    news.lockedURL = news.url
+    _ = add(home, "https://www.figma.com/file/abc", title: "Figma – Dew Sidebar")
+    _ = add(home, "https://calendar.google.com", title: "Google Calendar")
+    _ = add(home, "https://www.youtube.com/watch?v=audio", title: "Lo-fi beats to code to")
+    _ = add(home, "https://linear.app/dewbrowser", title: "Linear – Cycle 42")
+    _ = add(home, "https://docs.swift.org", title: "Swift Documentation", side: true)
+    _ = add(home, "https://developer.apple.com/documentation/swiftui", title: "SwiftUI | Apple Developer", side: true)
+    for i in 0..<extraTabs {
+      _ = add(home, "https://example\(i % 37).com/page\(i)", title: "Example page \(i)")
+    }
+    let work = actions.createWorkspace(title: "Work", icon: "💼", goTo: false)
+    _ = add(work, "https://mail.google.com", title: "Inbox (3)")
+    _ = add(work, "https://notion.so/roadmap", title: "Roadmap")
+    let reading = actions.createWorkspace(title: "Reading", icon: "📚", goTo: false)
+    _ = add(reading, "https://arxiv.org/abs/1706.03762", title: "Attention Is All You Need")
+    _ = actions.createWorkspace(title: "Design", icon: "🎨", goTo: false)
+    actions.goToWorkspace(home)
+    actions.goToTab(gh)
+    app.refreshDisplayedTabs(immediately: true)
+  }
+}
+
+/// Captures our own window in-process (no Screen Recording permission needed for own windows).
+@MainActor
+enum WindowSnapshot {
+  private typealias CreateImage = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+
+  static func image(of window: NSWindow) -> CGImage? {
+    guard let handle = dlopen(nil, RTLD_NOW), let sym = dlsym(handle, "CGWindowListCreateImage") else { return nil }
+    let fn = unsafeBitCast(sym, to: CreateImage.self)
+    // kCGWindowListOptionIncludingWindow = 1 << 3, kCGWindowImageBoundsIgnoreFraming = 1 << 0, BestResolution = 1 << 3
+    return fn(.null, 1 << 3, UInt32(window.windowNumber), (1 << 0) | (1 << 3))?.takeRetainedValue()
+  }
+
+  @discardableResult
+  static func write(window: NSWindow, to url: URL) -> Bool {
+    window.displayIfNeeded()
+    guard let cg = image(of: window) else { return false }
+    let rep = NSBitmapImageRep(cgImage: cg)
+    guard let data = rep.representation(using: .png, properties: [:]) else { return false }
+    return (try? data.write(to: url)) != nil
+  }
+}

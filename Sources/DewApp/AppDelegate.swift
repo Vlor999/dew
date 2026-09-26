@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       app.dragController.window = controller.window
       controller.showAndRestoreFullScreen()
       NSApp.activate()
+      if let window = controller.window { UIScenarios.run(app: app, window: window, options: options) }
       for url in pendingURLs { open(url) }
       pendingURLs = []
     } catch {
