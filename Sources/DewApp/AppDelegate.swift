@@ -38,6 +38,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       controller.showAndRestoreFullScreen()
       NSApp.activate()
       if let window = controller.window { UIScenarios.run(app: app, window: window, options: options) }
+      if let path = options.passthroughSwitches["ui-import-legacy"].flatMap({ $0 }) {
+        LegacyImportFlow.run(app: app, storeURL: URL(fileURLWithPath: path))
+      }
       for url in pendingURLs { open(url) }
       pendingURLs = []
     } catch {
@@ -140,6 +143,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     app.rightPanel.sideViewType = .downloadManager
     app.rightPanel.showing = true
   }
+  @objc func importFromSigmaOS(_ sender: Any?) {
+    guard let app = appState else { return }
+    LegacyImportFlow.run(app: app)
+  }
   @objc func showExtensions(_ sender: Any?) {
     guard let app = appState else { return }
     app.rightPanel.sideViewType = .extensions
@@ -176,6 +183,8 @@ enum MainMenuBuilder {
     item(file, "New Workspace", #selector(AppDelegate.newWorkspace(_:)), "n", target: target)
     file.addItem(.separator())
     item(file, "Close Page", #selector(AppDelegate.closePage(_:)), "w", target: target)
+    file.addItem(.separator())
+    item(file, "Import from SigmaOS…", #selector(AppDelegate.importFromSigmaOS(_:)), "", target: target)
     fileItem.submenu = file
     main.addItem(fileItem)
 
