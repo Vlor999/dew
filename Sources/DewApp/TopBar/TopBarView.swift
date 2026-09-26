@@ -1,23 +1,495 @@
+import AppKit
 import DewCore
 import SwiftUI
 
-/// Top bar: custom traffic lights, sidebar toggle, clean-up, Lazy Search, back/forward, title pill,
-/// focus/DewAgent/downloads/split buttons. STUB.
+/// Top bar: 48 pt (10 top,
+/// 30 row, 8 bottom). Left segment = sidebar width when the sidebar is visible (stoplights, sidebar toggle, clean-up,
+/// Lazy Search), then back/forward, the title pill, and the right cluster (focus mode, Dew Agent, downloads, split screen).
 struct TopBarView: View {
   let geometry: ShellGeometry
+  @Environment(AppState.self) private var app
+
+  var body: some View {
+    HStack(spacing: 0) {
+      TopBarLeftSegment(width: geometry.topBarLeftSegmentWidth)
+      TopBarMainSegment()
+        .padding(.trailing, 15)
+        .padding(.top, 10)
+        .padding(.bottom, Metrics.appMargin)
+        .background(chrome)
+    }
+    .frame(maxWidth: .infinity)
+    .allowsHitTesting(app.layout.currentShowTopBar || geometry.input.sidebarVisible)
+  }
+
+  private var chrome: some View {
+    TopBarWindowChrome(onHover: { _ in }, alwaysShowTopBar: !app.preferences.enableAutoHideTopBar,
+                       setAlwaysShowTopBar: { on in
+                         app.preferences.enableAutoHideTopBar = !on
+                         app.layout.autoHideTopBar = !on
+                       })
+  }
+}
+
+/// Left segment: stoplights (hidden in full screen), `sidebar.left`, clean-up (tornado), Lazy Search.
+struct TopBarLeftSegment: View {
+  let width: CGFloat?
+  @Environment(AppState.self) private var app
+  @Environment(Palette.self) private var palette
+  @State private var hoveringCleanUp = false
+
+  private var sidebarVisible: Bool { width != nil }
+
+  var body: some View {
+    HStack(spacing: 10) {
+      if !app.isFullScreen {
+        TrafficLightsView().padding(.trailing, 5)
+      }
+      Button {
+        withAnimation(.fastSnap) { app.layout.toggleLeftPanel(focusMode: app.focus.focusMode) }
+      } label: {
+        Image(systemName: "sidebar.left")
+      }
+      .buttonStyle(TopBarButtonStyle())
+      .topBarToolTip([TopBarToolTip(sidebarToggleTitle, shortcut: TopBarShortcut.toggleLeftPanel)])
+      .accessibilityIdentifier("topbar.sidebarToggle")
+      if sidebarVisible { Spacer(minLength: 0) }
+      HStack(spacing: 5) {
+        if let ws = app.currentWorkspace, sidebarVisible, ws.tabs.contains(where: { !$0.locked }) {
+          cleanUpButton(ws)
+        }
+        Button { app.openCommandBar?(CommandBarRequest(mode: .search)) } label: {
+          Image(systemName: "magnifyingglass")
+        }
+        .buttonStyle(TopBarButtonStyle())
+        .topBarToolTip([TopBarToolTip("Lazy Search", shortcut: TopBarShortcut.lazySearch)])
+        .accessibilityIdentifier("topbar.lazySearch")
+      }
+    }
+    .padding(.leading, 15)
+    .padding(.trailing, Metrics.appMargin)
+    .padding(.top, 10)
+    .padding(.bottom, Metrics.appMargin)
+    .frame(width: width, height: Metrics.topBarHeight, alignment: .leading)
+    .background(TopBarWindowChrome(onHover: { inside in
+      app.layout.hoveringLeftPanel = inside
+      if app.layout.leftPanelFloatingEnabled && inside && !app.layout.showLeftPanel { withAnimation(.fastSnap) { app.layout.showLeftPanel = true } }
+    }, alwaysShowTopBar: !app.preferences.enableAutoHideTopBar, setAlwaysShowTopBar: { on in
+      app.preferences.enableAutoHideTopBar = !on
+      app.layout.autoHideTopBar = !on
+    }))
+  }
+
+  private var sidebarToggleTitle: String {
+    let layout = app.layout
+    if layout.showLeftPanel { return !app.focus.focusMode && layout.leftPanelFloatingEnabled ? "Lock left panel" : "Hide left panel" }
+    return "Show left panel"
+  }
+
+  private func cleanUpButton(_ ws: Workspace) -> some View {
+    Button { app.actions.confirmClearWorkspace(ws) } label: {
+      HStack(spacing: 6) {
+        if hoveringCleanUp {
+          Text("clean up")
+            .font(.body)
+            .fontWeight(.medium)
+            .kerning(-0.2)
+            .lineLimit(1)
+            .foregroundColor(.mildDanger)
+        }
+        Image(systemName: "tornado")
+          .font(.system(size: 16))
+          .scaleEffect(hoveringCleanUp ? 1.05 : 1)
+          .foregroundColor(hoveringCleanUp ? .mildDanger : .secondary)
+      }
+      .padding(.leading, 2)
+      .padding(6)
+      .background(Color.mildDanger.opacity(hoveringCleanUp ? 0.1 : 0))
+      .smoothCornerRadius(6)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { inside in
+      hoveringCleanUp = inside && !app.sidebar.isDragging
+      app.sidebar.hoveringCleanUp = hoveringCleanUp
+    }
+    .animationWrapper(.easeInOut(duration: 0.2), value: hoveringCleanUp)
+    .accessibilityIdentifier("topbar.cleanUp")
+  }
+}
+
+/// Back/forward + title pill + right cluster (`TopBar.swift`).
+struct TopBarMainSegment: View {
   @Environment(AppState.self) private var app
   @Environment(Palette.self) private var palette
 
   var body: some View {
-    HStack(spacing: 10) {
-      TrafficLightsView().padding(.leading, 15)
-      Spacer()
-      Text(app.focusedTab?.titleForTabRow ?? "").font(.body.weight(.medium))
-      Spacer()
+    let tab = app.focusedTab
+    HStack(spacing: 30) {
+      if let tab {
+        HStack(spacing: 10) {
+          BackForwardButtons(tab: tab)
+          TitleBarPill(tab: tab)
+        }
+      } else {
+        Spacer()
+      }
+      HStack {
+        HStack(spacing: 0) {
+          Button {
+            let toast = app.focus.toggleFocusMode()
+            app.toasts.post(toast)
+          } label: {
+            Image(systemName: app.focus.focusMode ? "target" : "circle.circle")
+          }
+          .buttonStyle(TopBarButtonStyle())
+          .topBarToolTip([TopBarToolTip("\(app.focus.focusMode ? "Leave" : "Enter") focus mode", shortcut: app.focus.focusMode ? ["command", "escape"] : TopBarShortcut.focusMode)])
+          .accessibilityIdentifier("topbar.focusMode")
+          Button {} label: {
+            DewImage.symbol(.dewAgent).foregroundColor(.secondary)
+          }
+          .buttonStyle(TopBarButtonStyle())
+          .topBarToolTip([TopBarToolTip("Ask Dew", shortcut: TopBarShortcut.toggleAssistant)])
+          .disabled(true)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 0) {
+          if app.downloads.hasDownloads {
+            DownloadsGlyph()
+            Divider().padding(.vertical, 5).opacity(0.5)
+          }
+          Button {
+            withAnimation(.fastSnap) {
+              if !app.rightPanel.showing, app.currentWorkspace?.secondaryTab != nil { app.rightPanel.sideViewType = .sideWebView }
+              app.rightPanel.showing.toggle()
+            }
+            app.refreshDisplayedTabs()
+          } label: {
+            Image(systemName: "sidebar.right")
+          }
+          .buttonStyle(TopBarButtonStyle())
+          .disabled(app.currentWorkspace == nil)
+          .topBarToolTip([TopBarToolTip("\(app.rightPanel.showing ? "Close" : "Open") split screen", shortcut: TopBarShortcut.toggleRightPanel)])
+          .accessibilityIdentifier("topbar.splitScreen")
+        }
+        .fixedSize(horizontal: false, vertical: true)
+      }
     }
-    .frame(height: 30)
-    .padding(.top, 10)
-    .padding(.bottom, 8)
+    .frame(height: Metrics.topBarRowHeight)
+    .animationWrapper(.interactiveSpring(), value: tab?.liveState.canGoBack == true)
   }
 }
 
+/// Back / forward (only when available; "back" also returns to the opener of a page opened from another page),
+/// click navigates, holding 0.5 s opens the history menu (`RecentTabHistoryMenu`).
+struct BackForwardButtons: View {
+  let tab: BrowserTab
+  @Environment(AppState.self) private var app
+  @State private var hoverBack = false
+  @State private var hoverForward = false
+
+  var body: some View {
+    let side = tab.workspace?.liveState.focusedOn == .secondary
+    let canBack = app.runtime.canGoBack(tab)
+    let canForward = tab.liveState.canGoForward
+    if canBack || canForward {
+      HStack(spacing: 0) {
+        if canBack {
+          Image(systemName: "chevron.left")
+            .modifier(TopBarGlyph(hovering: hoverBack))
+            .overlay(TopBarHistoryButtonSurface(onHover: { hoverBack = $0 }, onClick: { app.runtime.goBack(tab) },
+                                                onLongPress: { view, event in HistoryMenu.show(tab: tab, forward: false, app: app, in: view, event: event) }))
+            .topBarToolTip([TopBarToolTip(side ? "Go back in side" : "Go back", shortcut: side ? TopBarShortcut.goBackInSide : TopBarShortcut.goBack)],
+                           reversed: side, externalHover: hoverBack)
+            .transition(.scale.combined(with: .opacity))
+            .accessibilityIdentifier("topbar.back")
+        }
+        if canForward {
+          Image(systemName: "chevron.left")
+            .rotationEffect(.degrees(180))
+            .modifier(TopBarGlyph(hovering: hoverForward))
+            .overlay(TopBarHistoryButtonSurface(onHover: { hoverForward = $0 }, onClick: { app.runtime.goForward(tab) },
+                                                onLongPress: { view, event in HistoryMenu.show(tab: tab, forward: true, app: app, in: view, event: event) }))
+            .topBarToolTip([TopBarToolTip(side ? "Go forward in side" : "Go forward", shortcut: side ? TopBarShortcut.goForwardInSide : TopBarShortcut.goForward)],
+                           reversed: side, externalHover: hoverForward)
+            .transition(.scale.combined(with: .opacity))
+            .accessibilityIdentifier("topbar.forward")
+        }
+      }
+      .frame(height: 30)
+    }
+  }
+}
+
+/// The TopBarButtonStyle look for glyphs whose clicks are handled by an AppKit overlay.
+struct TopBarGlyph: ViewModifier {
+  let hovering: Bool
+  func body(content: Content) -> some View {
+    content
+      .font(.system(size: Metrics.topBarSymbolSize))
+      .frame(maxWidth: Metrics.topBarButtonMaxWidth, maxHeight: Metrics.topBarButtonHeight)
+      .frame(minWidth: 28)
+      .foregroundColor(.secondary)
+      .scaleEffect(hovering ? 1.2 : 1)
+      .animation(.interactiveSpring(), value: hovering)
+      .contentShape(Rectangle())
+  }
+}
+
+@MainActor
+enum HistoryMenu {
+  static func show(tab: BrowserTab, forward: Bool, app: AppState, in view: NSView, event: NSEvent) {
+    guard let browser = app.runtime.browser(for: tab) else { return }
+    Task { @MainActor in
+      let entries = await browser.navigationHistory()
+      let list = forward ? Array(entries.filter { $0.offset > 0 }.prefix(6)) : Array(entries.filter { $0.offset < 0 }.suffix(6).reversed())
+      guard !list.isEmpty else { return }
+      let menu = NSMenu()
+      let target = HistoryMenuTarget(browser: browser)
+      for entry in list {
+        let title = entry.title.isEmpty ? (entry.url?.absoluteString ?? "") : entry.title
+        let item = NSMenuItem(title: middleTruncated(title, 45), action: #selector(HistoryMenuTarget.go(_:)), keyEquivalent: "")
+        item.target = target
+        item.tag = entry.offset
+        item.image = NSImage(systemSymbolName: "rectangle.inset.fill", accessibilityDescription: nil)
+        item.representedObject = target
+        menu.addItem(item)
+      }
+      menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.maxY + 4), in: view)
+    }
+  }
+
+  static func middleTruncated(_ s: String, _ max: Int) -> String {
+    guard s.count > max else { return s }
+    let head = s.prefix(max / 2 - 1), tail = s.suffix(max / 2 - 1)
+    return "\(head)…\(tail)"
+  }
+}
+
+@MainActor
+final class HistoryMenuTarget: NSObject {
+  let browser: any BrowserHandle
+  init(browser: any BrowserHandle) { self.browser = browser }
+  @objc func go(_ sender: NSMenuItem) { browser.goToHistoryOffset(sender.tag) }
+}
+
+/// Title bar pill (`TitleBar.swift`): 30 pt, palette.titleBar (@50 % hovered, ×0.6 over the wallpaper), clip r5 +
+/// panelOverlay; centre: [workspace breadcrumb when the sidebar floats] + favicon + title (or URL mode); icon buttons
+/// (24 pt, body bold, secondary@50 % → accent@80 %): reload/stop (hover only), PiP (video), copy link; focus
+/// indicator; click → command bar "edit link".
+struct TitleBarPill: View {
+  let tab: BrowserTab
+  @Environment(AppState.self) private var app
+  @Environment(Palette.self) private var palette
+  @State private var hoveringButtons = false
+  @State private var hoveringTitle: HoverZone?
+
+  enum HoverZone { case left, center, right }
+  private let iconWidth: CGFloat = 24
+
+  private var side: Bool { tab.workspace?.liveState.focusedOn == .secondary }
+  private var rightButtons: [TitleButton] {
+    var b: [TitleButton] = []
+    if hoveringButtons { b.append(.reload) }
+    if tab.liveState.hasVideo { b.append(.pip) }
+    b.append(.copyLink)
+    return b
+  }
+
+  enum TitleButton: Hashable { case reload, pip, copyLink }
+
+  var body: some View {
+    ZStack {
+      HStack(spacing: 5) {
+        Spacer(minLength: CGFloat(1 + (showFocusIndicator ? 1 : 0)) * iconWidth)
+        HStack(spacing: 5) {
+          if app.layout.leftPanelFloatingEnabled, let ws = tab.workspace {
+            Button { withAnimation(.fastSnap) { app.layout.showLeftPanel = true } } label: {
+              HStack(spacing: 4) {
+                SidebarIconView(icon: ws.workspaceIcon, font: .body.weight(.medium), size: 16, ignoreSizeForIcons: true)
+                  .smoothCornerRadius(4)
+                Text(ws.title ?? "").font(.system(.body).weight(.medium)).lineLimit(1)
+                Text("/").font(.system(size: 15, weight: .medium)).padding(.horizontal, 1)
+              }
+              .foregroundColor(.primary.opacity(hoveringTitle != nil ? 0.7 : 0.5))
+            }
+            .buttonStyle(.plain)
+            .frame(height: 30)
+          }
+          HStack(spacing: 4) {
+            TabFaviconView(tab: tab)
+            if !app.preferences.showURLInTitleBar, let title = tab.userFacingTitle {
+              Text(title)
+                .lineLimit(1)
+                .font(.system(.body).weight(.medium))
+                .foregroundColor(.primary.opacity(hoveringTitle != nil ? 1 : 0.8))
+            } else {
+              URLTitle(url: tab.url, hovering: hoveringTitle == .center)
+            }
+          }
+        }
+        .opacity(0.8)
+        Spacer(minLength: CGFloat(rightButtons.count) * iconWidth)
+      }
+      .frame(height: 30)
+      .background(palette.titleBar.opacity((hoveringTitle != nil ? 0.5 : 1) * (tab.isNewPage ? 0.6 : 1)))
+      .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+      .panelOverlay(showOverlay: true)
+      HStack(alignment: .top, spacing: 0) {
+        Color.clear.frame(width: 5).contentShape(Rectangle()).onHover { hoveringTitle = $0 ? .left : nil }
+        if showFocusIndicator {
+          Image(systemName: tab.liveState.isEditableFocused ? "text.cursor" : (side ? "rectangle.righthalf.inset.fill" : "rectangle.lefthalf.inset.fill"))
+            .foregroundColor(side ? palette.accentAlt : palette.accent)
+            .font(.system(size: 15, weight: .semibold))
+            .frame(width: iconWidth, height: 30)
+            .help(tab.liveState.isEditableFocused ? "Currently typing" : "Currently focused")
+        }
+        Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
+          .onHover { hoveringTitle = $0 ? .center : nil }
+          .onTapGesture { app.openCommandBar?(CommandBarRequest(mode: .editURL(tabID: tab.id))) }
+        ForEach(rightButtons, id: \.self) { button in
+          iconButton(button)
+        }
+        Color.clear.frame(width: 5).contentShape(Rectangle()).onHover { hoveringTitle = $0 ? .right : nil }
+      }
+      .layoutPriority(-1)
+    }
+    .onHover { hoveringButtons = $0 }
+    .topBarToolTip([TopBarToolTip(side ? "Replace current page in side" : "Replace current page", icon: "magnifyingglass",
+                                  shortcut: side ? ["shift", "option", "space"] : TopBarShortcut.editMainPageLink)],
+                   reversed: side, showWhen: hoveringTitle != nil)
+    .animationWrapper(app.preferences.showURLInTitleBar ? .slowSmooth : .fastSnap, value: hoveringTitle)
+    .contextMenu {
+      Button("Copy link" + (side ? " (side)" : "")) { copyLink() }
+      Button("Edit link" + (side ? " (side)" : "")) { app.openCommandBar?(CommandBarRequest(mode: .editURL(tabID: tab.id))) }
+      Divider()
+      Button("Settings for \(tab.url?.host() ?? "this website")…") {}.disabled(true)
+      Divider()
+      Menu("Preferences") {
+        Toggle("Always show top bar", isOn: Binding(get: { !app.preferences.enableAutoHideTopBar }, set: {
+          app.preferences.enableAutoHideTopBar = !$0
+          app.layout.autoHideTopBar = !$0
+        }))
+        Toggle("Show website address", isOn: Binding(get: { app.preferences.showURLInTitleBar }, set: { app.preferences.showURLInTitleBar = $0 }))
+      }
+    }
+    .environment(\.colorScheme, palette.titleBarColorScheme ?? palette.preferredColorScheme ?? .light)
+    .accessibilityIdentifier("topbar.titleBar")
+  }
+
+  private var showFocusIndicator: Bool {
+    guard let ws = tab.workspace, ws.liveState.focusedOn != .app else { return false }
+    return app.splitScreenShowsSideTab || tab.liveState.isEditableFocused
+  }
+
+  private func iconButton(_ button: TitleButton) -> some View {
+    let info: (icon: String, tip: TopBarToolTip, action: () -> Void) = {
+      switch button {
+      case .reload:
+        let loading = tab.liveState.isLoading
+        return (loading ? "xmark" : "arrow.clockwise",
+                TopBarToolTip(loading ? "Stop loading" : "Reload page", shortcut: TopBarShortcut.reloadPage),
+                { loading ? app.runtime.stop(tab) : app.runtime.reload(tab) })
+      case .pip:
+        return (tab.liveState.isInPictureInPicture ? "pip.exit" : "pip.enter",
+                TopBarToolTip("Toggle Picture-in-Picture", shortcut: side ? TopBarShortcut.togglePipSidePage : TopBarShortcut.togglePipMainPage),
+                { app.runtime.browser(for: tab)?.togglePictureInPicture() })
+      case .copyLink:
+        return ("link", TopBarToolTip(side ? "Copy side page link" : "Copy link", shortcut: side ? TopBarShortcut.copyLinkSidePage : TopBarShortcut.copyLinkMainPage),
+                { copyLink() })
+      }
+    }()
+    return TitleBarIconButton(icon: info.icon, accent: side ? palette.accentAlt : palette.accent, highlighted: button == .pip && tab.liveState.isInPictureInPicture,
+                              action: info.action)
+      .frame(width: iconWidth, height: 30)
+      .topBarToolTip([info.tip], reversed: side)
+      .transition(.opacity)
+  }
+
+  private func copyLink() {
+    guard let url = tab.url else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(url.absoluteString, forType: .string)
+    app.toasts.post(Toast(title: "Copied link", text: url.host() ?? url.absoluteString, icon: "link", iconColorRole: side ? .accentAlt : .accent))
+  }
+}
+
+private struct TitleBarIconButton: View {
+  let icon: String
+  let accent: Color
+  var highlighted = false
+  let action: () -> Void
+  @State private var hovering = false
+
+  var body: some View {
+    Button(action: action) {
+      Image(systemName: icon)
+        .font(.body.bold())
+        .foregroundColor(hovering || highlighted ? accent.opacity(0.8) : Color.secondary.opacity(0.5))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hovering = $0 }
+  }
+}
+
+/// URL mode ("Show website address", `TitleBar.urlTitleBar`): authority emphasised, scheme hidden unless hovering,
+/// path at 60 %, query/fragment at 62.5 % of that.
+private struct URLTitle: View {
+  let url: URL?
+  let hovering: Bool
+
+  var body: some View {
+    if let url, let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+      HStack(spacing: 0) {
+        if hovering, let scheme = comps.scheme { Text("\(scheme)://").foregroundColor(.primary.opacity(0.6)) }
+        Text(comps.host ?? "").fontWeight(.medium).foregroundColor(.primary.opacity(0.8))
+        if !comps.path.isEmpty && comps.path != "/" {
+          Text(comps.path).foregroundColor(.primary.opacity(0.6)).truncationMode(.middle)
+        }
+        if let q = comps.query { Text("?\(q)").foregroundColor(.primary.opacity(0.6 * 0.625)) }
+        if let f = comps.fragment { Text("#\(f)").foregroundColor(.primary.opacity(0.6 * 0.625)) }
+      }
+      .lineLimit(1)
+      .font(.body)
+    } else {
+      Text(url?.absoluteString ?? "").lineLimit(1)
+    }
+  }
+}
+
+/// Downloads glyph (`DownloadProgressBar.swift`): arrow.down.circle with a 25×2 progress bar (track gray, fill accent)
+/// while downloads run; toggles the Downloads side view.
+struct DownloadsGlyph: View {
+  @Environment(AppState.self) private var app
+  @Environment(Palette.self) private var palette
+
+  var body: some View {
+    let showingDownloads = app.rightPanel.showing && app.rightPanel.sideViewType == .downloadManager
+    Button {
+      withAnimation(.fastSnap) {
+        if showingDownloads {
+          app.rightPanel.showing = false
+        } else {
+          app.rightPanel.sideViewType = .downloadManager
+          app.rightPanel.showing = true
+        }
+      }
+      app.refreshDisplayedTabs()
+    } label: {
+      VStack(spacing: 2) {
+        Image(systemName: showingDownloads && app.currentWorkspace?.secondaryTabs.isEmpty == false ? "globe" : "arrow.down.circle")
+        if let progress = app.downloads.aggregateProgress {
+          ZStack(alignment: .leading) {
+            Capsule().fill(Color.gray.opacity(0.4)).frame(width: 25, height: 2)
+            Capsule().fill(palette.accent).frame(width: 25 * progress, height: 2)
+          }
+        }
+      }
+    }
+    .buttonStyle(TopBarButtonStyle())
+    .topBarToolTip([TopBarToolTip(showingDownloads ? "Hide downloads" : "Show downloads")])
+    .accessibilityIdentifier("topbar.downloads")
+  }
+}
