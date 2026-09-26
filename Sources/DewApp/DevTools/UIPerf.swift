@@ -1,0 +1,153 @@
+import AppKit
+import DewCore
+import SwiftUI
+
+/// UI-track performance + drag-correctness harness (`--ui-perf=<out.json>`, use with `--ui-demo-tabs=490`).
+///
+/// Measures on the main thread, through the real code paths:
+/// - `rowsBuild`: `SidebarRowsBuilder` over the current workspace (no drag / with a drag session),
+/// - `dragFrame`: one synthetic `leftMouseDragged` through `DragController` + the resulting row rebuild/animation +
+///   layout + display, over 200 rows (the table is scrolled along, like a wheel scroll during a drag),
+/// - `scrollStep`: one 40 pt scroll step + layout + display across the whole list,
+/// - `tabSwitch`: `BrowserActions.goToTab` + immediate display refresh + engine activation,
+/// and verifies drag outcomes (reorder + indent) driven by synthetic events.
+@MainActor
+enum UIPerf {
+  static func run(app: AppState, window: NSWindow, out: URL) async {
+    var report: [String: Any] = [:]
+    guard let ws = app.currentWorkspace, let tabList = app.dragController.tabList, let table = tabList.table else {
+      write(["error": "no workspace/table"], to: out); return
+    }
+    report["tabCount"] = ws.tabs.count
+    report["parents"] = ws.tabs.filter { !$0.childTabs.isEmpty }.count
+    report["rows"] = tabList.rows.count
+    report["build"] = "Debug"
+
+    // 1. Row build
+    var build: [Double] = []
+    for _ in 0..<60 {
+      let t = CACurrentMediaTime()
+      _ = SidebarRowsBuilder.rows(for: ws, drag: nil)
+      build.append((CACurrentMediaTime() - t) * 1000)
+    }
+    report["rowsBuildMs"] = stats(build)
+
+    // 2. Drag frames over 200 rows
+    let dragged = ws.primaryTabs[min(3, ws.primaryTabs.count - 1)]
+    app.dragController.recordTimings = true
+    tabList.recordTimings = true
+    tabList.resetTimings()
+    app.dragController.beginTabDrag(dragged)
+    var frames: [Double] = []
+    var handles: [Double] = []
+    let targets = Array(ws.primaryTabs.filter { $0 !== dragged && !$0.isSubTab }.prefix(200))
+    for (i, target) in targets.enumerated() {
+      guard let rowIndex = tabList.rows.firstIndex(where: { $0.tab === target }) else { continue }
+      table.scrollRowToVisible(rowIndex)
+      let rect = table.rect(ofRow: rowIndex)
+      let local = NSPoint(x: rect.minX + rect.width * (i % 2 == 0 ? 0.3 : 0.7), y: rect.minY + rect.height * 0.75)
+      let inWindow = table.convert(local, to: nil)
+      guard let e = NSEvent.mouseEvent(with: .leftMouseDragged, location: inWindow, modifierFlags: [], timestamp: 0,
+                                       windowNumber: window.windowNumber, context: nil, eventNumber: i + 10, clickCount: 1, pressure: 1) else { continue }
+      let t = CACurrentMediaTime()
+      let h = CACurrentMediaTime()
+      app.dragController.handleDragged(e)
+      handles.append((CACurrentMediaTime() - h) * 1000)
+      tabList.flushPendingRebuild()
+      window.contentView?.layoutSubtreeIfNeeded()
+      window.displayIfNeeded()
+      frames.append((CACurrentMediaTime() - t) * 1000)
+      if i % 20 == 0 { try? await Task.sleep(for: .milliseconds(1)) }
+    }
+    app.dragController.finish()
+    report["dragEventHandleMs"] = stats(handles)
+    report["dragFrameMs"] = stats(frames)
+    report["dragRowRebuildMs"] = stats(tabList.rebuildDurations)
+    app.dragController.recordTimings = false
+    tabList.recordTimings = false
+
+    // 3. Scroll steps
+    var scroll: [Double] = []
+    if let clip = table.enclosingScrollView?.contentView {
+      let maxY = max(0, table.bounds.height - clip.bounds.height)
+      var y: CGFloat = 0
+      while y <= maxY {
+        let t = CACurrentMediaTime()
+        clip.scroll(to: NSPoint(x: 0, y: y))
+        table.enclosingScrollView?.reflectScrolledClipView(clip)
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        scroll.append((CACurrentMediaTime() - t) * 1000)
+        y += 40
+      }
+      clip.scroll(to: .zero)
+    }
+    report["scrollStepMs"] = stats(scroll)
+
+    // 4. Tab switch
+    var switches: [Double] = []
+    let candidates = Array(ws.primaryTabs.prefix(40))
+    for tab in candidates + candidates.reversed() {
+      let t = CACurrentMediaTime()
+      app.actions.goToTab(tab)
+      app.refreshDisplayedTabs(immediately: true)
+      window.contentView?.layoutSubtreeIfNeeded()
+      window.displayIfNeeded()
+      switches.append((CACurrentMediaTime() - t) * 1000)
+    }
+    report["tabSwitchMs"] = stats(switches)
+    report["loadedBrowsers"] = app.runtime.loadedTabCount
+
+    // 5. Drag correctness via synthetic events (real engine path)
+    report["dragCorrectness"] = await dragCorrectness(app: app, window: window)
+
+    write(report, to: out)
+  }
+
+  /// Drags page #2 below page #5 at top level, then indents page #6 under the row above; checks the model.
+  static func dragCorrectness(app: AppState, window: NSWindow) async -> [String: Any] {
+    guard let ws = app.currentWorkspace, let tabList = app.dragController.tabList, let table = tabList.table else { return ["ok": false] }
+    let tops = ws.primaryTabs.filter { !$0.isSubTab }
+    guard tops.count > 6 else { return ["ok": false, "reason": "not enough tabs"] }
+    let a = tops[1], target = tops[4]
+    func point(for tab: BrowserTab, fx: CGFloat, fy: CGFloat) -> CGPoint? {
+      guard let i = tabList.rows.firstIndex(where: { $0.tab === tab }), let content = window.contentView else { return nil }
+      table.scrollRowToVisible(i)
+      let r = table.rect(ofRow: i)
+      let w = table.convert(NSPoint(x: r.minX + r.width * fx, y: r.minY + r.height * fy), to: nil)
+      return CGPoint(x: w.x, y: content.bounds.height - w.y)
+    }
+    var result: [String: Any] = [:]
+    // Reorder: below `target`, top level.
+    if let p = point(for: target, fx: 0.2, fy: 0.8) {
+      app.dragController.simulateDrag(tab: a, path: [p, p])
+      let tops2 = ws.primaryTabs.filter { !$0.isSubTab }
+      let ia = tops2.firstIndex(of: a) ?? -1, it = tops2.firstIndex(of: target) ?? -1
+      result["reorderBelowTarget"] = ia == it + 1 && a.parent == nil
+    }
+    try? await Task.sleep(for: .milliseconds(50))
+    // Indent: drop tops[6] "above tops[6+1]" at x > 55 % → becomes a child of the row above the gap.
+    let tops3 = ws.primaryTabs.filter { !$0.isSubTab }
+    if tops3.count > 7 {
+      let mover = tops3[7], over = tops3[6]
+      if let p = point(for: over, fx: 0.9, fy: 0.8) {
+        app.dragController.simulateDrag(tab: mover, path: [p, p])
+        result["indentUnderRowAbove"] = mover.parent === (over.parent ?? over)
+      }
+    }
+    result["ok"] = (result["reorderBelowTarget"] as? Bool ?? false) && (result["indentUnderRowAbove"] as? Bool ?? false)
+    return result
+  }
+
+  static func stats(_ values: [Double]) -> [String: Double] {
+    guard !values.isEmpty else { return ["count": 0] }
+    let s = values.sorted()
+    func pct(_ p: Double) -> Double { s[min(s.count - 1, Int(Double(s.count - 1) * p))] }
+    return ["count": Double(s.count), "p50": pct(0.5), "p95": pct(0.95), "max": s.last!, "mean": s.reduce(0, +) / Double(s.count)]
+  }
+
+  static func write(_ report: [String: Any], to url: URL) {
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: url) }
+  }
+}

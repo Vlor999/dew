@@ -16,6 +16,15 @@ enum UIScenarios {
     if flags["ui-demo"] != nil || flags["ui-demo-tabs"] != nil {
       DemoContent.seed(app: app, extraTabs: flags["ui-demo-tabs"].flatMap { $0 }.flatMap(Int.init) ?? 0)
     }
+    if let perfOut = flags["ui-perf"].flatMap({ $0 }) {
+      Task { @MainActor in
+        try? await Task.sleep(for: .milliseconds(1500))
+        await UIPerf.run(app: app, window: window, out: URL(fileURLWithPath: perfOut))
+        FileHandle.standardError.write("ui-perf done: \(perfOut)\n".data(using: .utf8)!)
+        if flags["ui-stay"] == nil { NSApp.terminate(nil) }
+      }
+      return
+    }
     guard let list = flags["ui-scenario"].flatMap({ $0 }) else { return }
     let dir = URL(fileURLWithPath: (flags["ui-snapshot-dir"].flatMap { $0 } ?? "/tmp/dew-ui-snapshots") as String)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -157,8 +166,12 @@ enum DemoContent {
     _ = add(home, "https://linear.app/dewbrowser", title: "Linear – Cycle 42")
     _ = add(home, "https://docs.swift.org", title: "Swift Documentation", side: true)
     _ = add(home, "https://developer.apple.com/documentation/swiftui", title: "SwiftUI | Apple Developer", side: true)
+    // Perf fixture: every 5th extra tab is a parent of the next 4 (500 tabs ⇒ 100 parents).
+    var lastParent: BrowserTab?
     for i in 0..<extraTabs {
-      _ = add(home, "https://example\(i % 37).com/page\(i)", title: "Example page \(i)")
+      let isParent = i % 5 == 0
+      let t = add(home, "https://example\(i % 37).com/page\(i)", title: "Example page \(i)", parent: isParent ? nil : lastParent)
+      if isParent { lastParent = t }
     }
     let work = actions.createWorkspace(title: "Work", icon: "💼", goTo: false)
     _ = add(work, "https://mail.google.com", title: "Inbox (3)")

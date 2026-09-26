@@ -73,6 +73,10 @@ final class TabListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
   private var generation = 0
   private var rebuildScheduled = false
   private let signposter = OSSignposter(subsystem: "com.dewbrowser.macos", category: "sidebar")
+  /// Perf instrumentation: durations (ms) of row rebuild+apply passes.
+  var recordTimings = false
+  private(set) var rebuildDurations: [Double] = []
+  func resetTimings() { rebuildDurations = [] }
 
   init(app: AppState, palette: Palette) {
     self.app = app
@@ -96,6 +100,8 @@ final class TabListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
 
   private func rebuild(animated: Bool) {
     guard let workspace else { return }
+    let t0 = recordTimings ? CACurrentMediaTime() : 0
+    defer { if recordTimings { rebuildDurations.append((CACurrentMediaTime() - t0) * 1000) } }
     let gen = generation
     let state = signposter.beginInterval("buildRows")
     let newRows = withObservationTracking {
@@ -110,12 +116,19 @@ final class TabListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     apply(newRows, animated: animated)
   }
 
+  /// Runs a pending rebuild now (perf harness: measure a whole "frame" synchronously).
+  func flushPendingRebuild() {
+    guard rebuildScheduled else { return }
+    rebuildScheduled = false
+    rebuild(animated: true)
+  }
+
   private func scheduleRebuild() {
     guard !rebuildScheduled else { return }
     rebuildScheduled = true
     DispatchQueue.main.async { [weak self] in
       MainActor.assumeIsolated {
-        guard let self else { return }
+        guard let self, self.rebuildScheduled else { return }
         self.rebuildScheduled = false
         self.rebuild(animated: true)
       }
