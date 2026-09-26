@@ -1,0 +1,126 @@
+import Foundation
+
+/// Keyboard reorder (move tab up/down) and relative moves, computed as a plan.
+@MainActor
+public enum MoveTabUseCase {
+  public struct Plan {
+    /// Optional reparent applied before the moves (childless subtab moved with `ignoreChildren`);
+    /// `newParent` may be nil (promotes the tab to top level).
+    public let reparent: (tab: Tab, newParent: Tab?)?
+    /// Moves to apply in order, each via `moveTab(_:to:)` (clamp to 0…count-1, remove, insert).
+    public let moves: [(tab: Tab, toIndex: Int)]
+    public init(reparent: (tab: Tab, newParent: Tab?)?, moves: [(tab: Tab, toIndex: Int)]) {
+      self.reparent = reparent
+      self.moves = moves
+    }
+  }
+
+  /// nil when the move can't proceed (no workspace,
+  /// nothing above, or already first in its parent group).
+  public static func planMoveUp(_ tab: Tab, ignoreChildren: Bool) -> Plan? {
+    guard let workspace = tab.workspace else { return nil }
+    let primary = !tab.displayInSideView
+    let tabList = primary ? workspace.primaryTabs : workspace.secondaryTabs
+
+    guard let oldIndex = workspace.tabsArray.firstIndex(of: tab),
+          let oldIndexInTabList = tabList.firstIndex(of: tab) else { return nil }
+
+    guard let otherTab = ignoreChildren
+      ? tabList[..<oldIndexInTabList].last
+      : tabList[..<oldIndexInTabList].last(where: { $0.parent?.id == tab.parent?.id }) else { return nil }
+
+    guard let newIndex = workspace.tabsArray.firstIndex(of: otherTab) else { return nil }
+
+    if let tabParent = tab.parent, !ignoreChildren {
+      guard let parentIndex = workspace.tabsArray.firstIndex(of: tabParent) else { return nil }
+      if parentIndex >= newIndex { return nil }
+    }
+
+    var reparent: (tab: Tab, newParent: Tab?)?
+    if ignoreChildren && tab.childTabs.isEmpty && tab.isSubTab {
+      reparent = (tab, workspace.tabsArray[safe: newIndex - 1]?.parent ?? workspace.tabsArray[safe: newIndex - 1])
+    }
+
+    let delta = ignoreChildren ? 1 : oldIndex - newIndex
+    let children = orderedChildren(of: tab, in: workspace, ascending: true)
+
+    var moves: [(tab: Tab, toIndex: Int)] = [(tab, oldIndex - delta)]
+    moves += children.map { ($0.1, $0.0 - delta) }
+    return Plan(reparent: reparent, moves: moves)
+  }
+
+  /// Symmetric to `planMoveUp` (nothing below to move past → nil).
+  public static func planMoveDown(_ tab: Tab, ignoreChildren: Bool) -> Plan? {
+    guard let workspace = tab.workspace else { return nil }
+    let primary = !tab.displayInSideView
+    let tabList = primary ? workspace.primaryTabs : workspace.secondaryTabs
+
+    guard let oldIndex = workspace.tabsArray.firstIndex(of: tab),
+          let oldIndexInTabList = tabList.firstIndex(of: tab) else { return nil }
+
+    guard let otherTab = ignoreChildren
+      ? tabList[(oldIndexInTabList + 1)...].first
+      : tabList[(oldIndexInTabList + 1)...].first(where: { ignoreChildren || $0.parent == tab.parent }) else { return nil }
+
+    guard let newIndex = workspace.tabsArray.firstIndex(of: otherTab) else { return nil }
+
+    var reparent: (tab: Tab, newParent: Tab?)?
+    if ignoreChildren && tab.childTabs.isEmpty {
+      reparent = (tab, workspace.tabsArray[newIndex].parent ?? workspace.tabsArray[newIndex])
+    }
+
+    let liveChildren = { (t: Tab) in t.childTabs.filter { !$0.liveState.pendingDeletion }.count }
+    let delta = newIndex - oldIndex + (ignoreChildren ? 0 : liveChildren(workspace.tabsArray[newIndex]) - liveChildren(tab))
+    let children = orderedChildren(of: tab, in: workspace, ascending: false)
+
+    var moves: [(tab: Tab, toIndex: Int)] = children.map { ($0.1, $0.0 + delta) }
+    moves.append((tab, oldIndex + delta))
+    return Plan(reparent: reparent, moves: moves)
+  }
+
+  /// Ordered moves placing `tab` (and its subtree) adjacent to `otherTab`, honouring `isAbove`.
+  /// nil if either tab isn't in `workspace`; `[]` when no move is needed.
+  public static func plan(moving tab: Tab, relativeTo otherTab: Tab, isAbove: Bool, in workspace: Workspace) -> [(tab: Tab, toIndex: Int)]? {
+    guard let oldIndex = workspace.tabsArray.firstIndex(where: { $0.id == tab.id }),
+          var newIndex = workspace.tabsArray.firstIndex(where: { $0.id == otherTab.id }) else { return nil }
+
+    if isAbove {
+      if newIndex > oldIndex { newIndex -= 1 }
+    } else {
+      if newIndex < oldIndex { newIndex += 1 }
+    }
+
+    let delta: Int
+    if newIndex > oldIndex {
+      delta = newIndex - oldIndex - tab.childTabs.filter { !$0.liveState.pendingDeletion }.count
+    } else {
+      delta = newIndex - oldIndex
+    }
+    guard delta != 0 else { return [] }
+
+    let compare: ((Int, Tab), (Int, Tab)) -> Bool = delta > 0 ? { $0.0 > $1.0 } : { $0.0 < $1.0 }
+    let children = tab.childTabs.compactMap { child -> (Int, Tab)? in
+      guard let index = workspace.tabsArray.firstIndex(of: child) else { return nil }
+      return (index, child)
+    }.sorted(by: compare)
+
+    var moves: [(tab: Tab, toIndex: Int)] = []
+    if delta > 0 { moves += children.map { ($0.1, $0.0 + delta) } }
+    moves.append((tab, oldIndex + delta))
+    if delta < 0 { moves += children.map { ($0.1, $0.0 + delta) } }
+    return moves
+  }
+
+  private static func orderedChildren(of tab: Tab, in workspace: Workspace, ascending: Bool) -> [(Int, Tab)] {
+    tab.childTabs.compactMap { child -> (Int, Tab)? in
+      guard let index = workspace.tabsArray.firstIndex(of: child) else { return nil }
+      return (index, child)
+    }.sorted { ascending ? $0.0 < $1.0 : $0.0 > $1.0 }
+  }
+}
+
+extension Array {
+  public subscript(safe index: Int) -> Element? {
+    indices.contains(index) ? self[index] : nil
+  }
+}

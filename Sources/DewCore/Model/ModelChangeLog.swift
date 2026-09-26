@@ -1,0 +1,91 @@
+import Foundation
+
+/// Records which model objects changed since the last flush. Every persisted-field setter on `Tab`,
+/// `Workspace`, `PagePreference` and `BrowserLibrary` reports here, item by item; the
+/// persistence coordinator drains it once per coalescing window and writes only those rows (write-behind). Whether an
+/// item is written or deleted is decided then, from where it is in the graph.
+@MainActor
+public final class ModelChangeLog {
+  public private(set) var dirtyTabs: [ObjectIdentifier: Tab] = [:]
+  public private(set) var dirtyWorkspaces: [ObjectIdentifier: Workspace] = [:]
+  /// Pages that are, or were, applets.
+  public private(set) var dirtyApplets: [ObjectIdentifier: Tab] = [:]
+  public private(set) var dirtyProfiles: Set<UUID> = []
+  public private(set) var dirtySites: [ObjectIdentifier: PagePreference] = [:]
+  /// The keys of site rows taken out (`SiteRecord.key(for:)`).
+  public private(set) var removedSites: Set<String> = []
+  public private(set) var dirtyLinkRules: Set<UUID> = []
+  /// `SettingKey`s.
+  public private(set) var dirtySettings: Set<String> = []
+  public private(set) var currentWorkspaceDirty = false
+  /// Everything the library holds besides the workspaces is written again, and what it no longer holds deleted (a
+  /// whole library swapped in: an import, a cloud session).
+  public private(set) var libraryDirty = false
+  private var suspended = 0
+
+  /// Called on the first change after a drain (schedule a flush).
+  public var onFirstChange: (@MainActor () -> Void)?
+
+  public init() {}
+
+  public var isEmpty: Bool {
+    dirtyTabs.isEmpty && dirtyWorkspaces.isEmpty && dirtyApplets.isEmpty
+      && dirtyProfiles.isEmpty && dirtySites.isEmpty && removedSites.isEmpty && dirtyLinkRules.isEmpty && dirtySettings.isEmpty
+      && !currentWorkspaceDirty && !libraryDirty
+  }
+
+  private func record(_ change: () -> Void) {
+    guard suspended == 0 else { return }
+    let wasEmpty = isEmpty
+    change()
+    if wasEmpty && !isEmpty { onFirstChange?() }
+  }
+
+  public func touch(_ tab: Tab) { record { dirtyTabs[ObjectIdentifier(tab)] = tab } }
+  public func touch(_ workspace: Workspace) { record { dirtyWorkspaces[ObjectIdentifier(workspace)] = workspace } }
+  public func touchApplet(_ tab: Tab) { record { dirtyApplets[ObjectIdentifier(tab)] = tab } }
+  public func touchProfile(_ id: UUID) { record { dirtyProfiles.insert(id) } }
+  public func touch(_ site: PagePreference) { record { dirtySites[ObjectIdentifier(site)] = site } }
+  public func removeSite(key: String) { record { removedSites.insert(key) } }
+  public func touchLinkRule(_ id: UUID) { record { dirtyLinkRules.insert(id) } }
+  public func touchSetting(_ key: String) { record { dirtySettings.insert(key) } }
+  public func touchCurrentWorkspace() { record { currentWorkspaceDirty = true } }
+  public func touchLibrary() { record { libraryDirty = true } }
+
+  public func withoutRecording(_ body: () -> Void) {
+    suspended += 1
+    defer { suspended -= 1 }
+    body()
+  }
+
+  public struct Drained {
+    public var tabs: [Tab] = []
+    public var workspaces: [Workspace] = []
+    public var applets: [Tab] = []
+    public var profiles: Set<UUID> = []
+    public var sites: [PagePreference] = []
+    public var removedSites: Set<String> = []
+    public var linkRules: Set<UUID> = []
+    public var settings: Set<String> = []
+    public var currentWorkspace = false
+    public var library = false
+  }
+
+  public func drain() -> Drained {
+    let d = Drained(tabs: Array(dirtyTabs.values), workspaces: Array(dirtyWorkspaces.values),
+                    applets: Array(dirtyApplets.values), profiles: dirtyProfiles,
+                    sites: Array(dirtySites.values), removedSites: removedSites, linkRules: dirtyLinkRules, settings: dirtySettings,
+                    currentWorkspace: currentWorkspaceDirty, library: libraryDirty)
+    dirtyTabs.removeAll(keepingCapacity: true)
+    dirtyWorkspaces.removeAll(keepingCapacity: true)
+    dirtyApplets.removeAll(keepingCapacity: true)
+    dirtyProfiles.removeAll(keepingCapacity: true)
+    dirtySites.removeAll(keepingCapacity: true)
+    removedSites.removeAll(keepingCapacity: true)
+    dirtyLinkRules.removeAll(keepingCapacity: true)
+    dirtySettings.removeAll(keepingCapacity: true)
+    currentWorkspaceDirty = false
+    libraryDirty = false
+    return d
+  }
+}

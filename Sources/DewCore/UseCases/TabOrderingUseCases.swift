@@ -1,0 +1,107 @@
+import Foundation
+
+/// "Locked tabs first" ordering within a parent group.
+@MainActor
+public enum LockedTabOrdering {
+  /// Where `tab` must move so locked tabs stay ahead of unlocked ones in its parent group, or nil.
+  public static func reorderTarget(for tab: Tab, orderedLockedTabList: Bool) -> (tab: Tab, isAbove: Bool)? {
+    guard orderedLockedTabList else { return nil }
+    guard let workspace = tab.workspace else { return nil }
+
+    let tabsArray = workspace.tabsArray
+    let tabListToOrder = tabsArray.filter { $0.parent == tab.parent && !$0.liveState.pendingDeletion }
+
+    let firstUnlockedTabIndex = tabListToOrder.firstIndex { !$0.locked && $0 != tab } ?? tabListToOrder.count
+    let firstUnlockedTab = tabListToOrder[safe: firstUnlockedTabIndex]
+    let firstUnlockedTabIndexInFull = firstUnlockedTab.flatMap { tabsArray.firstIndex(of: $0) } ?? tabsArray.count
+    let lastLockedTab = tabsArray[safe: firstUnlockedTabIndexInFull - 1]
+
+    guard let currentIndex = tabListToOrder.firstIndex(of: tab) else { return nil }
+
+    var relativePosition: (tab: Tab, isAbove: Bool)?
+    if let lastLockedTab {
+      let tabAbove = tabListToOrder.dropFirst(firstUnlockedTabIndex).prefix { $0.parent == lastLockedTab }.last ?? lastLockedTab
+      relativePosition = (tabAbove, false)
+    } else if let firstUnlockedTab {
+      relativePosition = (firstUnlockedTab, true)
+    }
+
+    guard let relativePosition,
+          tab.locked && currentIndex > firstUnlockedTabIndex || !tab.locked && currentIndex < firstUnlockedTabIndex - 1 else {
+      return nil
+    }
+    return relativePosition
+  }
+}
+
+/// Focus decision after closing a tab.
+@MainActor
+public enum TabRemovalSelection {
+  /// Whether `tab` is the last in its relevant list (siblings for a subtab; primary/secondary list
+  /// otherwise, accounting for a collapsed trailing subtree). Last ⇒ focus the previous tab; else the next.
+  public static func removedTabIsLast(_ tab: Tab, in workspace: Workspace) -> Bool {
+    let primary = !tab.displayInSideView
+    if let parent = tab.parent {
+      let childTabs = workspace.tabsArray.filter { $0.parent == parent }
+      return childTabs.last == tab
+    } else {
+      let tabsArray = primary ? workspace.primaryTabs : workspace.secondaryTabs
+      var isLast = tabsArray.last == tab
+      let children = tab.childTabs.filter { !$0.liveState.pendingDeletion }
+      if tab.collapseChildren && !children.isEmpty {
+        isLast = tabsArray.dropLast(children.count).last == tab
+      }
+      return isLast
+    }
+  }
+}
+
+/// Ordered subtree capture and undo reinsertion math for "Mark as done".
+@MainActor
+public enum TabRemovalUseCase {
+  /// The tab's children in workspace order (children not in the workspace are skipped).
+  public static func orderedChildren(of tab: Tab, in workspace: Workspace) -> [Tab] {
+    tab.childTabs.compactMap { child -> (Int, Tab)? in
+      guard let index = workspace.tabsArray.firstIndex(of: child) else { return nil }
+      return (index, child)
+    }.sorted { $0.0 < $1.0 }.map { $0.1 }
+  }
+
+  /// Where an undone removal re-inserts the tab, computed at undo time.
+  public static func undoRestoreIndex(for tab: Tab, in workspace: Workspace, removedIndex: Int, parentDeltaIndex: Int?) -> Int {
+    var newIndex: Int
+    if let parent = tab.parent, let parentDeltaIndex, let parentIndex = workspace.tabsArray.firstIndex(of: parent) {
+      let survivors = parent.childTabs.filter { !$0.liveState.pendingDeletion }.count
+      newIndex = parentIndex + min(survivors + 1, parentDeltaIndex)
+    } else {
+      newIndex = removedIndex
+    }
+    return min(max(0, newIndex), workspace.tabsArray.count)
+  }
+
+  /// Re-inserts the captured subtree (reversed, so order survives insertion at one index) and the tab.
+  /// Shared children stay gone; side-view/locked children were only detached, so they're re-attached.
+  public static func restoreSubtree(_ children: [Tab], and tab: Tab, in workspace: Workspace, at newIndex: Int) {
+    for child in children.reversed() {
+      if child.displayInSideView || child.locked {
+        workspace.removeFromTabs(child)
+        workspace.insertIntoTabs(child, at: newIndex)
+        child.parent = tab
+        continue
+      }
+      child.liveState.pendingDeletion = false
+      workspace.insertIntoTabs(child, at: newIndex)
+    }
+    tab.liveState.pendingDeletion = false
+    workspace.insertIntoTabs(tab, at: newIndex)
+  }
+}
+
+/// Lock/unlock selection filter.
+@MainActor
+public enum TabLockingUseCase {
+  public static func selectionToLock(from tabs: [Tab]) -> [Tab] {
+    let containsTopLevelTab = tabs.contains { $0.parent == nil }
+    return tabs.filter { !containsTopLevelTab || $0.parent == nil }
+  }
+}
