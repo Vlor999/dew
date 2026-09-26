@@ -24,6 +24,19 @@ final class CommandImageCache {
 
   func store(_ image: NSImage, for url: URL) { images[url] = image }
 
+  @ObservationIgnored private var accents: [URL: Color?] = [:]
+
+  /// Accent key colour of a loaded image, used by the Magic colour scheme.
+  func accentColor(for url: URL) -> Color? {
+    guard let image = image(for: url) else { return nil }
+    if let cached = accents[url] { return cached }
+    let accent = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+      .flatMap { KeyColorExtraction.colors(of: $0, precision: .low).accent }
+      .map { Color(rgba: $0) }
+    accents[url] = accent
+    return accent
+  }
+
   private func load(_ url: URL) {
     guard !inFlight.contains(url), !failed.contains(url) else { return }
     inFlight.insert(url)
@@ -49,6 +62,17 @@ extension EnvironmentValues {
   var commandImageCache: CommandImageCache? {
     get { self[CommandImageCacheKey.self] }
     set { self[CommandImageCacheKey.self] = newValue }
+  }
+}
+
+extension IconSpec {
+  /// URL of the remote image this icon shows, if any.
+  var imageURL: URL? {
+    switch self {
+    case .favicon(let page, _): return FaviconURL.forPage(page)
+    case .image(let url, _): return url
+    default: return nil
+    }
   }
 }
 

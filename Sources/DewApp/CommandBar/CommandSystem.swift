@@ -49,4 +49,21 @@ final class CommandSystem {
   }
 
   func run(_ id: CommandID) { env.run(id) }
+
+  // MARK: Modals
+
+  /// Put above the window content (below toasts): backdrop + current modal (Lazy Search, alerts, …).
+  func modalLayer(windowSize: CGSize, topBarHeight: CGFloat) -> some View {
+    CommandModalLayer(system: self, windowSize: windowSize, topBarHeight: topBarHeight)
+  }
+
+  private var lazySearchSession: (modalID: UUID, model: LazySearchModel)?
+
+  /// The Lazy Search model of the current presentation (one per `modalID`, so each presentation starts fresh).
+  func lazySearchModel(modalID: UUID, request: LazySearchRequest) -> LazySearchModel {
+    if let session = lazySearchSession, session.modalID == modalID { return session.model }
+    let model = LazySearchModel(env: env, request: request, suggestionsClient: suggestionsClient)
+    lazySearchSession = (modalID, model)
+    return model
+  }
 }
