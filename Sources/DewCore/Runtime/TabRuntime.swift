@@ -187,6 +187,11 @@ public final class TabRuntime {
 
   public func popupSource(of popup: any BrowserHandle) -> BrowserTab? { popups[popup.id].flatMap(findTab) }
 
+  /// The popup browser presented for `tab` (clicking the source tab re-presents it).
+  public func popupHandle(for tab: BrowserTab) -> (any BrowserHandle)? {
+    tab.liveState.popupBrowserID.flatMap { popupHandles[$0] }
+  }
+
   public func closePopup(_ popup: any BrowserHandle) {
     guard let sourceID = popups.removeValue(forKey: popup.id) else { return }
     popupHandles[popup.id] = nil
