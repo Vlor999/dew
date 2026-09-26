@@ -1,0 +1,85 @@
+import XCTest
+@testable import DewCore
+
+@MainActor
+final class ModalCenterTests: XCTestCase {
+  private var context: PreviewCommandContext!
+  private var env: CommandEnvironment!
+
+  override func setUp() async throws {
+    context = PreviewCommandContext.sample()
+    env = CommandEnvironment(context: context, settingsPersistence: InMemorySettingsPersistence())
+  }
+
+  func testEveryPresentationGetsAFreshID() {
+    env.modals.present(.help)
+    let first = env.modals.modalID
+    env.modals.present(.help)
+    XCTAssertNotEqual(first, env.modals.modalID)
+    XCTAssertTrue(env.modals.isPresented)
+    env.modals.dismiss()
+    XCTAssertFalse(env.modals.isPresented)
+  }
+
+  func testSensitiveOperationButtonsAreWrappedLikeBefore() {
+    var ran: [String] = []
+    let operation = SensitiveOperation(title: nil, message: "m", icon: nil,
+                                       buttons: [ModalButton(title: "", style: .mainAction) { ran.append("main") }])
+    let buttons = operation.presentedButtons { ran.append("dismiss") }
+    XCTAssertEqual(buttons.map(\.title), ["Yes, continue", "Cancel"])
+    XCTAssertEqual(buttons.last?.style, .cancelAction)
+    buttons[0].action()
+    XCTAssertEqual(ran, ["main", "dismiss"], "every button dismisses after acting")
+    XCTAssertEqual(operation.presentedTitle, "Are you sure?")
+    XCTAssertEqual(operation.presentedIcon, .symbol("key.fill"))
+  }
+
+  func testClickOutRules() {
+    // Sensitive operations: clicks do nothing, Esc runs the last enabled cancel action.
+    var cancelled = false
+    env.modals.present(.sensitiveOperation(SensitiveOperation(title: "t", message: "m", icon: nil, buttons: [
+      ModalButton(title: "Go", style: .mainAction) {},
+      ModalButton(title: "Nope", style: .cancelAction) { cancelled = true },
+    ])))
+    env.modals.clickOut(keyboardShortcut: false)
+    XCTAssertTrue(env.modals.isPresented)
+    env.modals.clickOut(keyboardShortcut: true)
+    XCTAssertTrue(cancelled)
+
+    // Alerts: a click dismisses.
+    env.modals.present(.modalAlert(ModalContent(title: "a", text: nil), large: false))
+    env.modals.clickOut(keyboardShortcut: false)
+    XCTAssertFalse(env.modals.isPresented)
+
+    // Popups: click-out asks first.
+    let popup = UUID()
+    env.modals.present(.popup(tabID: popup))
+    env.modals.clickOut(keyboardShortcut: false)
+    guard case .sensitiveOperation(let confirm) = env.modals.modal else { return XCTFail("expected confirmation") }
+    XCTAssertEqual(confirm.title, "Close pop-up?")
+    XCTAssertEqual(confirm.buttons.map(\.title), ["Yes, close pop-up", "Cancel"])
+    confirm.buttons[1].action()
+    XCTAssertEqual(env.modals.modal, .popup(tabID: popup), "Cancel returns to the popup")
+  }
+
+  func testLazySearchClickOutRemovesTheFreshNewPage() {
+    let fresh = context.createTab(url: URL(string: "dew://newpage")!, options: TabOpenOptions(createLast: true))!
+    env.modals.present(.lazySearch(LazySearchRequest(createLastTab: true)))
+    env.modals.clickOut(keyboardShortcut: true)
+    XCTAssertFalse(env.modals.isPresented)
+    XCTAssertNil(context.tabs.first { $0.id == fresh }, "the fresh new page is removed without undo")
+  }
+
+  func testLayout() {
+    XCTAssertEqual(ModalLayout.dimensions(for: .lazySearch(LazySearchRequest())).width, 822)
+    XCTAssertEqual(ModalLayout.dimensions(for: .archivedWorkspaces).width, 840)
+    XCTAssertEqual(ModalLayout.dimensions(for: .help).width, 548)
+    XCTAssertNil(ModalLayout.dimensions(for: .accountPreferences(nil)).width)
+    XCTAssertEqual(ModalLayout.topOffset(for: .lazySearch(LazySearchRequest()), windowHeight: 1000), 260)
+    XCTAssertEqual(ModalLayout.topOffset(for: .help, windowHeight: 1000), 300)
+    XCTAssertEqual(ModalLayout.topOffset(for: .accountPreferences(nil), windowHeight: 1000), 150)
+    XCTAssertEqual(ModalLayout.topOffset(for: .archivedWorkspaces, windowHeight: 1000), 150)
+    XCTAssertEqual(ModalLayout.topOffset(for: .sensitiveOperation(SensitiveOperation(title: nil, message: "", icon: nil)), windowHeight: 1000), 285)
+    XCTAssertFalse(ModalLayout.addsTopBarHeight(.spinner(.syncing)))
+  }
+}

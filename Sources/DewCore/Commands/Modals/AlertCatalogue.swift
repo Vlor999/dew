@@ -86,3 +86,22 @@ enum NSAppKeyWindowResponder {
     }
   }
 }
+
+public extension SensitiveOperation {
+  /// Every button dismisses after acting, empty titles become "Yes, continue", and a "Cancel"
+  /// button is appended when there is none. Title defaults to "Are you sure?", icon to `key.fill`.
+  func presentedButtons(dismiss: @escaping @MainActor () -> Void) -> [ModalButton] {
+    var result = buttons.map { button -> ModalButton in
+      var copy = button.injecting(dismiss)
+      if copy.title.isEmpty { copy.title = "Yes, continue" }
+      return copy
+    }
+    if !result.contains(where: { $0.style == .cancelAction }) {
+      result.append(ModalButton(title: "Cancel", style: .cancelAction, action: dismiss))
+    }
+    return result
+  }
+
+  var presentedTitle: String { title ?? "Are you sure?" }
+  var presentedIcon: IconSpec { icon ?? .symbol("key.fill") }
+}

@@ -66,6 +66,11 @@ final class CommandSystem {
     CommandModalLayer(system: self, windowSize: windowSize, topBarHeight: topBarHeight)
   }
 
+  /// Right-panel "Shortcuts cheat sheet" (`SideViewKind.cheatSheet`); needs `Palette` in the environment.
+  func cheatSheetView() -> some View {
+    CommandCheatSheetView(env: env).environment(\.commandImageCache, imageCache)
+  }
+
   private var lazySearchSession: (modalID: UUID, model: LazySearchModel)?
 
   /// The Lazy Search model of the current presentation (one per `modalID`, so each presentation starts fresh).

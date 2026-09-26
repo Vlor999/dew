@@ -128,6 +128,15 @@ struct IconGlyph: View {
   }
 
   @ViewBuilder private func textIcon(_ name: String) -> some View {
+    if name.isEmpty {
+      // Old `.icon("")`: an empty slot.
+      Color.clear.frame(width: size, height: overrideHeight ?? size)
+    } else {
+      classifiedTextIcon(name)
+    }
+  }
+
+  @ViewBuilder private func classifiedTextIcon(_ name: String) -> some View {
     switch IconTextKind.classify(name) {
     case .emoji(let emoji):
       Text(emoji)
