@@ -319,6 +319,7 @@ extension CommandEnvironment: ModalCenterDelegate {
   }
 
   public func modalCenterDidChange(from oldValue: Modal?, to newValue: Modal?) {
+    extensions?.modalDidChange(from: oldValue, to: newValue)
     if (oldValue == nil) != (newValue == nil) { context.modalPresentationDidChange(isPresented: newValue != nil) }
   }
 }

@@ -8,6 +8,8 @@ public protocol ExtensionCommandHandling: AnyObject {
   var activeExtensionSummaries: [ExtensionSummary] { get }
   func toggleExtensionPopup(_ extensionID: String)
   func importUnpackedExtension()
+  /// The command system's modal changed (a centered popup replaced by another modal must close).
+  func modalDidChange(from oldValue: Modal?, to newValue: Modal?)
 }
 
 public extension CommandEnvironment {

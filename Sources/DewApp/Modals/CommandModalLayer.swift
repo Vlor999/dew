@@ -226,7 +226,16 @@ struct CommandModalContent: View {
       BackendStubModalView(title: "Opening \(appName)", icon: .symbol("arrow.up.forward.app.fill"), reason: .notPorted)
 
     case .installExtensionPrompt(let extensionName, let icon, _):
-      BackendStubModalView(title: "Install \(extensionName)", icon: icon, reason: .extensionRuntime)
+      if let extensions = system.extensions {
+        ExtensionInstallPromptView(system: extensions, name: extensionName, icon: icon)
+      } else {
+        BackendStubModalView(title: "Install \(extensionName)", icon: icon, reason: .extensionRuntime)
+      }
+
+    case .extensionPopup(let extensionID):
+      if let extensions = system.extensions {
+        ExtensionPopupCard(system: extensions, extensionID: extensionID, windowSize: windowSize)
+      }
 
     default:
       ModalStubView(title: modal.screenName)

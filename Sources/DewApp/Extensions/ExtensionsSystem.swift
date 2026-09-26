@@ -263,6 +263,14 @@ extension ExtensionsSystem: ExtensionCommandHandling {
   func toggleExtensionPopup(_ extensionID: String) { togglePopup(extensionID) }
 
   func importUnpackedExtension() { loadUnpacked() }
+
+  func modalDidChange(from oldValue: Modal?, to newValue: Modal?) {
+    guard case .extensionPopup(let id) = oldValue, newValue != oldValue, let session = popup, session.extensionID == id,
+          session.placement == .center else { return }
+    popup = nil
+    popupDelegate = nil
+    session.handle?.close(force: true)
+  }
 }
 
 /// Popup page lifecycle: `window.close()` closes the card, links open as Dew tabs, content size drives the card.
