@@ -87,6 +87,13 @@ struct E2ECommandBarRow: Sendable, Equatable {
   func e2eMiniWindow(tabID: String) -> NSWindow?
   /// Writes pending state to disk (called before a relaunch phase ends).
   func e2eFlushPersistence() async
+  /// Optional: drive the drag engine directly (bypasses the row's drag-start gesture and the event queue) through
+  /// the UI track's own hook. Path in window coordinates. Returns false when unsupported.
+  func e2eSimulateDrag(tabID: String, path: [NSPoint]) async -> Bool
+}
+
+extension E2EShellDriving {
+  func e2eSimulateDrag(tabID: String, path: [NSPoint]) async -> Bool { false }
 }
 
 /// Command bar, shortcuts and modals.

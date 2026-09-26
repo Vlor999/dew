@@ -24,21 +24,26 @@ final class UISuites: E2ESuiteProvider {
         ctx.checkInvariants(d, "at launch")
       }
 
-      s.test("tabs: create, switch, close (mark done), undo", requires: web) { ctx in
+      s.test("tabs: create, switch, close (mark done), undo", requires: shell.union([.fixtures])) { ctx in
         let (d, w) = try await ctx.shell()
         let ws = try ctx.unwrap(d.e2eCurrentWorkspaceID(), "current workspace")
         var ids: [String] = []
         for n in 1...3 { ids.append(await d.e2eCreateTab(url: try ctx.fixture("/tab", ["n": "\(n)"]), workspaceID: ws, parentID: nil, select: true)) }
         ctx.checkInvariants(d, "after creating 3 tabs")
+        let real = !ctx.runner.engineIsMock
         for id in ids {
           await d.e2eSelectTab(id: id)
           try await ctx.waitUntil("tab \(id) active", timeout: 5) { d.e2eActiveTabID() == id }
-          let b = try ctx.unwrap(d.e2eBrowser(tabID: id), "browser for active tab")
-          try await ctx.waitForJS(b, "document.visibilityState === 'visible'", timeout: 8)
-          ctx.expect(b.view.window === w, "active tab's browser view is in the main window")
+          try await ctx.waitUntil("browser for active tab is in the main window", timeout: 5) {
+            guard let b = d.e2eBrowser(tabID: id) else { return false }
+            return b.view.window === w && !b.view.isHiddenOrHasHiddenAncestor
+          }
+          if real, let b = d.e2eBrowser(tabID: id) { try await ctx.waitForJS(b, "document.visibilityState === 'visible'", timeout: 8) }
         }
         for other in ids.dropLast() {
-          if let b = d.e2eBrowser(tabID: other) { ctx.expectEqual(try await ctx.js(b, "document.visibilityState").string, "hidden", "inactive tab hidden") }
+          guard let b = d.e2eBrowser(tabID: other) else { continue }
+          if real { ctx.expectEqual(try await ctx.js(b, "document.visibilityState").string, "hidden", "inactive tab hidden") }
+          else { ctx.expect(b.view.window == nil || b.view.isHiddenOrHasHiddenAncestor, "inactive tab's view hidden") }
         }
         let before = d.e2eWorkspaces()
         await d.e2eSelectTab(id: ids[1])
@@ -79,12 +84,10 @@ final class UISuites: E2ESuiteProvider {
         for n in 1...5 { ids.append(await d.e2eCreateTab(url: try ctx.fixture("/tab", ["n": "\(20 + n)"]), workspaceID: ws, parentID: nil, select: false)) }
         await E2EInput.settle(0.3)
         let before = d.e2eWorkspaces()
-        var sawProjection = false
-        try await ctx.dragRow(d, w, ids[3], onto: ids[0], above: true, indent: false) { _ in
-          if d.e2eDragProjection() != nil { sawProjection = true }
-        }
-        ctx.expect(sawProjection, "drag projection visible while dragging")
-        try await ctx.waitUntil("order updated", timeout: 3) { ctx.order(d, ws) == [ids[3], ids[0], ids[1], ids[2], ids[4]] }
+        let mode = try await ctx.dragRowOrHook(d, w, ids[3], onto: ids[0], above: true, indent: false)
+        ctx.log("drag mode: \(mode.rawValue)")
+        let ok = await ctx.poll(timeout: 3) { ctx.order(d, ws, among: ids) == [ids[3], ids[0], ids[1], ids[2], ids[4]] }
+        ctx.expect(ok, "tab 4 dropped above tab 1", ctx.describeOrder(d, ws))
         ctx.expect(E2ETabInvariants.conservation(before: before, after: d.e2eWorkspaces()).isEmpty, "no tab lost/duplicated")
         ctx.checkInvariants(d, "after reorder")
       }
@@ -95,12 +98,12 @@ final class UISuites: E2ESuiteProvider {
         var ids: [String] = []
         for n in 1...4 { ids.append(await d.e2eCreateTab(url: try ctx.fixture("/tab", ["n": "\(30 + n)"]), workspaceID: ws, parentID: nil, select: false)) }
         await E2EInput.settle(0.3)
-        try await ctx.dragRow(d, w, ids[2], onto: ids[1], above: false, indent: true)
-        try await ctx.waitUntil("tab 3 became a sub-page of tab 2", timeout: 3) { ctx.tab(d, ids[2])?.parentID == ids[1] }
+        try await ctx.dragRowOrHook(d, w, ids[2], onto: ids[1], above: false, indent: true)
+        try await ctx.waitUntil("tab 3 became a sub-page of tab 2 (\(ctx.describeOrder(d, ws)))", timeout: 3) { ctx.tab(d, ids[2])?.parentID == ids[1] }
         ctx.checkInvariants(d, "after indent")
-        try await ctx.dragRow(d, w, ids[2], onto: ids[1], above: false, indent: false)
+        try await ctx.dragRowOrHook(d, w, ids[2], onto: ids[1], above: false, indent: false)
         try await ctx.waitUntil("tab 3 back to top level", timeout: 3) { ctx.tab(d, ids[2])?.parentID == nil }
-        try await ctx.dragRow(d, w, ids[3], onto: ids[0], above: true, indent: true)
+        try await ctx.dragRowOrHook(d, w, ids[3], onto: ids[0], above: true, indent: true)
         await E2EInput.settle(0.3)
         ctx.expect(ctx.tab(d, ids[3])?.parentID == nil, "cannot indent at the top slot of a section")
         ctx.checkInvariants(d, "after top-slot attempt")
@@ -115,8 +118,9 @@ final class UISuites: E2ESuiteProvider {
         let x = await d.e2eCreateTab(url: try ctx.fixture("/tab", ["n": "43"]), workspaceID: ws, parentID: nil, select: false)
         let y = await d.e2eCreateTab(url: try ctx.fixture("/tab", ["n": "44"]), workspaceID: ws, parentID: nil, select: false)
         await E2EInput.settle(0.3)
-        try await ctx.dragRow(d, w, p, onto: y, above: false, indent: false)
-        try await ctx.waitUntil("family moved below y", timeout: 3) { ctx.order(d, ws) == [x, y, p, c1, c2] }
+        try await ctx.dragRowOrHook(d, w, p, onto: y, above: false, indent: false)
+        let ok = await ctx.poll(timeout: 3) { ctx.order(d, ws, among: [p, c1, c2, x, y]) == [x, y, p, c1, c2] }
+        ctx.expect(ok, "family moved below y", ctx.describeOrder(d, ws))
         ctx.checkInvariants(d, "after family move")
       }
 
@@ -131,7 +135,14 @@ final class UISuites: E2ESuiteProvider {
         let before = d.e2eWorkspaces()
         let from = try ctx.unwrap(d.e2eSidebarRowFrame(tabID: t), "row frame")
         let tile = try ctx.unwrap(d.e2eWorkspaceTileFrame(workspaceID: ws2), "workspace tile frame")
-        await E2EInput.drag(from: NSPoint(x: from.midX, y: from.midY), to: NSPoint(x: tile.midX, y: tile.midY), in: w, duration: 0.6)
+        let path = [NSPoint(x: from.minX + from.width * 0.3, y: from.midY), NSPoint(x: from.minX + from.width * 0.3 + 12, y: from.midY + 14),
+                    NSPoint(x: tile.midX, y: tile.midY)]
+        var started = false
+        await E2EInput.dragPath(path, in: w, duration: 0.6) { _, _ in if d.e2eDragProjection() != nil { started = true } }
+        if !started {
+          ctx.expect(false, "real mouse drag started a sidebar drag", "no drag projection (is .tabDragSource attached to tab rows?)")
+          try ctx.require(await d.e2eSimulateDrag(tabID: t, path: path), "simulateDrag hook available")
+        }
         try await ctx.waitUntil("tab moved to target workspace", timeout: 4) {
           d.e2eWorkspaces().first { $0.id == ws2 }?.tabs.contains { $0.id == t } ?? false
         }
@@ -155,22 +166,32 @@ final class UISuites: E2ESuiteProvider {
         let timer = E2EFrameTimer()
         timer.start(on: w.contentView!)
         var dragMs: [Double] = []
+        var mode: E2EContext.DragMode?
         for i in 0..<40 {
           let tabs = d.e2eWorkspaces().first { $0.id == ws }?.tabs ?? []
           guard tabs.count == 500 else { try ctx.fail("tab count changed to \(tabs.count) before drag \(i)") }
           let src = tabs[Int(rng.next() % 500)]
-          let dst = tabs[Int(rng.next() % 500)]
-          guard src.id != dst.id else { continue }
           await d.e2eRevealTab(id: src.id)
+          // Target: another row currently visible in the sidebar (realistic drag distance within the viewport).
+          let visible = tabs.filter { $0.id != src.id && d.e2eSidebarRowFrame(tabID: $0.id) != nil }
+          guard !visible.isEmpty else { continue }
+          let dst = visible[Int(rng.next() % UInt64(visible.count))]
+          let above = rng.next() % 2 == 0, indent = rng.next() % 3 == 0
           let before = d.e2eWorkspaces()
           let t0 = e2eNowNs()
-          try await ctx.dragRow(d, w, src.id, onto: dst.id, above: rng.next() % 2 == 0, indent: rng.next() % 3 == 0, duration: 0.35)
+          switch mode {
+          case nil: mode = try await ctx.dragRowOrHook(d, w, src.id, onto: dst.id, above: above, indent: indent, duration: 0.35)
+          case .realInput?: try await ctx.dragRow(d, w, src.id, onto: dst.id, above: above, indent: indent, duration: 0.35)
+          case .hook?:
+            if let path = await ctx.dragPath(d, src.id, onto: dst.id, above: above, indent: indent) { _ = await d.e2eSimulateDrag(tabID: src.id, path: path) }
+          }
           dragMs.append(Double(e2eNowNs() - t0) / 1e6)
           let problems = E2ETabInvariants.conservation(before: before, after: d.e2eWorkspaces())
           ctx.expect(problems.isEmpty, "drag \(i): no tab lost/duplicated", problems.joined(separator: "; "))
           let v = E2ETabInvariants.check(d.e2eWorkspaces())
           ctx.expect(v.isEmpty, "drag \(i): invariants hold", v.prefix(3).map(\.description).joined(separator: "; "))
         }
+        ctx.log("drag mode: \(mode?.rawValue ?? "none")")
         timer.stop()
         timer.record(into: ctx, prefix: "stress.drag500")
         ctx.metric("stress.drag_total", samples: dragMs)
@@ -380,7 +401,19 @@ extension E2EContext {
   }
 
   func tab(_ d: any E2EShellDriving, _ id: String) -> E2ETabSnapshot? { d.e2eWorkspaces().flatMap(\.tabs).first { $0.id == id } }
-  func order(_ d: any E2EShellDriving, _ ws: String) -> [String] { d.e2eWorkspaces().first { $0.id == ws }?.tabs.map(\.id) ?? [] }
+  /// Model order of the tabs in `ws`, restricted to `among` when given (fresh workspaces may start with a New Page tab).
+  func order(_ d: any E2EShellDriving, _ ws: String, among: [String]? = nil) -> [String] {
+    let all = d.e2eWorkspaces().first { $0.id == ws }?.tabs.map(\.id) ?? []
+    guard let among else { return all }
+    let keep = Set(among)
+    return all.filter { keep.contains($0) }
+  }
+
+  func describeOrder(_ d: any E2EShellDriving, _ ws: String) -> String {
+    (d.e2eWorkspaces().first { $0.id == ws }?.tabs ?? []).map { t in
+      (t.parentID == nil ? "" : "  ↳") + (t.url?.query ?? t.title)
+    }.joined(separator: ", ")
+  }
 
   @discardableResult
   func checkInvariants(_ d: any E2EShellDriving, _ when: String) -> Bool {
@@ -401,19 +434,46 @@ extension E2EContext {
     await E2EInput.click(at: NSPoint(x: f.minX + min(60, f.width / 3), y: f.midY), in: w)
   }
 
-  /// Drags row `id` onto row `target`: upper/lower half picks above/below; x beyond 55% (or before 45%) of the target
-  /// row's width selects indent (or top level).
-  func dragRow(_ d: any E2EShellDriving, _ w: NSWindow, _ id: String, onto target: String, above: Bool, indent: Bool,
-               duration: TimeInterval = 0.55, onStep: (@MainActor (Int) -> Void)? = nil) async throws {
+  enum DragMode: String { case realInput = "real-input", hook = "simulateDrag-hook" }
+
+  /// Path from row `id` onto row `target` (window coords): upper/lower half → above/below; x beyond 55% (or before
+  /// 45%) of the target row width → indent (or top level). Nil if rows aren't visible.
+  func dragPath(_ d: any E2EShellDriving, _ id: String, onto target: String, above: Bool, indent: Bool) async -> [NSPoint]? {
     await d.e2eRevealTab(id: id)
-    let src = try unwrap(d.e2eSidebarRowFrame(tabID: id), "source row frame")
-    let dst = try unwrap(d.e2eSidebarRowFrame(tabID: target), "target row frame")
+    guard let src = d.e2eSidebarRowFrame(tabID: id), let dst = d.e2eSidebarRowFrame(tabID: target) else { return nil }
     let start = NSPoint(x: src.minX + src.width * 0.3, y: src.midY)
     let y = above ? dst.maxY - dst.height * 0.25 : dst.minY + dst.height * 0.25   // window coords: y up
     let x = dst.minX + dst.width * (indent ? 0.75 : 0.25)
     let mid = NSPoint(x: start.x + 12, y: start.y + (y > start.y ? 14 : -14))     // pass the 10 pt drag threshold first
-    await E2EInput.dragPath([start, mid, NSPoint(x: x, y: y)], in: w, duration: duration, hz: 120) { i, _ in onStep?(i) }
+    return [start, mid, NSPoint(x: x, y: y)]
+  }
+
+  /// Real posted-event drag of a sidebar row. Returns true if the app entered its drag state (projection seen).
+  @discardableResult
+  func dragRow(_ d: any E2EShellDriving, _ w: NSWindow, _ id: String, onto target: String, above: Bool, indent: Bool,
+               duration: TimeInterval = 0.55) async throws -> Bool {
+    let path = try unwrap(await dragPath(d, id, onto: target, above: above, indent: indent), "row frames for drag")
+    var started = false
+    await E2EInput.dragPath(path, in: w, duration: duration, hz: 120) { _, _ in if d.e2eDragProjection() != nil { started = true } }
     await E2EInput.settle(0.15)
+    return started
+  }
+
+  /// Real drag; if the app never entered its drag state, records that failure and replays the same path through the
+  /// UI track's simulateDrag hook so the drop engine + invariants are still exercised. Returns the mode that ran.
+  @discardableResult
+  func dragRowOrHook(_ d: any E2EShellDriving, _ w: NSWindow, _ id: String, onto target: String, above: Bool, indent: Bool,
+                     duration: TimeInterval = 0.55) async throws -> DragMode {
+    if try await dragRow(d, w, id, onto: target, above: above, indent: indent, duration: duration) {
+      expect(true, "real mouse drag started a sidebar drag")
+      return .realInput
+    }
+    expect(false, "real mouse drag started a sidebar drag",
+           "no drag projection while dragging the row with posted events (is .tabDragSource attached to tab rows?)")
+    let path = try unwrap(await dragPath(d, id, onto: target, above: above, indent: indent), "row frames for hook drag")
+    try require(await d.e2eSimulateDrag(tabID: id, path: path), "simulateDrag hook available")
+    if let a = d as? E2EShellAdapter { log("hook drag trace: " + a.lastDragTrace.joined(separator: " | ")) }
+    return .hook
   }
 
   /// Point for a page element when the browser lives in the app's UI (no E2EBrowser wrapper).

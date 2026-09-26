@@ -26,6 +26,8 @@ final class E2ERunner {
   var browserCounter = 0
   private(set) var fixturesHealthy = false
   private var retained: [ObjectIdentifier: AnyObject] = [:]
+  /// Interim UI hook (see Adapters/E2EShellAdapter.swift) when the UI track has not registered one.
+  private var shellAdapter: E2EShellAdapter?
   private var results: [E2ETestResult] = []
   private var crashReports: [String] = []
   private let runStart = Date()
@@ -70,6 +72,12 @@ final class E2ERunner {
       writeCatalog(all)
       await finish(exitCode: 2, note: "no tests match '\(spec)'; available: \(all.map(\.name).joined(separator: ", "))")
       return
+    }
+    if E2EDrivers.shell == nil, let delegate = appDelegate, delegate.appState != nil {
+      let adapter = E2EShellAdapter(appDelegate: delegate)
+      shellAdapter = adapter
+      E2EDrivers.shell = adapter
+      e2eLog.notice("using interim E2EShellAdapter over AppState")
     }
     if let fixtures {
       fixturesHealthy = await fixtures.loadConfig()
