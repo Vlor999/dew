@@ -64,7 +64,8 @@ enum UIScenarios {
   }
 
   enum Scenario: String, CaseIterable {
-    case main, hover, split, floating, drag, error, popup, toast, find, newpage, dark, confirm, downloads, extensions, miniwindow
+    case main, hover, split, floating, drag, error, popup, toast, find, newpage, dark, confirm, downloads, extensions, miniwindow,
+      wsicon, wssettings, wsrename, rename, select, collapsed, loading, fullscreen, focus
 
     @MainActor
     func perform(app: AppState, window: NSWindow) async {
@@ -125,6 +126,30 @@ enum UIScenarios {
         app.rightPanel.showing = true
       case .miniwindow:
         if let t = ws?.primaryTabs.first { app.effects.openMiniWindows(for: [t]) }
+      case .wsicon:
+        ws?.liveState.editingAttribute = .icon
+      case .wssettings:
+        ws?.liveState.editingAttribute = .settings
+      case .wsrename:
+        ws?.liveState.editingAttribute = .title
+      case .rename:
+        if let t = ws?.primaryTab { app.sidebar.renamingTabID = t.id }
+      case .select:
+        if let ws, ws.primaryTabs.count > 4 {
+          app.actions.toggleSelection(ws.primaryTabs[3])
+          app.actions.toggleSelection(ws.primaryTabs[4])
+        }
+      case .collapsed:
+        if let t = ws?.primaryTabs.first(where: { !$0.childTabs.isEmpty }) { app.actions.toggleCollapse(t) }
+      case .loading:
+        if let ws, let t = app.actions.createTab(in: ws, url: URL(string: "https://slow.test/loading")!, switchToTab: true) {
+          app.runtime.ensureBrowser(for: t)
+        }
+      case .fullscreen:
+        window.toggleFullScreen(nil)
+        try? await Task.sleep(for: .seconds(1.5))
+      case .focus:
+        app.toasts.post(app.focus.toggleFocusMode())
       }
     }
 
@@ -147,6 +172,19 @@ enum UIScenarios {
         app.focusedTab?.liveState.isFinding = false
       case .miniwindow:
         for t in app.effects.miniWindowTabs { app.effects.miniWindows.close(tabID: t.id) }
+      case .wsicon, .wssettings, .wsrename:
+        app.currentWorkspace?.liveState.editingAttribute = nil
+      case .rename:
+        app.sidebar.renamingTabID = nil
+      case .select:
+        if let ws = app.currentWorkspace { app.actions.clearSelection(in: ws) }
+      case .collapsed:
+        if let t = app.currentWorkspace?.primaryTabs.first(where: { $0.collapseChildren }) { app.actions.toggleCollapse(t) }
+      case .fullscreen:
+        NSApp.mainWindow?.toggleFullScreen(nil)
+        try? await Task.sleep(for: .seconds(1.5))
+      case .focus:
+        app.toasts.post(app.focus.toggleFocusMode())
       default:
         break
       }
