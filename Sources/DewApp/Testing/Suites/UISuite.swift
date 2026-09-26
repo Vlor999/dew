@@ -303,8 +303,12 @@ final class UISuites: E2ESuiteProvider {
             let id = ids[Int(rng.next() % UInt64(ids.count))]
             await d.e2eRevealTab(id: id)
             guard let f = d.e2eSidebarRowFrame(tabID: id) else { continue }
-            let t0 = e2eNowNs()
-            await E2EInput.click(at: NSPoint(x: f.minX + min(70, f.width / 3), y: f.midY), in: w, holdFor: 0.02)
+            let p = NSPoint(x: f.minX + min(70, f.width / 3), y: f.midY)
+            await E2EInput.move(to: p, in: w)
+            if let e = E2EInput.mouseEvent(.leftMouseDown, at: p, in: w) { E2EInput.dispatch(e) }
+            await E2EInput.settle(0.03)
+            let t0 = e2eNowNs()   // latency is measured from mouse-up (when a click completes)
+            if let e = E2EInput.mouseEvent(.leftMouseUp, at: p, in: w, pressure: 0) { E2EInput.dispatch(e) }
             var selected: Double?
             let ok = await ctx.poll(timeout: 2, interval: 0.002) {
               if selected == nil, d.e2eActiveTabID() == id { selected = Double(e2eNowNs() - t0) / 1e6 }
@@ -314,8 +318,8 @@ final class UISuites: E2ESuiteProvider {
             if ok { displayMs.append(Double(e2eNowNs() - t0) / 1e6) }
           }
           ctx.expect(displayMs.count >= 55, "≥55/60 switches displayed", "\(displayMs.count)")
-          ctx.metric("stress.switch_click_to_selected_ms", samples: selectMs, keepSamples: false)
-          ctx.metric("stress.switch_click_to_displayed_ms", samples: displayMs, keepSamples: false)
+          ctx.metric("stress.switch_mouseup_to_selected_ms", samples: selectMs, keepSamples: false)
+          ctx.metric("stress.switch_mouseup_to_displayed_ms", samples: displayMs, keepSamples: false)
         }
 
         try await ctx.step("40 random real drags, invariants after each") {
@@ -515,6 +519,19 @@ final class UISuites: E2ESuiteProvider {
         try ctx.persistExpected(["workspaces": String(decoding: try JSONEncoder().encode(live), as: UTF8.self),
                                  "currentWorkspace": d.e2eCurrentWorkspaceID() ?? "", "workspaceA": wsA])
         ctx.log("recorded \(live.count) workspaces, \(live.reduce(0) { $0 + $1.tabs.count }) tabs; the runner quits via applicationWillTerminate")
+      }
+      s.test("shell: quit right after a large change (write-behind still in flight)", requires: [.shellDriver, .foreground, .fixtures]) { ctx in
+        let (d, _) = try await ctx.shell()
+        let ws = await d.e2eCreateWorkspace(title: "Persist Burst")
+        let urls = try (0..<1000).map { try ctx.fixture("/tab", ["n": "\($0)"]) }
+        let ids = await d.e2eCreateTabs(urls: urls, parents: Array(repeating: nil, count: urls.count), workspaceID: ws)
+        ctx.expectEqual(ids.count, 1000, "1000 tabs created")
+        await ctx.sleep(0.17)                     // autosave (150 ms coalescing) hands a large batch to the writer actor
+        await d.e2eCloseTab(id: ids[500])         // one more change, then quit immediately
+        let live = d.e2eWorkspaces()
+        try ctx.persistExpected(["workspaces": String(decoding: try JSONEncoder().encode(live), as: UTF8.self),
+                                 "currentWorkspace": d.e2eCurrentWorkspaceID() ?? ""])
+        ctx.log("recorded burst: quitting now without waiting for the writer (like ⌘Q right after a bulk change)")
       }
       s.test("engine: cookie + localStorage written", requires: [.realEngine, .fixtures, .foreground]) { ctx in
         let token = UUID().uuidString.prefix(8).lowercased()
