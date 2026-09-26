@@ -31,6 +31,7 @@ final class AppState {
   @ObservationIgnored private(set) var effects: AppEffects!
   @ObservationIgnored private(set) var dragController: DragController!
   @ObservationIgnored private(set) var edgeReveal: EdgeRevealController!
+  @ObservationIgnored private(set) var commandHold: CommandHoldMonitor!
   @ObservationIgnored let keyHandlerBox = KeyHandlerBox()
 
   // Window state
@@ -74,6 +75,7 @@ final class AppState {
     effects = AppEffects(app: self)
     dragController = DragController(app: self)
     edgeReveal = EdgeRevealController(app: self)
+    commandHold = CommandHoldMonitor(app: self)
     actions.effects = effects
     runtime.host = effects
     engine.setUserScripts(PageScripts.all)
@@ -211,6 +213,9 @@ final class SidebarUIState {
   var workspaceDrag: WorkspaceDragSession?
   /// Holding ⌘ for 0.8 s shows workspace number badges.
   var showWorkspaceNumbers = false
+  /// Workspace switched while the sidebar is hidden → the switcher HUD flashes.
+  var flashWorkspaceSwitcher = false
+  @ObservationIgnored var flashTask: Task<Void, Never>?
   /// Live width while the resize divider is dragged (nil otherwise).
   var liveResizeWidth: CGFloat?
   var isDragging: Bool { tabDrag != nil || workspaceDrag != nil }

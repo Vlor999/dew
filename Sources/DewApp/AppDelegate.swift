@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       mainWindowController = controller
       app.dragController.window = controller.window
       if let window = controller.window { app.edgeReveal.install(on: window) }
+      app.commandHold.install()
       controller.showAndRestoreFullScreen()
       NSApp.activate()
       if let window = controller.window { UIScenarios.run(app: app, window: window, options: options) }

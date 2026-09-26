@@ -40,6 +40,11 @@ struct RootView: View {
 
         // Overlays
         SidebarDragOverlay(geometry: geo)
+        if !geo.input.sidebarVisible {
+          WorkspaceSwitcherHUD()
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .allowsHitTesting(app.sidebar.showWorkspaceNumbers || app.sidebar.flashWorkspaceSwitcher)
+        }
         ModalLayer(geometry: geo)
         ToastStackView()
           .frame(width: proxy.size.width, height: proxy.size.height, alignment: .bottom)
