@@ -419,8 +419,15 @@ struct TabFaviconView: View {
   @Environment(\.faviconLoader) private var loader
   @Environment(Palette.self) private var palette
 
+  /// The page's favicon URL, else Google's S2 service for the site.
+  private var faviconSource: URL? {
+    if let f = tab.faviconURL { return f }
+    guard let url = tab.url, ["http", "https"].contains(url.scheme ?? "") else { return nil }
+    return FaviconLoader.faviconURL(forSite: url)
+  }
+
   var body: some View {
-    if let image = tab.liveState.faviconImage ?? tab.faviconURL.flatMap({ loader.entry(for: $0).image }) {
+    if let image = tab.liveState.faviconImage ?? faviconSource.flatMap({ loader.entry(for: $0).image }) {
       Image(nsImage: image)
         .resizable()
         .frame(width: size, height: size)
