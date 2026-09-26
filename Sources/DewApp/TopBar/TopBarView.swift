@@ -21,13 +21,3 @@ struct TopBarView: View {
   }
 }
 
-/// Custom stoplights: 12 pt circles, spacing 7 (raspberry / mandarin / fig). STUB.
-struct TrafficLightsView: View {
-  var body: some View {
-    HStack(spacing: 7) {
-      Circle().fill(Color.accentComplement).frame(width: 12, height: 12)
-      Circle().fill(Color.accentMain).frame(width: 12, height: 12)
-      Circle().fill(Color.accentSide).frame(width: 12, height: 12)
-    }
-  }
-}

@@ -1,0 +1,354 @@
+import AppKit
+import DewCore
+import SwiftUI
+
+// Top-bar tooltips with key-caps. The tooltip is a real `NSPopover` (system chrome and
+// arrow, `.applicationDefined`, animates = "Enable animations") anchored on a non-hit-testable view padded 5 pt
+// around the control. `.top` / `.topTrailing` tips map to `preferredEdge = .minY` on a non-flipped view, i.e. the
+// tip appears BELOW the control with the arrow on top. Show delay 0.3 s (1.5 s with
+// "Reduce hints"); hidden while a modal is up.
+
+/// One tooltip row.
+struct TopBarToolTip: Identifiable, Equatable {
+  var title: String
+  /// SF Symbol shown before the title (20 pt slot).
+  var icon: String?
+  /// Key-cap strings in display order (`["command", "arrow.left"]`, `["shift", "["]`, `["space"]` …).
+  var shortcut: [String]
+
+  init(_ title: String, icon: String? = nil, shortcut: [String] = []) {
+    self.title = title
+    self.icon = icon
+    self.shortcut = shortcut
+  }
+
+  var id: String { title + "." + shortcut.joined(separator: ".") }
+
+  /// Key caps are accent (primary) unless the combo contains shift or → (accentAlt).
+  var keyCapStyle: TopBarKeyCap.Style {
+    shortcut.contains("shift") || shortcut.contains("arrow.right") ? .secondary : .primary
+  }
+}
+
+/// Default shortcuts of the commands the top bar advertises (the default mapping,
+/// rendered through `Shortcut.strings`: modifiers in shift/command/control/option order, then the key).
+enum TopBarShortcut {
+  static let toggleLeftPanel = ["command", "arrow.left"]
+  static let toggleRightPanel = ["command", "arrow.right"]
+  static let lazySearch = ["space"]
+  static let goBack = ["["]
+  static let goForward = ["]"]
+  static let goBackInSide = ["shift", "["]
+  static let goForwardInSide = ["shift", "]"]
+  static let focusMode = ["f"]
+  static let toggleAssistant = ["a"]
+  static let editMainPageLink = ["option", "space"]
+  static let editSidePageLink = ["shift", "option", "space"]
+  static let copyLinkMainPage = ["l"]
+  static let copyLinkSidePage = ["shift", "l"]
+  static let reloadPage = ["command", "r"]
+  static let summarizeMainPage = ["s"]
+  static let summarizeSidePage = ["shift", "s"]
+  static let toggleTagsManager = ["option", "t"]
+  static let togglePipMainPage = ["o"]
+  static let togglePipSidePage = ["shift", "o"]
+}
+
+extension View {
+  /// Old `addToolTip(hovering:reverseToolTips:tipPosition:tooltips:)`.
+  /// - Parameters:
+  ///   - externalHover: hover reported by an AppKit overlay covering the control (replaces SwiftUI hover tracking).
+  ///   - showWhen: extra gate replacing the hover state for showing (the title pill shows its tip only while one of
+  ///     its hover zones is hovered; its own hover still drives the delay).
+  func topBarToolTip(_ tooltips: [TopBarToolTip], reversed: Bool = false, externalHover: Bool? = nil, showWhen: Bool? = nil) -> some View {
+    modifier(TopBarToolTipModifier(tooltips: reversed ? tooltips.reversed() : tooltips, externalHover: externalHover, showWhen: showWhen))
+  }
+}
+
+private struct TopBarToolTipModifier: ViewModifier {
+  @Environment(AppState.self) private var app
+  let tooltips: [TopBarToolTip]
+  let externalHover: Bool?
+  let showWhen: Bool?
+
+  @State private var hovering = false
+  @State private var timeComplete = false
+  @State private var delayTask: Task<Void, Never>?
+
+  func body(content: Content) -> some View {
+    content
+      .onHover { inside in
+        guard externalHover == nil else { return }
+        hoverChanged(inside)
+      }
+      .onChange(of: externalHover) { _, inside in
+        if let inside { hoverChanged(inside) }
+      }
+      .padding(5)
+      .overlay(
+        TopBarToolTipAnchor(isPresented: shouldShow, tooltips: tooltips, palette: app.palette, animates: app.preferences.enableAnimations)
+          .allowsHitTesting(false)
+      )
+      .padding(-5)
+      .onDisappear {
+        delayTask?.cancel()
+        delayTask = nil
+      }
+  }
+
+  private var shouldShow: Bool {
+    (showWhen ?? hovering) && timeComplete && !tooltips.isEmpty && app.modals.current == nil
+  }
+
+  private func hoverChanged(_ inside: Bool) {
+    let inside = inside && !app.sidebar.isDragging
+    timeComplete = false
+    hovering = inside
+    delayTask?.cancel()
+    delayTask = nil
+    guard inside else { return }
+    let delay: Duration = app.preferences.reduceHints ? .milliseconds(1500) : .milliseconds(300)
+    delayTask = Task { @MainActor in
+      do { try await Task.sleep(for: delay) } catch { return }
+      timeComplete = true
+    }
+  }
+}
+
+/// Invisible anchor that owns the `NSPopover`.
+private struct TopBarToolTipAnchor: NSViewRepresentable {
+  let isPresented: Bool
+  let tooltips: [TopBarToolTip]
+  let palette: Palette
+  let animates: Bool
+
+  func makeNSView(context: Context) -> TopBarPassthroughView { TopBarPassthroughView() }
+
+  func updateNSView(_ view: TopBarPassthroughView, context: Context) {
+    let content = AnyView(TopBarToolTipView(tooltips: tooltips).environment(palette))
+    context.coordinator.update(anchor: view, isPresented: isPresented, content: content, animates: animates)
+  }
+
+  static func dismantleNSView(_ view: TopBarPassthroughView, coordinator: Coordinator) {
+    coordinator.close()
+  }
+
+  func makeCoordinator() -> Coordinator { Coordinator() }
+
+  @MainActor
+  final class Coordinator {
+    private var popover: NSPopover?
+    private var controller: TopBarPopoverController?
+
+    func update(anchor: NSView, isPresented: Bool, content: AnyView, animates: Bool) {
+      guard isPresented else {
+        close()
+        return
+      }
+      if let controller {
+        controller.hosting.rootView = content
+        return
+      }
+      guard anchor.window != nil else { return }
+      let controller = TopBarPopoverController(content: content)
+      let popover = NSPopover()
+      popover.behavior = .applicationDefined
+      popover.animates = animates
+      popover.contentViewController = controller
+      popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+      self.popover = popover
+      self.controller = controller
+    }
+
+    func close() {
+      popover?.close()
+      popover = nil
+      controller = nil
+    }
+  }
+}
+
+/// Never hit-testable.
+final class TopBarPassthroughView: NSView {
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Hosts the tooltip content unclipped so its oversized background paints the popover arrow too.
+private final class TopBarPopoverController: NSViewController {
+  let hosting: NSHostingController<AnyView>
+  private var widthConstraint: NSLayoutConstraint?
+  private var heightConstraint: NSLayoutConstraint?
+
+  init(content: AnyView) {
+    hosting = NSHostingController(rootView: content)
+    super.init(nibName: nil, bundle: nil)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { fatalError() }
+
+  override func loadView() {
+    let container = NSView(frame: .zero)
+    container.wantsLayer = true
+    container.layer?.masksToBounds = false
+    container.clipsToBounds = false
+    addChild(hosting)
+    let hostedView = hosting.view
+    hostedView.wantsLayer = true
+    hostedView.layer?.masksToBounds = false
+    hostedView.clipsToBounds = false
+    hostedView.translatesAutoresizingMaskIntoConstraints = false
+    container.addSubview(hostedView)
+    let width = container.widthAnchor.constraint(equalToConstant: 0)
+    let height = container.heightAnchor.constraint(equalToConstant: 0)
+    NSLayoutConstraint.activate([
+      width, height,
+      hostedView.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+      hostedView.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+    ])
+    widthConstraint = width
+    heightConstraint = height
+    view = container
+  }
+
+  override func viewWillLayout() {
+    let size = hosting.view.intrinsicContentSize
+    widthConstraint?.constant = size.width
+    heightConstraint?.constant = size.height
+    super.viewWillLayout()
+  }
+}
+
+/// Tooltip body: rows share the widest row's width; padding 10 × 2, min height 35; background = frame colour,
+/// expanded outward so the popover body and arrow take the theme colour.
+struct TopBarToolTipView: View {
+  let tooltips: [TopBarToolTip]
+  @Environment(Palette.self) private var palette
+
+  var body: some View {
+    let showSpacer = tooltips.contains { !$0.shortcut.isEmpty }
+    VStack(alignment: .center, spacing: 0) {
+      ForEach(tooltips) { tip in
+        HStack(spacing: 0) {
+          if let icon = tip.icon {
+            Image(systemName: icon)
+              .foregroundStyle(Color.primary)
+              .frame(width: 20)
+              .padding(.trailing, 5)
+          }
+          Text(tip.title)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: true)
+            .foregroundStyle(Color.primary)
+          if showSpacer {
+            Spacer()
+          }
+          ForEach(Array(tip.shortcut.enumerated()), id: \.offset) { _, key in
+            TopBarKeyCap(key: key, size: 20, style: tip.keyCapStyle)
+          }
+        }
+        .padding(.vertical, 3)
+        .frame(maxWidth: .infinity, minHeight: showSpacer ? 26 : nil)
+      }
+    }
+    .fixedSize()
+    .padding(.horizontal, 10)
+    .padding(.vertical, 2)
+    .frame(minHeight: 35)
+    .background(palette.background.padding(-80))
+  }
+}
+
+/// Key cap (filled, not highlighted): r3 continuous, height = size, at least square;
+/// fill accent (primary) / accentAlt (secondary); glyph in the frame colour.
+struct TopBarKeyCap: View {
+  enum Style { case primary, secondary }
+
+  let key: String
+  var size: CGFloat = 24
+  var style: Style = .primary
+  @Environment(Palette.self) private var palette
+
+  private enum Kind { case singleCharacter, slash, symbol, specialCharacter }
+
+  private var symbol: String {
+    switch key {
+    case " ": return "space"
+    case "\t": return "tab"
+    case "\r": return "return"
+    case "function": return "globe"
+    case ">": return "chevron.right"
+    case "<": return "chevron.left"
+    case "→": return "arrow.right"
+    case "←": return "arrow.left"
+    case "↑": return "arrow.up"
+    case "↓": return "arrow.down"
+    case "+": return "plus"
+    case "-": return "minus"
+    case "?": return "questionmark"
+    case "!": return "exclamationmark"
+    case "$": return "dollarsign"
+    case "@": return "at"
+    case "click": return "cursorarrow.rays"
+    default: return key.lowercased()
+    }
+  }
+
+  private var kind: Kind {
+    let s = symbol
+    if [";", "[", "]", ",", "space", "tab", "esc", "shift"].contains(s) { return .specialCharacter }
+    if s == "/" { return .slash }
+    if s.count == 1 || s.allSatisfy(\.isNumber) { return .singleCharacter }
+    return .symbol
+  }
+
+  private var fontSize: CGFloat {
+    switch kind {
+    case .specialCharacter, .symbol: return size * 0.7
+    case .singleCharacter, .slash: return size * 0.75
+    }
+  }
+
+  var body: some View {
+    ZStack {
+      Image(systemName: "square.fill")
+        .foregroundStyle(Color.clear)
+        .font(.system(size: size, weight: .regular, design: .monospaced))
+
+      RoundedRectangle(cornerRadius: 3, style: .continuous)
+        .padding(.vertical, 1)
+        .foregroundStyle(style == .primary ? palette.accent : palette.accentAlt)
+        .frame(height: size)
+        .frame(maxWidth: .infinity)
+        .layoutPriority(-1)
+
+      glyph
+        .foregroundStyle(palette.background)
+        .lineLimit(1)
+        .padding(1)
+    }
+    .padding(.horizontal, 2)
+  }
+
+  @ViewBuilder
+  private var glyph: some View {
+    switch kind {
+    case .singleCharacter:
+      Text(symbol.uppercased())
+        .font(.system(size: fontSize, weight: .medium, design: .rounded))
+        .kerning(-0.75)
+    case .slash:
+      Image(systemName: "minus")
+        .font(.system(size: fontSize, weight: .medium, design: .rounded))
+        .rotationEffect(.degrees(120))
+    case .symbol:
+      Image(systemName: symbol)
+        .font(.system(size: fontSize, weight: .bold, design: .rounded))
+    case .specialCharacter:
+      Text(symbol)
+        .font(.system(size: fontSize, weight: .medium, design: .rounded))
+        .padding(.bottom, 2)
+        .padding(.horizontal, 5)
+    }
+  }
+}

@@ -1,0 +1,158 @@
+import AppKit
+import DewCore
+import SwiftUI
+
+// AppKit pieces of the top bar. Hover here comes from `NSTrackingArea`s, which are geometric, so views drawn on top
+// don't block them.
+
+/// Background of a top-bar segment:
+/// dragging it moves the window, a double-click always zooms (ignores the system "double-click to minimize"
+/// setting), a single click makes the window first responder (unfocuses the page), and a
+/// right-click shows "Always show top bar". Also reports pointer hover over the whole segment.
+struct TopBarWindowChrome: NSViewRepresentable {
+  var onHover: @MainActor (Bool) -> Void
+  var alwaysShowTopBar: Bool
+  var setAlwaysShowTopBar: @MainActor (Bool) -> Void
+
+  func makeNSView(context: Context) -> TopBarChromeNSView { TopBarChromeNSView() }
+
+  func updateNSView(_ view: TopBarChromeNSView, context: Context) {
+    view.onHover = onHover
+    view.alwaysShowTopBar = alwaysShowTopBar
+    view.setAlwaysShowTopBar = setAlwaysShowTopBar
+  }
+}
+
+final class TopBarChromeNSView: TopBarTrackingNSView {
+  var alwaysShowTopBar = true
+  var setAlwaysShowTopBar: (@MainActor (Bool) -> Void)?
+
+  override var mouseDownCanMoveWindow: Bool { false }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+  override func mouseDown(with event: NSEvent) {
+    guard let window else { return }
+    if event.clickCount >= 2 {
+      window.zoom(nil)
+      return
+    }
+    window.makeFirstResponder(nil)
+    window.performDrag(with: event)
+  }
+
+  override func menu(for event: NSEvent) -> NSMenu? {
+    TopBarMenus.alwaysShowTopBarMenu(isOn: alwaysShowTopBar, target: self, action: #selector(toggleAlwaysShowTopBar))
+  }
+
+  @objc private func toggleAlwaysShowTopBar() {
+    setAlwaysShowTopBar?(!alwaysShowTopBar)
+  }
+}
+
+@MainActor
+enum TopBarMenus {
+  static func alwaysShowTopBarMenu(isOn: Bool, target: AnyObject, action: Selector) -> NSMenu {
+    let menu = NSMenu()
+    let item = NSMenuItem(title: "Always show top bar", action: action, keyEquivalent: "")
+    item.target = target
+    item.state = isOn ? .on : .off
+    menu.addItem(item)
+    return menu
+  }
+}
+
+/// NSView reporting pointer enter/exit through a tracking area; also reports the initial state when the view appears
+/// under the pointer (a floating top bar revealed by the top-edge hover).
+class TopBarTrackingNSView: NSView {
+  var onHover: (@MainActor (Bool) -> Void)?
+  private var trackingArea: NSTrackingArea?
+  private(set) var isHovering = false
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let trackingArea { removeTrackingArea(trackingArea) }
+    let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+    addTrackingArea(area)
+    trackingArea = area
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    guard window != nil else { return }
+    // Deferred: never mutate SwiftUI state from inside a view update.
+    Task { @MainActor [weak self] in
+      guard let self, let window = self.window else { return }
+      let point = self.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+      if self.bounds.contains(point) { self.setHovering(true) }
+    }
+  }
+
+  override func mouseEntered(with event: NSEvent) { setHovering(true) }
+  override func mouseExited(with event: NSEvent) { setHovering(false) }
+
+  func setHovering(_ hovering: Bool) {
+    guard hovering != isHovering else { return }
+    isHovering = hovering
+    onHover?(hovering)
+  }
+}
+
+/// Click / long-press / hover surface laid over a back or forward button (an
+/// `NSClickGestureRecognizer` + a 0.5 s `NSPressGestureRecognizer`): a click navigates, holding 0.5 s opens the
+/// history menu (the release is then swallowed).
+struct TopBarHistoryButtonSurface: NSViewRepresentable {
+  var onHover: @MainActor (Bool) -> Void
+  var onClick: @MainActor () -> Void
+  var onLongPress: @MainActor (NSView, NSEvent) -> Void
+
+  func makeNSView(context: Context) -> TopBarHistoryButtonNSView { TopBarHistoryButtonNSView() }
+
+  func updateNSView(_ view: TopBarHistoryButtonNSView, context: Context) {
+    view.onHover = onHover
+    view.onClick = onClick
+    view.onLongPress = onLongPress
+  }
+
+  static func dismantleNSView(_ view: TopBarHistoryButtonNSView, coordinator: ()) {
+    view.cancelPress()
+  }
+}
+
+final class TopBarHistoryButtonNSView: TopBarTrackingNSView {
+  var onClick: (@MainActor () -> Void)?
+  var onLongPress: (@MainActor (NSView, NSEvent) -> Void)?
+  private var pressTask: Task<Void, Never>?
+  private var pressEvent: NSEvent?
+  private var longPressFired = false
+
+  static let longPressDuration: Duration = .milliseconds(500)
+
+  override var mouseDownCanMoveWindow: Bool { false }
+
+  override func mouseDown(with event: NSEvent) {
+    longPressFired = false
+    pressEvent = event
+    pressTask?.cancel()
+    pressTask = Task { @MainActor [weak self] in
+      do { try await Task.sleep(for: Self.longPressDuration) } catch { return }
+      guard let self, let event = self.pressEvent else { return }
+      self.longPressFired = true
+      self.pressTask = nil
+      self.onLongPress?(self, event)
+    }
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    let wasLongPress = longPressFired
+    cancelPress()
+    guard !wasLongPress else { return }
+    if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+  }
+
+  func cancelPress() {
+    pressTask?.cancel()
+    pressTask = nil
+    pressEvent = nil
+    longPressFired = false
+  }
+}
