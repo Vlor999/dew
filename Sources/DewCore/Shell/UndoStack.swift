@@ -1,0 +1,87 @@
+import Foundation
+import Observation
+
+/// App-level undo stack for destructive sidebar actions (mark as done, archive/delete workspace,
+/// move to workspace).
+///
+/// Semantics:
+/// - LIFO, at most `maxLength` (50) actions; the oldest fall off.
+/// - When an action becomes older than the most recent `liveLength` (5), its `cleanup` runs once
+///   and it stays undoable until it falls off.
+/// - `stackUndo` chains undo: undoing a stacked action also undoes the one below it, so a batch pushed as
+///   `[first (stackUndo: false), second (stackUndo: true), …]` is restored by a single undo. (The old code
+///   did this by calling `executeUndo()` again from inside each stacked undo closure.)
+///
+/// Not ported: analytics, the walkthrough gate, and the toast presentation
+/// (`presentUndoableNotification`): the caller posts the "Marked as done" toast with an Undo action and
+/// dismisses it when `undo()` runs.
+@MainActor
+@Observable
+public final class UndoStack {
+  public static let maxLength = 50
+  /// Number of most recent actions whose `cleanup` has not run yet.
+  public static let liveLength = 5
+
+  public struct Action: Identifiable {
+    public let id: UUID
+    /// Returned by `undo()` (e.g. for the toast); e.g. "Marked as done".
+    public let title: String
+    /// Identifying properties (e.g. `["action": "Archive workspace", "workspaceId": …]`),
+    /// used with `removeAll(where:)` to drop actions that no longer apply.
+    public let properties: [String: String]
+    /// Undoing this action also undoes the one below it.
+    public let stackUndo: Bool
+    public let undo: @MainActor () -> Void
+    public let cleanup: @MainActor () -> Void
+  }
+
+  /// Oldest first; `last` is undone next.
+  public private(set) var actions: [Action] = []
+
+  public init() {}
+
+  public var canUndo: Bool {
+    !actions.isEmpty
+  }
+
+  /// Pushes an undoable action.
+  public func push(
+    title: String,
+    properties: [String: String] = [:],
+    stackUndo: Bool = false,
+    undo: @escaping @MainActor () -> Void,
+    cleanup: @escaping @MainActor () -> Void = {}
+  ) {
+    let action = Action(id: UUID(), title: title, properties: properties, stackUndo: stackUndo, undo: undo, cleanup: cleanup)
+    actions.append(action)
+
+    // `undoStack.dropLast(UNDO_STACK_PURE_MAX_LENGTH).last?.cleanup()`: the action that just left the
+    // live window gets its cleanup.
+    if actions.count > Self.liveLength {
+      actions[actions.count - 1 - Self.liveLength].cleanup()
+    }
+    if actions.count > Self.maxLength {
+      actions.removeFirst(actions.count - Self.maxLength)
+    }
+  }
+
+  /// Undoes the most recent action, following `stackUndo` chains. Returns the undone (top) action's
+  /// title, or `nil` if the stack is empty.
+  @discardableResult
+  public func undo() -> String? {
+    guard var action = actions.popLast() else { return nil }
+    let title = action.title
+    action.undo()
+    while action.stackUndo, let next = actions.popLast() {
+      next.undo()
+      action = next
+    }
+    return title
+  }
+
+  /// Drops matching actions without running their undo or cleanup,
+  /// e.g. an "Archive workspace" action after the workspace was unarchived manually.
+  public func removeAll(where shouldRemove: (Action) -> Bool) {
+    actions.removeAll(where: shouldRemove)
+  }
+}

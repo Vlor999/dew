@@ -1,0 +1,184 @@
+import CoreGraphics
+import Foundation
+import Observation
+
+/// Right panel (split screen / side views) state.
+///
+
+/// - Width: min 200, initial 400, max = window width × `sideViewType.maxFraction`; anything below 200
+///   becomes 0 (closed). `showing` is `width ≥ 200`.
+/// - Two-step open (`showing = true`): `contentWidth` (the side content's frame) is set first, then
+///   `width` (the hole/card) one `openStepDelay` (10 ms) later, so the main web view is resized once.
+///   Closing sets `width = 0` at once and keeps `contentWidth` until the UI reports the close animation
+///   finished (`closeAnimationDidComplete()`).
+/// - `showHover`: drag-to-split hover mode (dragging a main tab while the panel is closed overlays it).
+///
+/// Persisted keys (native plist values): `rightPanelWidth` (Double), `showRightPanel` (Bool),
+/// `sideViewType` (String raw value; an extension popup persists as "extensions", other modals restore
+/// as `.home`).
+///
+/// Left to the UI/app layer: clearing the extension
+/// popup web view, and moving keyboard focus from the side page to the main page on close. The
+/// translator/Dew Agent popover flags are not here: `LayoutState.showingTranslatorPopover` owns the one
+/// that affects layout.
+@MainActor
+@Observable
+public final class RightPanelState {
+  public static let minWidth: CGFloat = 200
+  public static let initialWidth: CGFloat = 400
+  /// Delay between setting `contentWidth` and `width` when opening.
+  public static let openStepDelay: Duration = .milliseconds(10)
+
+  enum DefaultsKey {
+    static let width = "rightPanelWidth"
+    static let showing = "showRightPanel"
+    static let sideViewType = "sideViewType"
+  }
+
+  @ObservationIgnored private let defaults: UserDefaults
+  @ObservationIgnored private let scheduler: any ShellScheduler
+  /// Current main-window width, or `nil` when unknown (then only the minimum applies).
+  @ObservationIgnored public var windowWidthProvider: @MainActor () -> CGFloat?
+  @ObservationIgnored private var pendingOpen: ScheduledWork?
+  @ObservationIgnored private var contentCollapsePending = false
+
+  /// - Parameters:
+  ///   - defaults: store for the persisted keys (inject a named suite in tests).
+  ///   - scheduler: runs the 10 ms second step of the two-step open.
+  ///   - windowWidth: provider of the main window's width (`NSWindow.frame.width`).
+  public init(
+    defaults: UserDefaults,
+    scheduler: any ShellScheduler,
+    windowWidth: @escaping @MainActor () -> CGFloat? = { nil }
+  ) {
+    self.defaults = defaults
+    self.scheduler = scheduler
+    self.windowWidthProvider = windowWidth
+
+    let savedWidth = ShellDefaults.double(defaults, DefaultsKey.width).map { CGFloat($0) } ?? Self.initialWidth
+    let savedShowing = ShellDefaults.bool(defaults, DefaultsKey.showing) ?? false
+    let initialWidth = savedShowing ? savedWidth : 0
+
+    self.savedWidth = savedWidth
+    self.storedWidth = initialWidth
+    self.contentWidth = initialWidth
+    let restoredType = ShellDefaults.string(defaults, DefaultsKey.sideViewType) ?? SideViewType.home.rawValue
+    self.sideViewType = SideViewType(rawValue: restoredType) ?? .home
+  }
+
+  // MARK: - Side view type
+
+  /// What the panel shows. Persisted; an extension popup is persisted as `.extensions`.
+  public var sideViewType: SideViewType {
+    didSet {
+      let persisted: SideViewType
+      if case .modal(.extensionPopup) = sideViewType {
+        persisted = .extensions
+      } else {
+        persisted = sideViewType
+      }
+      ShellDefaults.set(persisted.rawValue, defaults, DefaultsKey.sideViewType)
+    }
+  }
+
+  // MARK: - Width
+
+  /// Last requested visible width (restored on open). This is the requested value
+  /// before the window clamp, so a narrow side view (0.22) does not shrink the width restored later for
+  /// a wide one (0.40).
+  public private(set) var savedWidth: CGFloat
+
+  private var storedWidth: CGFloat
+
+  /// Width of the side card / hole. Setting it (live resize) also moves `contentWidth`, clamps to
+  /// `maxWidth`, and treats anything below 200 as closed (0).
+  public var width: CGFloat {
+    get { storedWidth }
+    set { applyWidth(newValue, updatesContent: true) }
+  }
+
+  /// Frame width of the side content. Leads `width` when opening and trails it when closing.
+  public private(set) var contentWidth: CGFloat
+
+  /// Drag-to-split hover mode: the panel overlays the main card while a main tab is dragged over it.
+  public var showHover: Bool = false
+
+  /// `windowWidth × sideViewType.maxFraction`, or `.infinity` when the window width is unknown.
+  public var maxWidth: CGFloat {
+    (windowWidthProvider() ?? .infinity) * sideViewType.maxFraction
+  }
+
+  /// Handle-drag rubber band: past `maxWidth` the width grows as `max + sqrt(overshoot)`.
+  public func rubberBandedWidth(_ proposed: CGFloat) -> CGFloat {
+    LayoutState.rubberBandedWidth(proposed, limit: maxWidth)
+  }
+
+  /// `width ≥ 200`. Setting `true` runs the two-step open to `savedWidth`; `false` closes (an extension
+  /// popup side view falls back to `.extensions`).
+  public var showing: Bool {
+    get { storedWidth >= Self.minWidth }
+    set { setShowing(newValue) }
+  }
+
+  /// Completes a close: collapses `contentWidth` to 0 once the UI's close animation has finished.
+  /// No-op if the panel was reopened in the meantime.
+  public func closeAnimationDidComplete() {
+    guard contentCollapsePending else { return }
+    contentCollapsePending = false
+    contentWidth = 0
+  }
+
+  private func setShowing(_ newValue: Bool) {
+    if !newValue, case .modal(.extensionPopup) = sideViewType, showing {
+      sideViewType = .extensions
+    }
+
+    // A pending open step is cancelled: closing within those 10 ms (the panel still "not showing") keeps it shut.
+    let wasOpening = pendingOpen != nil
+    pendingOpen?.cancel()
+    pendingOpen = nil
+    contentCollapsePending = false
+
+    guard showing != newValue else {
+      if wasOpening && !newValue {
+        contentWidth = storedWidth
+      }
+      return
+    }
+
+    if newValue {
+      contentWidth = clampedWidth(savedWidth)
+      pendingOpen = scheduler.schedule(after: Self.openStepDelay) { [weak self] in
+        guard let self else { return }
+        pendingOpen = nil
+        applyWidth(savedWidth, updatesContent: false)
+      }
+    } else {
+      applyWidth(0, updatesContent: false)
+      contentCollapsePending = true
+    }
+  }
+
+  private func clampedWidth(_ proposed: CGFloat) -> CGFloat {
+    let width = min(proposed, maxWidth)
+    return width >= Self.minWidth ? width : 0
+  }
+
+  private func applyWidth(_ proposed: CGFloat, updatesContent: Bool) {
+    let width = clampedWidth(proposed)
+
+    // Persisted from the requested value (see `savedWidth`).
+    let requestedShowing = proposed >= Self.minWidth && proposed.isFinite
+    ShellDefaults.set(requestedShowing, defaults, DefaultsKey.showing)
+    if requestedShowing {
+      ShellDefaults.set(Double(proposed), defaults, DefaultsKey.width)
+      savedWidth = proposed
+    }
+
+    storedWidth = width
+    if updatesContent {
+      // The clamped value, never the requested one.
+      contentWidth = width
+    }
+  }
+}

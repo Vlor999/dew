@@ -1,0 +1,134 @@
+import XCTest
+@testable import DewCore
+
+/// New tests for the `UndoManager.swift` port: LIFO, max 50, cleanup after the most recent 5,
+/// stacked (batch) undo via `stackUndo`, removal.
+@MainActor
+final class UndoStackTests: XCTestCase {
+  private func push(_ stack: UndoStack, _ title: String, stackUndo: Bool = false, log: ShellCallLog, properties: [String: String] = [:]) {
+    stack.push(
+      title: title,
+      properties: properties,
+      stackUndo: stackUndo,
+      undo: { log.record("undo \(title)") },
+      cleanup: { log.record("cleanup \(title)") }
+    )
+  }
+
+  func testUndoOnEmptyStackReturnsNil() {
+    let stack = UndoStack()
+    XCTAssertFalse(stack.canUndo)
+    XCTAssertNil(stack.undo())
+  }
+
+  func testUndoIsLIFOAndReturnsTitle() {
+    let stack = UndoStack()
+    let log = ShellCallLog()
+    push(stack, "a", log: log)
+    push(stack, "b", log: log)
+    XCTAssertTrue(stack.canUndo)
+
+    XCTAssertEqual(stack.undo(), "b")
+    XCTAssertEqual(stack.undo(), "a")
+    XCTAssertNil(stack.undo())
+    XCTAssertEqual(log.entries, ["undo b", "undo a"])
+  }
+
+  func testStackIsCappedAt50() {
+    let stack = UndoStack()
+    let log = ShellCallLog()
+    for index in 0..<60 {
+      push(stack, "\(index)", log: log)
+    }
+
+    XCTAssertEqual(stack.actions.count, UndoStack.maxLength)
+    XCTAssertEqual(stack.actions.first?.title, "10")
+    XCTAssertEqual(stack.actions.last?.title, "59")
+  }
+
+  func testCleanupRunsWhenActionLeavesTheMostRecentFive() {
+    let stack = UndoStack()
+    let log = ShellCallLog()
+    for index in 0..<5 {
+      push(stack, "\(index)", log: log)
+    }
+    XCTAssertEqual(log.entries, [], "the 5 most recent actions keep their state")
+
+    push(stack, "5", log: log)
+    XCTAssertEqual(log.entries, ["cleanup 0"])
+
+    push(stack, "6", log: log)
+    XCTAssertEqual(log.entries, ["cleanup 0", "cleanup 1"])
+  }
+
+  func testEveryActionIsCleanedUpExactlyOnce() {
+    let stack = UndoStack()
+    let log = ShellCallLog()
+    for index in 0..<60 {
+      push(stack, "\(index)", log: log)
+    }
+    XCTAssertEqual(log.entries, (0..<55).map { "cleanup \($0)" })
+  }
+
+  func testCleanedUpActionIsStillUndoable() {
+    let stack = UndoStack()
+    let log = ShellCallLog()
+    for index in 0..<6 {
+      push(stack, "\(index)", log: log)
+    }
+    for _ in 0..<6 {
+      stack.undo()
+    }
+    XCTAssertEqual(log.entries.last, "undo 0")
+    XCTAssertEqual(log.entries.filter { $0.hasPrefix("cleanup") }, ["cleanup 0"])
+  }
+
+  func testUndoneActionsAreNotCleanedUp() {
+    let stack = UndoStack()
+    let log = ShellCallLog()
+    for index in 0..<3 {
+      push(stack, "\(index)", log: log)
+    }
+    stack.undo()
+    for index in 3..<6 {
+      push(stack, "\(index)", log: log)
+    }
+    // Live: 0 1 3 4 5 — nothing left the window.
+    XCTAssertTrue(log.entries.filter { $0.hasPrefix("cleanup") }.isEmpty)
+  }
+
+  func testStackedUndoRestoresTheWholeBatch() {
+    let stack = UndoStack()
+    let log = ShellCallLog()
+    push(stack, "earlier", log: log)
+    push(stack, "tab 0", stackUndo: false, log: log)
+    push(stack, "tab 1", stackUndo: true, log: log)
+    push(stack, "tab 2", stackUndo: true, log: log)
+
+    XCTAssertEqual(stack.undo(), "tab 2")
+
+    XCTAssertEqual(log.entries, ["undo tab 2", "undo tab 1", "undo tab 0"])
+    XCTAssertEqual(stack.actions.map(\.title), ["earlier"], "the chain stops at the first non-stacked action")
+  }
+
+  func testStackedActionAtBottomOfStackStopsCleanly() {
+    let stack = UndoStack()
+    let log = ShellCallLog()
+    push(stack, "only", stackUndo: true, log: log)
+    XCTAssertEqual(stack.undo(), "only")
+    XCTAssertEqual(log.entries, ["undo only"])
+    XCTAssertFalse(stack.canUndo)
+  }
+
+  func testRemoveAllWhereDropsWithoutRunningClosures() {
+    let stack = UndoStack()
+    let log = ShellCallLog()
+    push(stack, "archive", log: log, properties: ["action": "Archive workspace", "workspaceId": "w1"])
+    push(stack, "done", log: log, properties: ["action": "Mark tab as done", "tabId": "t1"])
+
+    stack.removeAll { $0.properties["action"] == "Archive workspace" && $0.properties["workspaceId"] == "w1" }
+
+    XCTAssertEqual(stack.actions.map(\.title), ["done"])
+    XCTAssertTrue(log.entries.isEmpty)
+  }
+}

@@ -1,0 +1,211 @@
+import Foundation
+import Observation
+
+/// A bottom-center toast.
+///
+/// The download toast carries `progress` (updated via `ToastCenter.update(id:_:)`), not the download itself.
+public struct Toast: Identifiable, Sendable {
+  /// Icon tint: success (teal) / failure (alertRed) for positive / negative sentiment, otherwise the
+  /// theme accent (primary-page toast) or accentAlt (side-page toast).
+  public enum IconColorRole: Hashable, Sendable {
+    case success, failure, accent, accentAlt
+  }
+
+  /// Main action pill ("Undo ⌘Z", "Open →"). Performing it also dismisses the toast.
+  public struct Action: Sendable {
+    public var title: String
+    /// Key caps shown after the title (e.g. `["command", "Z"]`); empty shows an `arrow.right` instead.
+    public var shortcutHint: [String]
+    public var perform: @MainActor @Sendable () -> Void
+
+    public init(title: String, shortcutHint: [String] = [], perform: @escaping @MainActor @Sendable () -> Void) {
+      self.title = title
+      self.shortcutHint = shortcutHint
+      self.perform = perform
+    }
+  }
+
+  public static let defaultIcon = "bell.circle.fill"
+
+  public let id: String
+  public var title: String
+  public var text: String
+  /// SF Symbol name.
+  public var icon: String
+  public var iconColorRole: IconColorRole
+  /// Sticky toasts survive auto-dismiss (e.g. an in-progress download).
+  public var sticky: Bool
+  /// Shows the ✕ button. Any toast with a dismiss button lengthens the auto-dismiss delay to 3.5 s.
+  public var showsDismissButton: Bool
+  public var action: Action?
+  /// Download progress 0…1, or `nil` for no progress bar.
+  public var progress: Double?
+
+  /// - Parameter showsDismissButton: defaults to `sticky || action == nil`.
+  public init(
+    id: String = UUID().uuidString,
+    title: String,
+    text: String = "",
+    icon: String = Toast.defaultIcon,
+    iconColorRole: IconColorRole = .accent,
+    sticky: Bool = false,
+    showsDismissButton: Bool? = nil,
+    action: Action? = nil,
+    progress: Double? = nil
+  ) {
+    self.id = id
+    self.title = title
+    self.text = text
+    self.icon = icon
+    self.iconColorRole = iconColorRole
+    self.sticky = sticky
+    self.showsDismissButton = showsDismissButton ?? (sticky || action == nil)
+    self.action = action
+    self.progress = progress
+  }
+}
+
+/// Toast stack with auto-dismiss, hover and "Clear all".
+///
+/// - The UI shows the last `visibleLimit` (5) toasts (`visibleToasts`); older ones stay in `toasts`
+///   so a sticky toast pushed out of view
+///   reappears once newer ones clear.
+/// - Non-sticky toasts auto-dismiss 2.5 s (3.5 s if any toast has a dismiss button) after the LAST
+///   add/remove. Hovering the stack pauses auto-dismiss; un-hovering restarts the full delay.
+/// - Hovering for 0.4 s reveals the "Clear all" capsule (`showsClearAll`).
+///
+/// Regressions avoided here:
+/// - Orphaned dismissal handle: the old task ran `clearNonStickyNotifications()` (which rescheduled)
+///   and then set the handle to nil, orphaning the new task so hover could no longer cancel it. Here
+///   the handle is cleared before clearing, and nothing is scheduled when only sticky toasts remain.
+/// - "Clear all" capsule stuck visible: un-hovering within 0.4 s cancels the pending reveal.
+@MainActor
+@Observable
+public final class ToastCenter {
+  public static let visibleLimit = 5
+  public static let dismissDelay: Duration = .milliseconds(2500)
+  public static let dismissDelayWithDismissButton: Duration = .milliseconds(3500)
+  public static let clearAllRevealDelay: Duration = .milliseconds(400)
+
+  @ObservationIgnored private let scheduler: any ShellScheduler
+  @ObservationIgnored private var dismissalWork: ScheduledWork?
+  @ObservationIgnored private var clearAllWork: ScheduledWork?
+
+  public init(scheduler: any ShellScheduler) {
+    self.scheduler = scheduler
+  }
+
+  /// All live toasts, oldest first.
+  public private(set) var toasts: [Toast] = []
+
+  /// The toasts to render (the most recent `visibleLimit`), oldest first.
+  public var visibleToasts: [Toast] {
+    Array(toasts.suffix(Self.visibleLimit))
+  }
+
+  /// Pointer is over the toast stack. Pauses auto-dismiss and drives the "Clear all" reveal.
+  public var isHovered: Bool = false {
+    didSet {
+      guard oldValue != isHovered else { return }
+      clearAllWork?.cancel()
+      clearAllWork = nil
+      if isHovered {
+        clearAllWork = scheduler.schedule(after: Self.clearAllRevealDelay) { [weak self] in
+          guard let self else { return }
+          clearAllWork = nil
+          showsClearAll = true
+        }
+      } else {
+        showsClearAll = false
+      }
+      scheduleDismissal()
+    }
+  }
+
+  /// Auto-dismiss is allowed (not paused by hover).
+  public var canDismiss: Bool {
+    !isHovered
+  }
+
+  /// "Clear all" capsule is visible (after hovering the stack for 0.4 s).
+  public private(set) var showsClearAll: Bool = false
+
+  /// An auto-dismiss is pending.
+  public var isDismissalScheduled: Bool {
+    dismissalWork != nil
+  }
+
+  // MARK: - Mutations
+
+  /// Adds a toast. Ignored (returns `false`) if a toast with the same id is already live.
+  @discardableResult
+  public func post(_ toast: Toast) -> Bool {
+    guard !toasts.contains(where: { $0.id == toast.id }) else { return false }
+    toasts.append(toast)
+    scheduleDismissal()
+    return true
+  }
+
+  /// Removes a toast (✕ button, or programmatic cancel such as after an undo).
+  public func dismiss(id: Toast.ID) {
+    guard toasts.contains(where: { $0.id == id }) else { return }
+    toasts.removeAll { $0.id == id }
+    scheduleDismissal()
+  }
+
+  /// Performs a toast's main action and dismisses it.
+  public func performAction(id: Toast.ID) {
+    guard let action = toasts.first(where: { $0.id == id })?.action else { return }
+    dismiss(id: id)
+    action.perform()
+  }
+
+  /// Removes every non-sticky toast (what auto-dismiss does).
+  public func clearNonSticky() {
+    guard toasts.contains(where: { !$0.sticky }) else { return }
+    toasts.removeAll { !$0.sticky }
+    scheduleDismissal()
+  }
+
+  /// "Clear all": removes every toast, including sticky ones, and resets the hover state.
+  public func clearAll() {
+    toasts.removeAll()
+    showsClearAll = false
+    isHovered = false
+    scheduleDismissal()
+  }
+
+  /// Edits a live toast in place (download progress, title after completion). Returns `false` if no
+  /// toast has that id. Content-only edits do not restart the auto-dismiss timer (progress ticks would
+  /// otherwise keep every toast alive); changing `sticky`/`showsDismissButton` does.
+  @discardableResult
+  public func update(id: Toast.ID, _ mutate: (inout Toast) -> Void) -> Bool {
+    guard let index = toasts.firstIndex(where: { $0.id == id }) else { return false }
+    var toast = toasts[index]
+    let before = (toast.sticky, toast.showsDismissButton)
+    mutate(&toast)
+    toasts[index] = toast
+    if (toast.sticky, toast.showsDismissButton) != before {
+      scheduleDismissal()
+    }
+    return true
+  }
+
+  // MARK: - Auto-dismiss
+
+  /// (Re)starts the auto-dismiss timer from now. Cancels any pending one first; schedules nothing when
+  /// paused or when there is no non-sticky toast to clear.
+  func scheduleDismissal() {
+    dismissalWork?.cancel()
+    dismissalWork = nil
+    guard canDismiss, toasts.contains(where: { !$0.sticky }) else { return }
+
+    let delay = toasts.contains { $0.showsDismissButton } ? Self.dismissDelayWithDismissButton : Self.dismissDelay
+    dismissalWork = scheduler.schedule(after: delay) { [weak self] in
+      guard let self else { return }
+      // Clear the handle BEFORE clearing so a reschedule from clearNonSticky() is kept (not orphaned).
+      dismissalWork = nil
+      clearNonSticky()
+    }
+  }
+}
