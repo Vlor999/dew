@@ -459,7 +459,8 @@ final class TwinBreadcrumb: NSView {
 
   func show(_ workspace: Workspace, opacity: Double, appearance: NSAppearance, scale: CGFloat) {
     let shown = workspace.workspaceIcon
-    iconBox = shown.isIconLike ? 20 : 16
+    // `WorkspaceIcon.isIconLike`: emoji and symbols in a 20 pt box, images 16 pt.
+    if case .symbolOrEmoji = shown { iconBox = 20 } else { iconBox = 16 }
     let ink = NSColor.labelColor.opacity(opacity)
     if let drawn = TwinWorkspaceIcon.draw(shown, color: ink, fontSize: 13, weight: .medium, box: iconBox, imageCornerRadius: 4,
                                           maxGlyphWidth: nil, appearance: appearance, scale: scale) {
