@@ -6,6 +6,7 @@ import DewCore
 /// primary 62 %, on the rows' text edge) 8 pt over a rounded card (primary 4.5 % with a primary 8 % edge, r10); a card's
 /// rows are a title (13 pt) and an optional grey subtitle (11 pt) with one control on the right edge, 14 pt in and 10
 /// above and below (at least 40 pt), split by hairlines (primary 7 %, from the text edge).
+@MainActor
 enum TwinSettings {
   static let titleFont = NSFont.systemFont(ofSize: 13)
   static let subtitleFont = NSFont.systemFont(ofSize: 11)
