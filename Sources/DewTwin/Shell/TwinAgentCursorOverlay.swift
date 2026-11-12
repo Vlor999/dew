@@ -194,7 +194,7 @@ final class TwinAgentPointer: NSView {
   private let glyph = CALayer()
   private let dartEdge = CAShapeLayer()
   private let dart = CAShapeLayer()
-  private let tag = NSView()
+  private let tagView = NSView()
   private let tagGlass = CALayer()
   private let tagTint = CALayer()
   private let dot = CALayer()
@@ -225,17 +225,17 @@ final class TwinAgentPointer: NSView {
     glyph.shadowOpacity = 0.3
     glyph.shadowRadius = 2
     glyph.shadowOffset = CGSize(width: 0, height: -1)
-    tag.wantsLayer = true
-    tag.layer?.cornerRadius = Metrics.tabRowCornerRadius
-    tag.layer?.cornerCurve = .continuous
-    tag.layer?.masksToBounds = true
-    tag.layer?.addSublayer(tagGlass)
-    tag.layer?.addSublayer(tagTint)
+    tagView.wantsLayer = true
+    tagView.layer?.cornerRadius = Metrics.tabRowCornerRadius
+    tagView.layer?.cornerCurve = .continuous
+    tagView.layer?.masksToBounds = true
+    tagView.layer?.addSublayer(tagGlass)
+    tagView.layer?.addSublayer(tagTint)
     dot.cornerRadius = 3
-    tag.layer?.addSublayer(dot)
+    tagView.layer?.addSublayer(dot)
     name.font = .systemFont(ofSize: 11, weight: .semibold)
-    tag.addSubview(name)
-    addSubview(tag)
+    tagView.addSubview(name)
+    addSubview(tagView)
   }
 
   @available(*, unavailable)
@@ -274,7 +274,7 @@ final class TwinAgentPointer: NSView {
     dot.backgroundColor = colour.cgColor
     name.frame = CGRect(x: 8 + 6 + 5 - 2, y: (20 - ns.height) / 2, width: ns.width, height: ns.height)
     let size = CGSize(width: max(TwinAgentShapes.dartSize.width, 9 + tagSize.width), height: TwinAgentShapes.dartSize.height + 1 + 2 + 20)
-    tag.frame = CGRect(x: 9, y: TwinAgentShapes.dartSize.height + 1 + 2, width: tagSize.width, height: tagSize.height)
+    tagView.frame = CGRect(x: 9, y: TwinAgentShapes.dartSize.height + 1 + 2, width: tagSize.width, height: tagSize.height)
     sway.frame = CGRect(origin: .zero, size: TwinAgentShapes.dartSize)
     glyph.position = .zero
     // Where it goes: glides there, leaning into the move.
