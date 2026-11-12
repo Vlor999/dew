@@ -201,8 +201,8 @@ final class TwinSignInCard: NSView, NSTextFieldDelegate {
 
   private func confirmLink(_ account: DewAccount, email address: String) -> NSView {
     var rows = step("Sign in to Dew?", "A sign-in link for **\(address)** was opened. Only continue if you asked for this link.")
-    if app.accountData?.signInOpensOtherData(email: address) == true {
-      rows.append(.init(TwinTextRow(AlertCatalogue.downloadsStop(app.activeDownloadCount), font: .systemFont(ofSize: 14), color: .secondaryLabelColor), 8))
+    if app.accountData?.signInOpensOtherData(email: address) == true, let line = AlertCatalogue.downloadsStop(app.activeDownloadCount) {
+      rows.append(.init(TwinTextRow(line, font: .systemFont(ofSize: 14), color: .secondaryLabelColor), 8))
     }
     let confirm = TwinSignInButton(kind: .primary, title: "Sign in as \(address)") { [weak self] in
       guard let self, self.confirmEnabled else { return }
