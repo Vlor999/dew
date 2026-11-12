@@ -7,6 +7,7 @@ import DewCore
 
 final class WorkspaceRowView: NSView {
   func planChanged() { TwinStub.notBuilt("workspace row") }
+  var dripTimeScale: Double = 1
   func layoutMovedWhileOpen() {}
   func revealCurrent() {}
   func reveal(_ workspace: Workspace) {}
