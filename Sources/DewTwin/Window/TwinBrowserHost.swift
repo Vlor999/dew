@@ -153,7 +153,7 @@ final class TwinQuickSearchPanelView: NSView {
   private let maxHeight: CGFloat
   private let resized: @MainActor (CGSize) -> Void
   private let closed: @MainActor () -> Void
-  private let shadow = TwinCardShadow(style: .glassPanel)
+  private let barShadow = TwinCardShadow(style: .glassPanel)
   private var bar: TwinLazySearch?
   private var barModalID: UUID?
   private var observation: TwinObservation?
@@ -169,7 +169,7 @@ final class TwinQuickSearchPanelView: NSView {
     self.closed = closed
     super.init(frame: .zero)
     wantsLayer = true
-    addSubview(shadow)
+    addSubview(barShadow)
     observation = TwinObservation(read: { [weak self] in
       guard let self else { return }
       _ = self.system.env.modals.modal
@@ -213,9 +213,9 @@ final class TwinQuickSearchPanelView: NSView {
 
   override func layout() {
     super.layout()
-    shadow.frame = bounds
+    barShadow.frame = bounds
     guard let bar, let modal = system.env.modals.modal else {
-      shadow.isHidden = true
+      barShadow.isHidden = true
       return
     }
     let dimensions = ModalLayout.dimensions(for: modal)
@@ -224,8 +224,8 @@ final class TwinQuickSearchPanelView: NSView {
     let height = min(dimensions.height ?? bar.fittingHeight, maxHeight)
     let inset = QuickSearchPanel.cornerInset
     bar.frame = CGRect(x: bounds.width - inset - width, y: inset, width: width, height: height)
-    shadow.isHidden = false
-    shadow.show([TwinCardShadow.Card(rect: bar.frame.insetBy(dx: 1, dy: 1), cornerRadius: 13, coverRadius: 13)], animation: nil)
+    barShadow.isHidden = false
+    barShadow.show([TwinCardShadow.Card(rect: bar.frame.insetBy(dx: 1, dy: 1), cornerRadius: 13, coverRadius: 13)], animation: nil)
     let size = CGSize(width: width, height: height)
     if reported != size {
       reported = size
