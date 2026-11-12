@@ -59,7 +59,7 @@ final class TwinPanelGlass: NSView {
     super.layout()
     let appearance = effectiveAppearance
     let dark = ColorMath.isDark(appearance)
-    if let glass = glass as? NSGlassEffectView {
+    if #available(macOS 26.0, *), let glass = glass as? NSGlassEffectView {
       glass.frame = bounds
       glass.cornerRadius = cornerRadius
       fill.frame = glass.bounds
