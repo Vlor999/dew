@@ -47,10 +47,11 @@ enum TwinMenus {
     item.image ?? item.systemImage.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
   }
 
+  @MainActor
   private final class Target: NSObject {
     let perform: @MainActor () -> Void
     init(_ perform: @escaping @MainActor () -> Void) { self.perform = perform }
-    @objc func run() { MainActor.assumeIsolated { perform() } }
+    @objc func run() { perform() }
   }
 }
 
