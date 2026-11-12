@@ -58,7 +58,7 @@ final class TwinPromptCard: NSView {
     glass.cornerRadius = 18
     glass.rimInset = 1
     addSubview(glass)
-    layer?.addSublayer(icon)
+    layer?.addSublayer(self.icon)
     self.title.stringValue = title ?? ""
     self.title.font = .boldSystemFont(ofSize: 22)
     self.title.alignment = .center
@@ -285,7 +285,7 @@ final class TwinPromptCard: NSView {
 @MainActor
 enum TwinPrompts {
   static func view(for modal: ModalPresenter.Modal, presenter: ModalPresenter, app: AppState) -> NSView {
-    let dismiss = { [weak presenter] in presenter?.remove(id: modal.id) }
+    let dismiss: () -> Void = { [weak presenter] in presenter?.remove(id: modal.id) }
     switch modal {
     case .confirmation(let request):
       if !request.items.isEmpty { TwinStub.notBuilt("confirmation items") }
