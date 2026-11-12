@@ -14,7 +14,7 @@ final class TwinModalLayer: NSView {
   private let app: AppState
   private let system: CommandSystem
   private let backdrop = Backdrop()
-  private let shadow = TwinCardShadow(style: .glassPanel)
+  private let panelShadow = TwinCardShadow(style: .glassPanel)
   private var content: NSView?
   private var contentID: UUID?
   private var shown = false
@@ -31,7 +31,7 @@ final class TwinModalLayer: NSView {
     backdrop.isHidden = true
     backdrop.tap = { [weak system] in system?.env.modals.clickOut(keyboardShortcut: false) }
     addSubview(backdrop)
-    addSubview(shadow)
+    addSubview(panelShadow)
     system.modalHostingView = self
     observation = TwinObservation(read: { [weak self] in
       guard let self else { return }
@@ -116,7 +116,7 @@ final class TwinModalLayer: NSView {
     backdrop.frame = bounds
     let modals = system.env.modals
     guard let content, let modal = modals.modal else {
-      shadow.isHidden = true
+      panelShadow.isHidden = true
       return
     }
     let dimensions = ModalLayout.dimensions(for: modal)
@@ -132,11 +132,11 @@ final class TwinModalLayer: NSView {
     content.frame = CGRect(x: ((bounds.width - width) / 2).rounded(), y: top, width: width, height: height)
     // `glassPanelShadow`: around the panel's glass, 1 pt in (its rim inset), outside it only.
     if LiquidGlass.isAvailable {
-      shadow.isHidden = false
-      shadow.frame = bounds
-      shadow.show([TwinCardShadow.Card(rect: content.frame.insetBy(dx: 1, dy: 1), cornerRadius: 13, coverRadius: 13)], animation: nil)
+      panelShadow.isHidden = false
+      panelShadow.frame = bounds
+      panelShadow.show([TwinCardShadow.Card(rect: content.frame.insetBy(dx: 1, dy: 1), cornerRadius: 13, coverRadius: 13)], animation: nil)
     } else {
-      shadow.isHidden = true
+      panelShadow.isHidden = true
       TwinStub.notBuilt("modal elevation before macOS 26")
     }
   }
