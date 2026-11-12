@@ -53,7 +53,7 @@ final class TwinErrorPage: NSView {
     guard window != nil, !appeared else { return }
     appeared = true
     layoutSubtreeIfNeeded()
-    guard let layer = column.layer, let motion = AnimationPolicy.app(.spring()) else { return }
+    guard let layer = column.layer, let motion = AnimationPolicy.app(.spring) else { return }
     // Scaled about its middle from 1 %, faded in.
     let mid = CGPoint(x: column.bounds.midX, y: column.bounds.midY)
     let small = CATransform3DConcat(CATransform3DConcat(CATransform3DMakeTranslation(-mid.x, -mid.y, 0), CATransform3DMakeScale(0.01, 0.01, 1)),
