@@ -32,10 +32,10 @@ struct PaneToolbarTint: Equatable {
         let scheme: ColorScheme = appearance.prefersLightScheme ? .light : .dark
         switch appearance {
         case .solid(let rgba):
-          self.init(color: NSColor(themeRGBA: rgba), colorScheme: scheme)
+          self.init(color: NSColor.theme(rgba), colorScheme: scheme)
           ink = ToolbarInk(backgrounds: [rgba], isDark: scheme == .dark)
         case .gradient:
-          self.init(color: NSColor(themeRGBA: appearance.color(at: 0.5)), colorScheme: scheme)
+          self.init(color: NSColor.theme(appearance.color(at: 0.5)), colorScheme: scheme)
           ink = ToolbarInk(backgrounds: (0...8).map { appearance.color(at: Double($0) / 8) }, isDark: scheme == .dark)
         }
         self.appearance = appearance

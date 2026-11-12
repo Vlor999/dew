@@ -13,6 +13,9 @@ public enum ColorScheme: Hashable, Sendable, CaseIterable {
 }
 
 extension NSColor {
+  /// A theme-maths colour (extended sRGB), public for the twin's app module (`NSColor(themeRGBA:)` is DewCore's own).
+  public static func theme(_ rgba: RGBA) -> NSColor { NSColor(themeRGBA: rgba) }
+
   /// A colour whose value is computed per appearance (`NSColor(name:dynamicProvider:)`).
   public static func dynamic(_ provider: @escaping @Sendable (NSAppearance) -> NSColor) -> NSColor {
     NSColor(name: nil, dynamicProvider: provider)
