@@ -35,7 +35,7 @@ final class TwinSettingsListPage: NSView {
   private let back: TwinBackLink?
   private let intro = NSTextField(wrappingLabelWithString: "")
   private let search: TwinPrefSearchField
-  let menu: TwinSettingsMenuButton
+  let menuButton: TwinSettingsMenuButton
   private let empty = NSTextField(labelWithString: "")
   private let loading = TwinLoadingText(text: "loading")
   private let scroll = NSScrollView()
@@ -59,7 +59,7 @@ final class TwinSettingsListPage: NSView {
     self.build = build
     self.back = back.map { TwinBackLink(title: $0.title, id: $0.id, action: $0.action) }
     search = TwinPrefSearchField(app: app, placeholder: placeholder)
-    menu = TwinSettingsMenuButton(app: app)
+    menuButton = TwinSettingsMenuButton(app: app)
     super.init(frame: .zero)
     wantsLayer = true
     if let b = self.back { addSubview(b) }
@@ -67,7 +67,7 @@ final class TwinSettingsListPage: NSView {
     addSubview(intro)
     search.changed = { [weak self] in self?.reload() }
     addSubview(search)
-    addSubview(menu)
+    addSubview(menuButton)
     empty.font = TwinSettings.titleFont
     empty.alignment = .center
     addSubview(empty)
@@ -113,7 +113,7 @@ final class TwinSettingsListPage: NSView {
     intro.stringValue = content.intro
     state = content.state
     action = content.action
-    menu.model = content.menu
+    menuButton.model = content.menu
     let old = actionLabel.stringValue
     actionLabel.stringValue = content.actionTitle
     actionButton.setAccessibilityLabel(content.actionTitle)
@@ -168,10 +168,10 @@ final class TwinSettingsListPage: NSView {
     y += 6 + ih + 6 + 5
     // The search field and the menu (32 pt), on one baseline, 5 pt apart; 10 pt over the list.
     let fs = search.fittingSize
-    let ms = menu.fittingSize
+    let ms = menuButton.fittingSize
     let lineHeight = max(fs.height, ms.height)
-    menu.frame = CGRect(x: width - ms.width, y: y + (lineHeight - ms.height) / 2, width: ms.width, height: ms.height)
-    search.frame = CGRect(x: 0, y: y + (lineHeight - fs.height) / 2, width: max(0, menu.frame.minX - 5), height: fs.height)
+    menuButton.frame = CGRect(x: width - ms.width, y: y + (lineHeight - ms.height) / 2, width: ms.width, height: ms.height)
+    search.frame = CGRect(x: 0, y: y + (lineHeight - fs.height) / 2, width: max(0, menuButton.frame.minX - 5), height: fs.height)
     y += lineHeight + 10
     // The action at the bottom right (10 pt under it), 5 pt under the list.
     layoutAction(animated: false)
@@ -690,7 +690,7 @@ enum TwinTweaksPreferences {
       }
       let rows: [TwinListRow] = shown.map { tweak in
         TwinTweakRow(app: app, tweak: tweak, subtitle: TweaksSettingsText.rowSubtitle(library, tweak), allOff: allOff, selected: st.toRemove.contains(tweak.id),
-                     hoverEnabled: { [weak page] in !(page?.menu.isPresented ?? false) },
+                     hoverEnabled: { [weak page] in !(page?.menuButton.isPresented ?? false) },
                      toggle: { [weak page] in
                        if st.toRemove.contains(tweak.id) { st.toRemove.remove(tweak.id) } else { st.toRemove.insert(tweak.id) }
                        page?.reload()
@@ -940,7 +940,7 @@ enum TwinWebsiteDataPreferences {
       let rows: [TwinListRow] = visible.map { record in
         TwinSelectableRow(app: app, icon: URL(string: "https://\(record.domain)").map { .favicon(page: $0, fallback: "globe") } ?? .symbol("globe"),
                           title: record.domain, subtitle: record.kinds.sorted().joined(separator: ", "), selected: st.toClear.contains(record.domain), id: nil,
-                          hoverEnabled: { [weak page] in !(page?.menu.isPresented ?? false) }) { [weak page] in
+                          hoverEnabled: { [weak page] in !(page?.menuButton.isPresented ?? false) }) { [weak page] in
           if st.toClear.contains(record.domain) { st.toClear.remove(record.domain) } else { st.toClear.insert(record.domain) }
           page?.reload()
         }
@@ -1010,7 +1010,7 @@ enum TwinAgentAccessPreferences {
       }
       let views: [TwinListRow] = rows.map { row in
         TwinSelectableRow(app: app, icon: AgentAccessText.icon(row.grants[0]), title: row.title, subtitle: AgentAccessText.subtitle(row, showingAgent: agent == nil),
-                          selected: st.toRemove.contains(row.id), id: row.elementID, hoverEnabled: { [weak page] in !(page?.menu.isPresented ?? false) }) { [weak page] in
+                          selected: st.toRemove.contains(row.id), id: row.elementID, hoverEnabled: { [weak page] in !(page?.menuButton.isPresented ?? false) }) { [weak page] in
           if st.toRemove.contains(row.id) { st.toRemove.remove(row.id) } else { st.toRemove.insert(row.id) }
           page?.reload()
         }

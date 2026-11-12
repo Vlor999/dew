@@ -359,7 +359,7 @@ final class TwinProfileRow: NSView, TwinListRow {
   private let profile: BrowserProfile
   private let workspaces: [Workspace]
   private let isDefault: Bool
-  private let menu: () -> [DewMenuItem]
+  private let menuItems: () -> [DewMenuItem]
   private let rename: () -> Void
   private let badge = CALayer()
   private let initial = NSTextField(labelWithString: "")
@@ -377,7 +377,7 @@ final class TwinProfileRow: NSView, TwinListRow {
     self.profile = profile
     self.workspaces = workspaces
     self.isDefault = isDefault
-    self.menu = menu
+    self.menuItems = menu
     self.rename = rename
     super.init(frame: .zero)
     wantsLayer = true
@@ -408,7 +408,7 @@ final class TwinProfileRow: NSView, TwinListRow {
     }
     more.action = { [weak self] in
       guard let self else { return }
-      TwinMenus.menu(self.menu()).popUp(positioning: nil, at: CGPoint(x: 0, y: self.more.bounds.maxY + 2), in: self.more)
+      TwinMenus.menu(self.menuItems()).popUp(positioning: nil, at: CGPoint(x: 0, y: self.more.bounds.maxY + 2), in: self.more)
     }
     more.setAccessibilityLabel("\(profile.name) options")
     more.setAccessibilityIdentifier("preferences.profiles.menu.\(profile.name)")
