@@ -446,11 +446,11 @@ final class TwinPasswordsLock: NSView {
     key.cornerCurve = .continuous
     key.contentsGravity = .center
     layer?.addSublayer(key)
-    title.font = .systemFont(ofSize: 13, weight: .medium)
-    addSubview(title)
-    text.font = .systemFont(ofSize: 13)
-    text.alignment = .center
-    addSubview(text)
+    self.title.font = .systemFont(ofSize: 13, weight: .medium)
+    addSubview(self.title)
+    self.text.font = .systemFont(ofSize: 13)
+    self.text.alignment = .center
+    addSubview(self.text)
     let b = TwinPromptCard.ActionButton(app: app, spec: .init(title: "Unlock", role: .mainAction, shortcutEnabled: false) { [weak self] in
       guard let self, !self.authenticating else { return }
       self.unlock?()

@@ -74,8 +74,8 @@ final class TwinSlowPageOverlay: NSView {
   private func scheduleDue() {
     dueTimer?.invalidate()
     dueTimer = nil
-    guard let due = SlowPage.dueDate(pendingSince: live.navigationPendingSince) else { return }
-    let wait = max(0, due.timeIntervalSinceNow + 0.05)
+    guard let when = SlowPage.dueDate(pendingSince: live.navigationPendingSince) else { return }
+    let wait = max(0, when.timeIntervalSinceNow + 0.05)
     dueTimer = Timer.scheduledTimer(timeInterval: wait, target: self, selector: #selector(due), userInfo: nil, repeats: false)
   }
 
