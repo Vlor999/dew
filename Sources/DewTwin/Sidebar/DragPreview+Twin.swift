@@ -258,7 +258,7 @@ final class TwinTabDragPreview: NSView {
     let first = outside == nil
     let changed = outside != nil && outside != isOutside
     outside = isOutside
-    let spring = changed ? AnimationPolicy.app(.spring()) : nil
+    let spring = changed ? AnimationPolicy.app(.spring(response: 0.5, dampingFraction: 0.825)) : nil
     TwinLayerMotion.set(row.layer!, "opacity", to: isOutside ? 0 : 1, animation: spring)
     TwinLayerMotion.set(mini.layer!, "opacity", to: isOutside ? 1 : 0, animation: spring)
     TwinLayerMotion.replace(mini.layer!, "transform.scale", to: isOutside ? 1 : 0.3, animation: spring)
@@ -275,7 +275,7 @@ final class TwinTabDragPreview: NSView {
         TwinLayerMotion.set(self.stackRow, frame: card.offsetBy(dx: offset, dy: offset), animation: motion)
         TwinLayerMotion.set(self.stackMini, frame: miniFrame.offsetBy(dx: TabDragPreviewLayout.miniWindowStackOffset,
                                                                       dy: TabDragPreviewLayout.miniWindowStackOffset), animation: motion)
-        TwinLayerMotion.set(self.badgeView.layer!, "opacity", to: 1, animation: AnimationPolicy.app(.spring(response: 0.1)))
+        TwinLayerMotion.set(self.badgeView.layer!, "opacity", to: 1, animation: AnimationPolicy.app(.spring(response: 0.1, dampingFraction: 0.825, blendDuration: 0.2)))
       }
       badgeView.layer?.opacity = 0
     } else if multi {
