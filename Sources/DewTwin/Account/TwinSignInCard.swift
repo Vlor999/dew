@@ -393,7 +393,7 @@ final class TwinSignInCard: NSView, NSTextFieldDelegate {
     }
     let slotX = columnX + Self.columnWidth + 34 + 20
     let slot = CGRect(x: slotX, y: 20, width: max(0, bounds.width - slotX - 20), height: max(0, bounds.height - 40))
-    // The app picture's window keeps its shape (1180 × 760 here, my guess at `SetupPreviewSpec.windowSize`), fitted.
+    // The app picture's window keeps its shape, fitted.
     let aspect: CGFloat = SetupPreviewSpecSize.width / SetupPreviewSpecSize.height
     let w = min(slot.width, slot.height * aspect)
     let h = w / aspect
@@ -402,11 +402,10 @@ final class TwinSignInCard: NSView, NSTextFieldDelegate {
   }
 }
 
-/// The app picture's window size (`SetupPreviewSpec.windowSize`).
-@MainActor
+/// The app picture's window size (`SetupPreviewSpec.windowSize`, 880 × 860; that file is SwiftUI's).
 enum SetupPreviewSpecSize {
-  static var width: CGFloat { SetupPreviewSpec.windowSize.width }
-  static var height: CGFloat { SetupPreviewSpec.windowSize.height }
+  static let width: CGFloat = 880
+  static let height: CGFloat = 860
 }
 
 /// The brand font, the card's display face (`DewFont.display`).
