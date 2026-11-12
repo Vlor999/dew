@@ -278,7 +278,7 @@ final class TwinCopyField: NSView {
     super.layout()
     let appearance = effectiveAppearance
     let motion = AnimationPolicy.app(.fastSnap)
-    TwinLayerMotion.set(fill, "backgroundColor", to: NSColor.secondaryLabelColor.opacity(hovering ? 0.1 : 0).cgColor(in: appearance), animation: motion)
+    TwinLayerMotion.replace(fill, "backgroundColor", to: NSColor.secondaryLabelColor.opacity(hovering ? 0.1 : 0).cgColor(in: appearance), animation: motion)
     fill.frame = bounds
     label.textColor = TwinSettings.secondaryText
     let ls = label.intrinsicContentSize
