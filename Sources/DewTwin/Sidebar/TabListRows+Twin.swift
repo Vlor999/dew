@@ -11,7 +11,7 @@ struct RowContent {
   enum Kind {
     case page(BrowserTab, TabListSection, isSubTab: Bool)
     case sectionLabel(TabListSection, atTop: Bool)
-    case createPage(TabListSection)
+    case createPage(TabListSection?)
     /// A folder, a divider, a drop area: not built yet.
     case notBuilt(String)
   }
