@@ -201,6 +201,8 @@ final class TwinUpdateReadyCard: NSView {
     spinner.waiting = waiting
     spinner.setAccessibilityLabel(waiting ? words : nil)
     check.isHidden = !upToDate
+    // One place, one tag: the spinner, the check or the button.
+    for view in [button, spinner, check] as [NSView] { E2EViewFramesTwin.untag(view) }
     if waiting {
       E2EViewFramesTwin.tag(spinner, "sidebar.updateReady.spinner")
     } else if upToDate {
@@ -426,7 +428,7 @@ final class TwinUpdateReadyIcon: NSView {
   private static let scale: CGFloat = 19 / 52
   static let size = CGSize(width: 52 * scale, height: 40 * scale)
   private let page = CAShapeLayer()
-  private let window = CAShapeLayer()
+  private let windowShape = CAShapeLayer()
   private let dots = CAShapeLayer()
   private let pane = CAShapeLayer()
   private let badge = CALayer()
@@ -444,7 +446,7 @@ final class TwinUpdateReadyIcon: NSView {
     // Sketch points, y down, from the box's top left (sketch 6.5, 12).
     let s = Self.scale
     layer?.sublayerTransform = CATransform3DScale(CATransform3DMakeTranslation(-6.5 * s, -12 * s, 0), s, s, 1)
-    for l in [page, window, dots, pane, circle, arrowLayer] as [CAShapeLayer] {
+    for l in [page, windowShape, dots, pane, circle, arrowLayer] as [CAShapeLayer] {
       l.actions = ["path": NSNull(), "transform": NSNull(), "opacity": NSNull(), "position": NSNull(), "bounds": NSNull()]
       l.anchorPoint = .zero
       l.frame = CGRect(x: 0, y: 0, width: 64, height: 64)
@@ -454,8 +456,8 @@ final class TwinUpdateReadyIcon: NSView {
     badge.frame = CGRect(x: 0, y: 0, width: 64, height: 64)
     page.path = Self.pagePath
     page.fillColor = Self.mandarin
-    window.path = Self.windowPath
-    window.fillColor = Self.fig
+    windowShape.path = Self.windowPath
+    windowShape.fillColor = Self.fig
     let dotsPath = CGMutablePath()
     for (x, y) in [(14.29, 22.07), (19.76, 21.56), (25.28, 20.97)] {
       dotsPath.addEllipse(in: CGRect(x: x - 1.875, y: y - 1.875, width: 3.75, height: 3.75))
@@ -480,7 +482,7 @@ final class TwinUpdateReadyIcon: NSView {
     arrowLayer.lineWidth = 4.2
     arrowLayer.lineCap = .round
     arrowLayer.lineJoin = .round
-    for l in [page, window, dots, pane] { layer?.addSublayer(l) }
+    for l in [page, windowShape, dots, pane] { layer?.addSublayer(l) }
     badge.addSublayer(circle)
     badge.addSublayer(arrowLayer)
     layer?.addSublayer(badge)
