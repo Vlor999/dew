@@ -96,7 +96,7 @@ final class TwinToasts: NSView {
     // The clip: the stack and 20 pt above and beside it, and the glass cards' shadow room below.
     let width = Self.width
     let heights = toasts.map { cards[$0.id]?.height(width: width) ?? 0 }
-    let frames = ToastDepthStack.frames(heights: heights, hovered: hovered)
+    let frames = Self.depthFrames(heights: heights, hovered: hovered)
     let clearRow: CGFloat = clearAll.fittingSize.height
     let stackHeight = clearRow + 5 + frames.height
     let room = glass ? Self.glassShadowRoom : 0
@@ -160,6 +160,18 @@ final class TwinToasts: NSView {
       TwinLayerMotion.set(card.layer!, "opacity", to: 0, animation: motion)
       DispatchQueue.main.asyncAfter(deadline: .now() + (motion?.duration ?? 0)) { card.removeFromSuperview() }
     }
+  }
+
+  /// `ToastDepthStack.frames`: each card's top and the stack's height; a card's slot is its height plus
+  /// `ToastStackLayout.bottomPadding`, never negative.
+  static func depthFrames(heights: [CGFloat], hovered: Bool) -> (tops: [CGFloat], height: CGFloat) {
+    var tops: [CGFloat] = []
+    var y: CGFloat = 0
+    for (index, height) in heights.enumerated() {
+      tops.append(y)
+      y += max(0, height + ToastStackLayout.bottomPadding(index: index, count: heights.count, hovered: hovered, height: height))
+    }
+    return (tops, y)
   }
 
   override func updateTrackingAreas() {
@@ -302,7 +314,7 @@ final class TwinToasts: NSView {
       return h + 15
     }
 
-    func show(_ toast: Toast, glass: Bool, appearance: NSAppearance) {
+    func show(_ toast: Toast, glass onGlass: Bool, appearance: NSAppearance) {
       self.toast = toast
       setAccessibilityIdentifier("toast.\(toast.id)")
       E2EViewFramesTwin.tag(self, "toast.\(toast.id)")
@@ -359,7 +371,7 @@ final class TwinToasts: NSView {
       // The ground.
       let radius = Metrics.tabRowCornerRadius
       let dark = ColorMath.isDark(appearance)
-      if glass, #available(macOS 26, *) {
+      if onGlass, #available(macOS 26, *) {
         let view = (self.glass as? NSGlassEffectView) ?? {
           let view = NSGlassEffectView()
           let fillView = NSView()
@@ -376,8 +388,8 @@ final class TwinToasts: NSView {
         hairline.removeFromSuperlayer()
         if emboss.shadow.superlayer == nil { content.layer?.insertSublayer(emboss.shadow, at: 0); content.layer?.addSublayer(emboss.light) }
       } else {
-        glass?.removeFromSuperview()
-        glass = nil
+        self.glass?.removeFromSuperview()
+        self.glass = nil
         emboss.shadow.removeFromSuperlayer()
         emboss.light.removeFromSuperlayer()
         fill.cornerRadius = radius
