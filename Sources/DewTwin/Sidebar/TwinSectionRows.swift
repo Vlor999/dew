@@ -116,7 +116,7 @@ final class TwinCreatePageRow: NSView {
   private var hovering = false
   private var tracking: NSTrackingArea?
   private var observation: TwinObservation?
-  private var toolTip: TwinToolTip?
+  private var hoverTip: TwinToolTip?
 
   init(app: AppState, section: TabListSection?) {
     self.app = app
@@ -131,7 +131,7 @@ final class TwinCreatePageRow: NSView {
     label.maximumNumberOfLines = 1
     addSubview(label)
     setAccessibilityRole(.button)
-    toolTip = TwinToolTip(on: self, app: app, side: .trailing) { [weak self] in
+    hoverTip = TwinToolTip(on: self, app: app, side: .trailing) { [weak self] in
       guard let self, !self.hasFreshNewPage else { return [] }
       let keys = self.app.keycaps(self.inSide ? .newPageInSide : .newPage)
       return keys.isEmpty ? [] : [DewToolTip("or just use", shortcut: keys)]
