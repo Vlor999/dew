@@ -96,7 +96,7 @@ final class TwinUpdateReadyCard: NSView {
   let version: String
   private let background: TwinEmbossedCard
   private let icon = TwinUpdateReadyIcon()
-  private let label = NSTextField(labelWithString: "Update ready")
+  private let label = TwinLabel(labelWithString: "Update ready")
   private let button: RestartButton
   private let spinner = WaitSpinner()
   private let check = UpToDateCheck()
