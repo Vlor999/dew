@@ -112,7 +112,7 @@ final class TwinAgentsPanel: NSView {
     sized?(size)
   }
 
-  private var footerHeight: CGFloat { ceil(footer.sizeThatFits(NSSize(width: 320 - 28, height: .greatestFiniteMagnitude)).height) }
+  private var footerHeight: CGFloat { ceil(footer.sizeThatFits(NSSize(width: CGFloat(292), height: .greatestFiniteMagnitude)).height) }
 
   override var fittingSize: NSSize {
     var h: CGFloat = 12 + ceil(header.intrinsicContentSize.height) + 8
@@ -153,7 +153,7 @@ final class TwinAgentsPanel: NSView {
     y += 4
     line(y: y, from: 0)
     y += 1 + 9
-    footer.frame = CGRect(x: 14 - 2, y: y, width: 320 - 28 + 4, height: footerHeight)
+    footer.frame = CGRect(x: 14 - 2, y: y, width: CGFloat(296), height: footerHeight)
   }
 }
 
@@ -257,12 +257,12 @@ final class TwinAgentsPanelRow: NSView {
     status.textColor = isStopped ? .alertRed : .secondaryLabelColor
     let mid = bounds.height / 2
     dot.frame = CGRect(x: 10 + 4, y: mid - 4.5, width: 9, height: 9)
-    let x = 10 + 4 + 9 + 10
+    let x: CGFloat = 10 + 4 + 9 + 10
     let nh = ceil(name.intrinsicContentSize.height)
     let sh = ceil(status.sizeThatFits(NSSize(width: textWidth + 4, height: .greatestFiniteMagnitude)).height)
     let top = mid - (nh + 2 + sh) / 2
-    name.frame = CGRect(x: CGFloat(x) - 2, y: top, width: textWidth + 4, height: nh)
-    status.frame = CGRect(x: CGFloat(x) - 2, y: top + nh + 2, width: textWidth + 4, height: sh)
+    name.frame = CGRect(x: x - 2, y: top, width: textWidth + 4, height: nh)
+    status.frame = CGRect(x: x - 2, y: top + nh + 2, width: textWidth + 4, height: sh)
     var right = bounds.width - 10
     for b in buttons.reversed() {
       let s = b.fittingSize
