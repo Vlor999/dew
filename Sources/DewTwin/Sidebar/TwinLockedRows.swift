@@ -30,7 +30,7 @@ final class TwinLockLineMark: NSView {
   static let tip = "Pages above this line are locked. Clear leaves them."
   private let glyph = TwinStillLayer()
   private let coverable: Bool
-  private var toolTip: TwinToolTip?
+  private var lockTip: TwinToolTip?
   /// The lock's colour (the Side line's turns its section's colour while it's the drag's target).
   var ink: NSColor = NSColor.labelColor.opacity(0.65) { didSet { if ink != oldValue { needsLayout = true } } }
 
@@ -43,7 +43,7 @@ final class TwinLockLineMark: NSView {
     layer?.addSublayer(glyph)
     setAccessibilityElement(false)
     E2EViewFramesTwin.tag(self, coverable ? "sidebar.lockLineMark" : "sidebar.sideLockLineMark")
-    toolTip = TwinToolTip(on: self, app: app, side: .trailing) { [weak app] in
+    lockTip = TwinToolTip(on: self, app: app, side: .trailing) { [weak app] in
       guard let app else { return [] }
       return coverable && app.workspaceRow.coversActionsRow ? [] : [DewToolTip(Self.tip)]
     }
