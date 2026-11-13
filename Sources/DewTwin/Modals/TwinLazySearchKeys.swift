@@ -238,7 +238,6 @@ extension TwinLazySearch {
       shake.values = [0, 1.2, -1.0, 0.7, -0.4, 0]
       shake.keyTimes = [0, 0.2, 0.4, 0.6, 0.8, 1]
       shake.duration = 0.15
-      shake.calcMode = .linear
       keys.layer.add(shake, forKey: "twin.lockShake")
     }
 
