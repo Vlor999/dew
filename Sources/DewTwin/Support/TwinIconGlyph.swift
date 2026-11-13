@@ -164,9 +164,7 @@ enum TwinIconGlyph {
     let k = max(box.width / s.width, box.height / s.height)
     let w = s.width * k, h = s.height * k
     var plate: NSColor?
-    if let appearance, let ink = FaviconInk.of(image), ink.plate(onDark: ColorMath.isDark(appearance)) != nil {
-      plate = ink.luminance < 0.18 ? NSColor.white.withAlphaComponent(0.8) : NSColor.black.withAlphaComponent(0.7)
-    }
+    if let appearance { plate = TwinFaviconInk.of(image)?.plate(onDark: ColorMath.isDark(appearance)) }
     let canvas = plate == nil ? box : CGSize(width: box.width + 3, height: box.height + 3)
     return render(canvas, box: box, appearance: NSAppearance(named: .aqua)!, scale: scale) { rect in
       if let plate {

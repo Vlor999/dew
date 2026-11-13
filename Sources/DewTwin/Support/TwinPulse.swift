@@ -10,7 +10,10 @@ import QuartzCore
 enum TwinPulse {
   static let key = "twin.pulse"
 
-  static func set(_ on: Bool, on layer: CALayer, intensity: PulsingModifier.Intensity = .regular, center: CGPoint? = nil) {
+  /// `PulsingModifier.Intensity` (a SwiftUI file the twin doesn't build): the scale the spring heads for.
+  enum Intensity: CGFloat { case soft = 1.01, regular = 1.05, strong = 1.1, mega = 1.5 }
+
+  static func set(_ on: Bool, on layer: CALayer, intensity: Intensity = .regular, center: CGPoint? = nil) {
     layer.removeAnimation(forKey: key)
     guard on, AnimationPolicy.app.enabled else { return }
     let step = intensity.rawValue - 1
