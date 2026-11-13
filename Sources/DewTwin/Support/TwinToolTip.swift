@@ -96,6 +96,8 @@ final class TwinToolTip: NSResponder {
     let isNew = window == nil
     let window = self.window ?? TwinToolTipWindow()
     window.appearance = appearance
+    window.layout = layout
+    window.rows = rows
     window.setFrame(layout.window, display: false)
     let bubble = (window.contentView as? TwinToolTipBubble) ?? TwinToolTipBubble()
     window.contentView = bubble
@@ -157,6 +159,10 @@ final class TwinToolTip: NSResponder {
 /// The tooltip's window (`DewToolTipWindow`): borderless, see-through, never key, clicks go through; no window shadow (the
 /// bubble draws the emboss's).
 final class TwinToolTipWindow: NSPanel {
+  /// Where it is, and what it says (`DewToolTipWindow`'s, read by the E2E tests).
+  fileprivate(set) var layout: DewToolTipLayout?
+  fileprivate(set) var rows: [DewToolTip] = []
+
   init() {
     super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
     isOpaque = false
