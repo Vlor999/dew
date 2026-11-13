@@ -878,6 +878,7 @@ private final class TwinSignInModalLink: NSView, TwinSignInModalPiece {
     label.attributedStringValue = NSAttributedString(string: title, attributes: attributes)
     addSubview(label)
     setAccessibilityRole(.button)
+    setAccessibilityElement(true)
     setAccessibilityLabel(title)
     updateAlpha()
   }
@@ -974,6 +975,7 @@ private final class TwinSignInModalButton: NSView, TwinSignInModalPiece {
     label.stringValue = title
     addSubview(label)
     setAccessibilityRole(.button)
+    setAccessibilityElement(true)
     setAccessibilityLabel(title)
   }
 
