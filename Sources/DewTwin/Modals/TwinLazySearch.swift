@@ -1377,10 +1377,12 @@ extension TwinLazySearch {
       let available = max(0, end - x)
       let siteMin: CGFloat = highlighted ? 140 : 70
       let ts = title.intrinsicContentSize, ss = site.intrinsicContentSize
-      let titleWidth = min(ts.width - 4, max(0, available - siteMin - 6))
+      let titleWidth = min(ts.width - 4, max(0, available - siteMin - 6 - chipsWidth))
       title.frame = CGRect(x: x - 2, y: (height - ts.height) / 2, width: titleWidth + 4, height: ts.height)
       let siteX = x + titleWidth + 6
-      site.frame = CGRect(x: siteX - 2, y: (height - ss.height) / 2, width: max(0, min(ss.width, end - siteX + 4)), height: ss.height)
+      let siteRoom = max(0, end - siteX - chipsWidth)
+      let siteWidth = max(min(siteMin, siteRoom), min(ss.width - 4, siteRoom))
+      site.frame = CGRect(x: siteX - 2, y: (height - ss.height) / 2, width: siteWidth + 4, height: ss.height)
       // Slid out past the right edge (removed and going, or about to slide back in with Undo).
       let out = model.isHistorySlidOut(option)
       if out != slidOut {
