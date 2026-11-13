@@ -441,9 +441,16 @@ final class TwinTitlePill: NSView {
   /// `commands.sitePreferencesPopover(host:isSideTab:privateProfile:pageProfile:pageURL:tabID:)`: the site's settings with
   /// its page tweaks and Website data, 350 pt wide, under the pill (`arrowEdge: .bottom`).
   private func showSitePreferences() {
-    guard let tab, let host = tab.url?.host(), let commands = app.commandSystem, window != nil,
-          let editor = commands.sitePreferenceEditor(host: host, privateProfile: app.privateProfile(of: tab), pageProfile: app.pageProfile(of: tab),
-                                                     pageURL: tab.url) else { return }
+    guard let tab, let host = tab.url?.host(), let commands = app.commandSystem, let sites = commands.sitePreferences, window != nil else { return }
+    // `sitePreferenceEditor(host:privateProfile:pageProfile:pageURL:)`: a private page's edits stay in memory for the
+    // session, in its off-the-record context; a "separate cookies" workspace's page gets its own profile's.
+    let editor: SitePreferenceEditor
+    if let privateProfile = app.privateProfile(of: tab) {
+      guard let privateStore = sites.privateStore else { return }
+      editor = SitePreferenceEditor(host: host, store: privateStore, engine: sites.engine, profile: privateProfile, pageURL: tab.url)
+    } else {
+      editor = SitePreferenceEditor(host: host, store: sites.store, engine: sites.engine, pageProfile: app.pageProfile(of: tab), pageURL: tab.url)
+    }
     sitePopover?.close()
     let content = TwinSitePreferencesView(editor: editor, env: commands.env, app: app, showsWebsiteData: true, tabID: tab.id)
     content.setAccessibilityIdentifier("topbar.sitePreferences")
