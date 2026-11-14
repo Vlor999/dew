@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import DewCore
 
 /// A page's favicon (TabRowView.swift's `TabFaviconView`, on a layer): the engine's favicon, else the page's favicon URL's,
@@ -16,6 +17,16 @@ final class TwinFavicon: NSView {
   private let imageLayer = TwinStillLayer()
   private let plate = TwinStillLayer()
   private var observation: TwinObservation?
+  /// `.saturation(x)` on the icon (`TabRowIcon`'s 1.1 shown, 0.2 faded; 1 is none), drawn into its picture by Core Image
+  /// once per picture instead of a filter on the layer: a layer filter sent every commit with the row in it through Core
+  /// Image, at rest too (a panel opening hitched 7 times with the row filters, once without). A change eases as a
+  /// cross-fade between the two pictures, the same colours as the filter's eased value: saturation is a straight mix of
+  /// the picture and its grey.
+  private(set) var saturation: CGFloat = 1
+  private var saturationMotion: Animation?
+  /// The last picture saturated, so a layout pass with nothing new runs no Core Image.
+  private var saturatedCache: (key: String, source: AnyObject?, saturation: CGFloat, result: CGImage?)?
+  private static let ciContext = CIContext(options: [.cacheIntermediates: false])
 
   init(app: AppState) {
     self.app = app
@@ -42,6 +53,13 @@ final class TwinFavicon: NSView {
     needsLayout = true  // the plate is for the surface's lightness
   }
 
+  func setSaturation(_ value: CGFloat, animation: Animation?) {
+    guard value != saturation else { return }
+    saturation = value
+    saturationMotion = animation
+    needsLayout = true
+  }
+
   private func observe() {
     observation?.cancel()
     observation = TwinObservation(read: { [weak self] in _ = self?.image }, changed: { [weak self] _ in self?.needsLayout = true })
@@ -66,7 +84,7 @@ final class TwinFavicon: NSView {
         plate.cornerRadius = cornerRadius + 1.5
         plate.backgroundColor = color.cgColor
       }
-      imageLayer.contents = image.layerContents(forContentsScale: scale)
+      setContents(saturation == 1 ? image.layerContents(forContentsScale: scale) : saturated(image, key: "image", scale: scale))
       imageLayer.contentsScale = scale
       imageLayer.frame = box
       imageLayer.cornerRadius = cornerRadius
@@ -74,19 +92,52 @@ final class TwinFavicon: NSView {
       imageLayer.contentsGravity = .resize
     } else if let tab, BrowserTab.isInternal(tab.url) {
       let logo = DewImage.nsImage(named: DewSymbol.dewLogoFill.rawValue)
-      imageLayer.contents = logo.map { tinted($0, app.palette.accent) }
+      let accent = app.palette.accent
+      setContents(logo.flatMap { logo in
+        saturation == 1 ? tinted(logo, accent) : saturated(nil, key: "logo \(accent) \(effectiveAppearance.name.rawValue)", scale: scale) { self.tinted(logo, accent) }
+      })
       imageLayer.frame = box.insetBy(dx: 0.5, dy: 0.5)
       imageLayer.cornerRadius = 0
       imageLayer.opacity = 1
       imageLayer.contentsGravity = .resizeAspect
     } else {
       let symbol = TwinSymbols.image("app.fill", pointSize: size, color: .labelColor, appearance: effectiveAppearance, scale: scale)
-      imageLayer.contents = symbol?.image
+      // Grey: no saturation to change.
+      setContents(symbol?.image)
       imageLayer.frame = box
       imageLayer.cornerRadius = 0
       imageLayer.opacity = 0.1
       imageLayer.contentsGravity = .resize
     }
+  }
+
+  /// The picture in, eased as a cross-fade when the saturation just changed on an animation.
+  private func setContents(_ contents: Any?) {
+    let motion = saturationMotion
+    saturationMotion = nil
+    guard let motion, imageLayer.contents != nil, let contents else {
+      imageLayer.contents = contents
+      return
+    }
+    TwinLayerMotion.replace(imageLayer, "contents", to: contents, animation: motion)
+  }
+
+  /// `source` (or `make()`'s picture) at `saturation`, as CIColorControls draws it: from the cache when it's the same
+  /// picture and saturation.
+  private func saturated(_ source: NSImage?, key: String, scale: CGFloat, make: (() -> CGImage?)? = nil) -> CGImage? {
+    if let cache = saturatedCache, cache.key == key, cache.source === source, cache.saturation == saturation { return cache.result }
+    let picture: CGImage? = source.flatMap { image in
+      var rect = CGRect(x: 0, y: 0, width: size * scale, height: size * scale)
+      return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+    } ?? make?()
+    var result: CGImage?
+    if let picture {
+      let input = CIImage(cgImage: picture)
+      let output = input.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: saturation])
+      result = Self.ciContext.createCGImage(output, from: input.extent, format: .RGBA8, colorSpace: picture.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB))
+    }
+    saturatedCache = (key, source, saturation, result)
+    return result
   }
 
   private func tinted(_ image: NSImage, _ color: NSColor) -> CGImage? {
