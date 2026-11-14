@@ -84,7 +84,13 @@ final class TwinFavicon: NSView {
         plate.cornerRadius = cornerRadius + 1.5
         plate.backgroundColor = color.cgColor
       }
-      setContents(saturation == 1 ? image.layerContents(forContentsScale: scale) : saturated(image, key: "image", scale: scale))
+      let contents: Any?
+      if saturation == 1 {
+        contents = image.layerContents(forContentsScale: scale)
+      } else {
+        contents = saturated(image, key: "image", scale: scale)
+      }
+      setContents(contents)
       imageLayer.contentsScale = scale
       imageLayer.frame = box
       imageLayer.cornerRadius = cornerRadius
@@ -93,9 +99,16 @@ final class TwinFavicon: NSView {
     } else if let tab, BrowserTab.isInternal(tab.url) {
       let logo = DewImage.nsImage(named: DewSymbol.dewLogoFill.rawValue)
       let accent = app.palette.accent
-      setContents(logo.flatMap { logo in
-        saturation == 1 ? tinted(logo, accent) : saturated(nil, key: "logo \(accent) \(effectiveAppearance.name.rawValue)", scale: scale) { self.tinted(logo, accent) }
-      })
+      var contents: CGImage?
+      if let logo {
+        if saturation == 1 {
+          contents = tinted(logo, accent)
+        } else {
+          let key = "logo \(accent) \(effectiveAppearance.name.rawValue)"
+          contents = saturated(nil, key: key, scale: scale, make: { self.tinted(logo, accent) })
+        }
+      }
+      setContents(contents)
       imageLayer.frame = box.insetBy(dx: 0.5, dy: 0.5)
       imageLayer.cornerRadius = 0
       imageLayer.opacity = 1
@@ -126,15 +139,19 @@ final class TwinFavicon: NSView {
   /// picture and saturation.
   private func saturated(_ source: NSImage?, key: String, scale: CGFloat, make: (() -> CGImage?)? = nil) -> CGImage? {
     if let cache = saturatedCache, cache.key == key, cache.source === source, cache.saturation == saturation { return cache.result }
-    let picture: CGImage? = source.flatMap { image in
+    var picture: CGImage?
+    if let source {
       var rect = CGRect(x: 0, y: 0, width: size * scale, height: size * scale)
-      return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
-    } ?? make?()
+      picture = source.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+    } else {
+      picture = make?()
+    }
     var result: CGImage?
     if let picture {
       let input = CIImage(cgImage: picture)
       let output = input.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: saturation])
-      result = Self.ciContext.createCGImage(output, from: input.extent, format: .RGBA8, colorSpace: picture.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB))
+      let space = picture.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+      result = Self.ciContext.createCGImage(output, from: input.extent, format: .RGBA8, colorSpace: space)
     }
     saturatedCache = (key, source, saturation, result)
     return result
