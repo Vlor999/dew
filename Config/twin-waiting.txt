@@ -25,4 +25,3 @@ Sources/DewApp/DevTools/SetupSnapshots.swift
 Sources/DewApp/Testing/Suites/UILeftoverPagesTests.swift
 Sources/DewApp/Testing/Suites/UISidebarNewPagePinTests.swift
 Sources/DewApp/Testing/Suites/UIWindowsTests.swift
-Sources/DewApp/Testing/Suites/UILazySearchKeysTests.swift
