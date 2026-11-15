@@ -1068,11 +1068,11 @@ final class TwinBreadcrumb: NSView {
   private var drawnFor: String?
 
   /// The workspace `id` with its icon and title (read by the pill's observation, not here).
-  func show(id: UUID, icon: WorkspaceIcon, title: String?, opacity: Double, appearance: NSAppearance, scale: CGFloat) {
-    let key = "\(id)|\(String(describing: icon))|\(title ?? "")|\(opacity)|\(appearance.name.rawValue)|\(scale)"
+  func show(id: UUID, icon workspaceIcon: WorkspaceIcon, title: String?, opacity: Double, appearance: NSAppearance, scale: CGFloat) {
+    let key = "\(id)|\(String(describing: workspaceIcon))|\(title ?? "")|\(opacity)|\(appearance.name.rawValue)|\(scale)"
     guard key != drawnFor else { return }
     drawnFor = key
-    let shown = icon
+    let shown = workspaceIcon
     // `WorkspaceIcon.isIconLike`: emoji and symbols in a 20 pt box, images 16 pt.
     if case .symbolOrEmoji = shown { iconBox = 20 } else { iconBox = 16 }
     let ink = NSColor.labelColor.opacity(opacity)
