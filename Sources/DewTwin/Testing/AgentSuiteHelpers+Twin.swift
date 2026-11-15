@@ -23,9 +23,6 @@ extension UISuites {
     return AgentIdentity.appKey(own, signer: table.signer(ofProcess: getpid(), started: table.process(getpid())?.started ?? 0))
   }
 
-  /// A `dew` run's result (UIDewCommandLineTests.swift's `DewResult`).
-  typealias DewResult = (status: Int32, json: Any?, stderr: String, stdout: String)
-
   /// The `dew` tool as an agent runs it, with environment variables of its own (`DEW_SESSION`) (UIAgentTests.swift's
   /// `agentDew`; DewAgentTests uses it).
   func agentDew(_ ctx: E2EContext, _ delegate: AppDelegate) async throws -> @MainActor ([String], [String: String]) async -> DewResult {
