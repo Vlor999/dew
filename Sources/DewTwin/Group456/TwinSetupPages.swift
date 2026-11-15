@@ -1517,6 +1517,8 @@ fileprivate final class TwinSetupBasicsValue: TwinSetupDecor {
   private let symbolView: TwinSetupSymbol?
   private let logoLayer: CALayer?
   private let label: NSTextField
+  /// Follows the icon pick for `logoLayer` (the port rule: its picture is set here, never in `layout()`).
+  private var logoObservation: TwinObservation?
 
   init(_ state: State) {
     self.state = state
@@ -1529,7 +1531,9 @@ fileprivate final class TwinSetupBasicsValue: TwinSetupDecor {
     if let symbolView { addSubview(symbolView) }
     if let logoLayer {
       logoLayer.contentsGravity = .resizeAspect
+      logoLayer.contents = TwinSetupLogo.image()
       layer?.addSublayer(logoLayer)
+      logoObservation = TwinObservation(value: { TwinSetupLogo.shown }, changed: { [weak logoLayer] _ in logoLayer?.contents = TwinSetupLogo.image() })
     }
     addSubview(label)
   }
@@ -1557,7 +1561,6 @@ fileprivate final class TwinSetupBasicsValue: TwinSetupDecor {
       x += 16 + 6
     }
     if let logoLayer {
-      logoLayer.contents = TwinSetupLogo.image()
       logoLayer.frame = CGRect(x: x, y: midY - 8, width: 16, height: 16)
       x += 16 + 6
     }
