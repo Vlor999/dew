@@ -5,6 +5,7 @@ import DewCore
 // twin, so they count as not done. Each goes when its file comes back.
 extension UISuites {
   func addMiniWindowReturnTests(_ s: E2ESuite) {}
+  func addAgentCursorTests(_ s: E2ESuite) {}
   func addAgentPointTests(_ s: E2ESuite) {}
   func addAirTrafficTests(_ s: E2ESuite) {}
   func addAppletsTests(_ s: E2ESuite) {}
