@@ -14,6 +14,15 @@ extension UISuites {
     return AgentSession(pid: getpid(), started: TimeInterval(info.kp_proc.p_starttime.tv_sec))
   }
 
+  /// Dew's own key as a caller (a `dew` run from its shell, its own Apple events), as the app works it out
+  /// (`AgentIdentity.appKey`): bound to how this build is signed (UIAgentTests.swift's `ownAppKey`; UIAppleScriptTests
+  /// uses it).
+  nonisolated static func ownAppKey() -> String {
+    let own = ProcessRecord.AppBundle(path: Bundle.main.bundlePath, identifier: Bundle.main.bundleIdentifier, name: "Dew")
+    let table = LiveProcessTable()
+    return AgentIdentity.appKey(own, signer: table.signer(ofProcess: getpid(), started: table.process(getpid())?.started ?? 0))
+  }
+
   /// A `dew` run's result (UIDewCommandLineTests.swift's `DewResult`).
   typealias DewResult = (status: Int32, json: Any?, stderr: String, stdout: String)
 
