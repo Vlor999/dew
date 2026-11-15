@@ -91,7 +91,7 @@ enum E2EViewFramesTwin {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    private var sizeObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var sizeObserver: NSObjectProtocol?
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func viewDidMoveToWindow() {
