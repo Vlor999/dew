@@ -237,7 +237,7 @@ final class TwinWorkspaceList: NSView, NSTextFieldDelegate {
   /// hovered or lit, on the accent at 10 % (r6); 10 pt in.
   final class Row: NSView {
     private let app: AppState
-    private let icon = TwinStillLayer()
+    private let iconLayer = TwinStillLayer()
     private let name = TwinLabel(labelWithString: "")
     private let goLabel = TwinLabel(labelWithString: "")
     private let arrow = TwinStillLayer()
@@ -258,7 +258,7 @@ final class TwinWorkspaceList: NSView, NSTextFieldDelegate {
       wantsLayer = true
       layer?.cornerRadius = 6
       layer?.cornerCurve = .continuous
-      for l in [icon, arrow] {
+      for l in [iconLayer, arrow] {
         l.actions = ["contents": NSNull(), "frame": NSNull(), "bounds": NSNull(), "position": NSNull()]
         layer?.addSublayer(l)
       }
@@ -304,9 +304,9 @@ final class TwinWorkspaceList: NSView, NSTextFieldDelegate {
       if case .symbolOrEmoji = shown { box = 18 }
       if let drawn = TwinWorkspaceIcon.draw(shown, color: nil, fontSize: 15, weight: .regular, box: box, imageCornerRadius: 3, maxGlyphWidth: nil,
                                             appearance: appearance, scale: scale) {
-        icon.contents = drawn.image
-        icon.contentsScale = scale
-        icon.frame = drawn.frame.offsetBy(dx: 10 + (18 - box) / 2, dy: (bounds.height - box) / 2)
+        iconLayer.contents = drawn.image
+        iconLayer.contentsScale = scale
+        iconLayer.frame = drawn.frame.offsetBy(dx: 10 + (18 - box) / 2, dy: (bounds.height - box) / 2)
       }
       let font = NSFont.systemFont(ofSize: 13, weight: .medium)
       let text = NSMutableAttributedString(string: title, attributes: [
