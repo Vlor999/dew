@@ -266,7 +266,7 @@ targets:
             - "Testing/Suites/SigmaOSMoveTests.swift"
             - "Testing/Suites/UIAgentCursorTests.swift"
             - "Testing/Suites/UIAgentPointTests.swift"
-            - "Testing/Suites/UIAgentTests.swift"
+            - "Testing/Suites/UIAgentTests+SwiftUI.swift"
             - "Testing/Suites/UIAirTrafficTests.swift"
             - "Testing/Suites/UIAppletsTests.swift"
             - "Testing/Suites/UICrashNoteComebackTests.swift"
