@@ -2,5 +2,6 @@
 # surfaces the twin hasn't built yet. Each comes back when its surface is built; until then those tests count as not done.
 
 Sources/DewApp/Testing/Suites/UIAgentCursorTests.swift
+Sources/DewApp/Testing/Suites/UIAgentPointTests.swift
 Sources/DewApp/Testing/Suites/UITemporaryWorkspaceTests.swift
 Sources/DewApp/DevTools/SetupSnapshots.swift
