@@ -8,10 +8,10 @@ import DewCore
 typealias SignInIntroModel = TwinSignInIntroModel
 typealias SignInIntro = TwinSignInIntro
 
-/// The scenario runner's snapshots of the permission guide and the setup (DevTools/PermissionGuideSnapshots.swift,
-/// SetupSnapshots.swift): the twin's (Group456/TwinPermissionGuideSnapshots.swift, TwinSetupSnapshots.swift).
+/// The scenario runner's snapshots of the permission guide (DevTools/PermissionGuideSnapshots.swift): the twin's
+/// (Group456/TwinPermissionGuideSnapshots.swift). The setup's (DevTools/SetupSnapshots.swift) is today's own: it names
+/// only code both apps compile.
 typealias PermissionGuideSnapshots = TwinPermissionGuideSnapshots
-typealias SetupSnapshots = TwinSetupSnapshots
 
 /// Settings' scrolling page height (UI/Preferences/SettingsComponents.swift's `SettingsMetrics.pageHeight`, whose other
 /// metrics are SwiftUI's), for the scenario runner's scrolls.
