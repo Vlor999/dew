@@ -626,7 +626,8 @@ final class PasswordsPageScriptDOMTests: XCTestCase {
   // MARK: Patch 0026's native path (docs/engine-cef-patches/pending/0026-COVERAGE.md)
 
   private func stats() async throws -> [String: Any] {
-    try XCTUnwrap(try await js("window.__dewFields.stats()") as? [String: Any])
+    let stats = try await js("window.__dewFields.stats()")
+    return try XCTUnwrap(stats as? [String: Any])
   }
 
   /// Without the engine's flag (every WKWebView, and a CEF engine without 0026): design B as it was. `engineWake()` is a
