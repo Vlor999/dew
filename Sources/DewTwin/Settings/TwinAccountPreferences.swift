@@ -87,7 +87,7 @@ enum TwinAccountPreferences {
       var row = TwinSettings.Row(title: title, subtitle: sync.lastError,
                                  control: .button(title: "Sync now", prominent: true, id: "sync.syncNow") { Task { await sync.syncNow() } })
       row.controlDisabled = sync.status.isSyncing || sync.autoSync.isEmpty
-      rows.append(row)
+      rows.append(row.tagged(app: app, accessibility: "preferences.sync.status", controlFrame: "preferences.sync.syncNow"))
     }
     return TwinSettings.Group(title: "Sync", footer: sync.autoSync.isEmpty ? "Syncing is off on this Mac. Pick what to sync above to turn it on."
                                 : "Changes reach your other Macs within seconds.", rows: rows)
