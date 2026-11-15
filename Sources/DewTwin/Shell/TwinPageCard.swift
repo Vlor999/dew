@@ -20,7 +20,7 @@ final class TwinPageCard: NSView {
   /// BrowserHostView's update and its queued creation, as the window hosts have it (`TwinPageAttach`): a creation queued
   /// for a page goes only while the pane still shows that page.
   private lazy var attach: TwinPageAttach = {
-    let attach = TwinPageAttach(container: container, role: .pane)
+    let attach = TwinPageAttach(container: self.container, role: .pane)
     attach.stillShows = { [weak self] tab in self?.liveTab === tab }
     return attach
   }()
@@ -752,13 +752,16 @@ final class TwinPageCard: NSView {
     showAgentCursor(tab, frame: contentInClip)
     // Stored state only (this runs in layout): the deferred creation checks the tab's own.
     let owned = !page.pendingDeletion && !page.miniWindow && !page.fullscreenWindow
+    // `show` runs at once, inside this call (an optional closure counts as escaping, hence the explicit self).
     attach.update(tab, runtime: app.runtime, owned: owned, frame: contentInClip, containerSize: bounds.size) { browser in
       LaunchMarks.mark("page.firstEngineView")
-      if let hold = shrinkHold {
-        SwitchCost.measure("pane.show") { container.show(browser.view, frame: hold.frame, containerSize: hold.size, animated: true) }
+      if let hold = self.shrinkHold {
+        SwitchCost.measure("pane.show") { self.container.show(browser.view, frame: hold.frame, containerSize: hold.size, animated: true) }
       } else {
-        lastShownFrame = contentInClip
-        SwitchCost.measure("pane.show") { container.show(browser.view, frame: contentInClip, containerSize: bounds.size, animated: animated) }
+        self.lastShownFrame = self.contentInClip
+        SwitchCost.measure("pane.show") {
+          self.container.show(browser.view, frame: self.contentInClip, containerSize: self.bounds.size, animated: animated)
+        }
       }
     }
   }
