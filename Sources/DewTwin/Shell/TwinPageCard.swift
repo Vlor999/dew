@@ -344,7 +344,7 @@ final class TwinPageCard: NSView {
     let coverFrame = CGRect(x: 0, y: bandHeight, width: inside.width, height: max(0, inside.height - bandHeight))
     TwinLayerMotion.set(cover, frame: coverFrame, animation: motion)
     updateCover()
-    updateBand(pageID: band.pageID)
+    updateBand(pageID: self.band.pageID)
     updateEdges()
     applyPage(animated: motion != nil)
   }
