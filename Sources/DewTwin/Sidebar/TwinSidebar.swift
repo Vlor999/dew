@@ -204,7 +204,7 @@ final class TwinSidebar: NSView {
     var appletCount = 0
     /// The Locked section (Classic sidebar off), and then the room under the title to the list.
     var lockedSection = false
-    var titleToList = TwinSidebar.titleToActions
+    var titleToList: CGFloat = 2  // `titleToActions`
   }
 
   private var shown = Shown()
