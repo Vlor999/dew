@@ -2468,6 +2468,8 @@ enum LazySearchRow {
 /// helpers by the same names (CommandTrackSuites' `lazySearchLayoutTests` reads them). `DEW_LAZY_SEARCH_LAYOUT_EVERY_KEY=1`:
 /// the modal layer places the card on every update and draws its shadow itself, as before; the twin's list has no measuring
 /// pass to bring back (its height was always worked out from its rows, `TwinLazySearch.layOutList`).
+// Main actor, as today's SwiftUI view and the twin's list it reads.
+@MainActor
 enum LazySearchView {
   static let layoutEveryKey = ProcessInfo.processInfo.environment["DEW_LAZY_SEARCH_LAYOUT_EVERY_KEY"] == "1"
   static let rowHeight = TwinLazySearch.rowHeight
