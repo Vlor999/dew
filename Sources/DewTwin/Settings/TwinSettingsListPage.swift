@@ -523,7 +523,7 @@ final class TwinSettingsMenuButton: NSView, NSPopoverDelegate {
     colorsObservation?.cancel()
     colorsObservation = nil
     guard window != nil else { return }
-    let read = { [weak self] in TwinSettingsChoiceColors(app: self?.app) }
+    let read: @MainActor @Sendable () -> TwinSettingsChoiceColors = { [weak self] in TwinSettingsChoiceColors(app: self?.app) }
     colors = read()
     needsLayout = true
     colorsObservation = TwinObservation(value: read, changed: { [weak self] _ in
@@ -1096,5 +1096,14 @@ enum TwinAgentAccessPreferences {
 
 /// A view that only marks a place (a tooltip's host over a drawn button): clicks go to the view under it.
 final class TwinClickThroughView: NSView {
+  /// What VoiceOver's press does, when it stands for a button (the tweak's Versions).
+  var press: (() -> Void)?
+
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  override func accessibilityPerformPress() -> Bool {
+    guard let press else { return false }
+    press()
+    return true
+  }
 }

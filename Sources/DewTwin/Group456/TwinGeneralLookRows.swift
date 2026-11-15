@@ -235,7 +235,7 @@ final class TwinAppIconPickerRow: NSView, TwinListRow {
       return
     }
     guard observation == nil else { return }
-    let colors = { [weak self] in TwinSettingsChoiceColors(app: self?.app) }
+    let colors: @MainActor @Sendable () -> TwinSettingsChoiceColors = { [weak self] in TwinSettingsChoiceColors(app: self?.app) }
     observation = TwinObservation(value: colors, changed: { [weak self] _ in
       let now = colors()
       for entry in self?.tiles ?? [] { entry.tile.colors = now }
@@ -328,7 +328,7 @@ final class TwinPaletteFeed {
     observation?.cancel()
     observation = nil
     guard view.window != nil else { return }
-    let read = { [weak app] in TwinSettingsChoiceColors(app: app) }
+    let read: @MainActor @Sendable () -> TwinSettingsChoiceColors = { [weak app] in TwinSettingsChoiceColors(app: app) }
     colors = read()
     view.needsLayout = true
     observation = TwinObservation(value: read, changed: { [weak self, weak view] _ in
