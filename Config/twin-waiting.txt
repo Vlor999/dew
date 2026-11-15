@@ -35,7 +35,6 @@ Sources/DewApp/Testing/Suites/UINowPlayingTests.swift
 Sources/DewApp/Testing/Suites/UIPeekTests.swift
 Sources/DewApp/Testing/Suites/UIQuitProbeSuite.swift
 Sources/DewApp/Testing/Suites/UIReportsTests.swift
-Sources/DewApp/Testing/Suites/UISendToAgentTests.swift
 Sources/DewApp/Testing/Suites/UISidebarAnimationTests.swift
 Sources/DewApp/Testing/Suites/UISidebarBottomTests.swift
 Sources/DewApp/Testing/Suites/UISidebarDragScrollTests.swift
