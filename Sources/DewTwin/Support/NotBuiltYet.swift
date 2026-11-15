@@ -72,6 +72,9 @@ enum AgentPermissionModalView {
   static func title(_ question: AgentQuestion, everySite: Bool = false) -> String {
     "\(question.agent.name) wants to \(everySite && question.allowsEverySite ? "control every site" : question.wants)"
   }
+
+  /// The card's text (the twin's card is `TwinAgentPermissionModal`, its words `TwinAgentText`).
+  static func text(_ question: AgentQuestion, everySite: Bool = false) -> String { TwinAgentText.text(question, everySite: everySite) }
 }
 
 /// An agent's question on the page (Content/Feedback/AgentAskCard.swift): its VoiceOver announcement is the same.
