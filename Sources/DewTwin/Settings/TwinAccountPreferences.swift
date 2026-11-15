@@ -20,7 +20,8 @@ enum TwinAccountPreferences {
         groups.append(TwinSettings.Group(title: nil, footer: account.signedOutReason, rows: [
           TwinSettings.Row(title: "Sign in to Dew",
                            subtitle: "Sync your workspaces and pages across your Macs, and use Dew Agent. Your pages on this Mac stay as they are.",
-                           control: .button(title: "Sign in", prominent: true, id: "account.signIn") { env.modals.present(.signIn) }),
+                           control: .button(title: "Sign in", prominent: true, id: "account.signIn") { env.modals.present(.signIn) },
+                           controlFrameID: "account.signIn"),
         ]))
         if let sync = backend.sync { groups.append(syncGroup(sync, signedIn: account.isSignedIn, app: app)) }
       }
@@ -45,7 +46,7 @@ enum TwinAccountPreferences {
         TwinSettings.Row(title: "Bring over your SigmaOS data", subtitle: SigmaOSOffer.message(backend),
                          control: .button(title: "Bring over", prominent: false, id: "account.importSigmaOS") {
                            Task { await backend.bringOverSigmaOS() }
-                         }),
+                         }, controlFrameID: "account.importSigmaOS"),
       ]))
     }
     // Only after an error, so an hourly check-in doesn't resize the tab; a retry shows its progress in the same row.
