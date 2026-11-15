@@ -95,32 +95,14 @@ enum E2EViewFramesTwin {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    /// An NSScrollView lays out only its own parts (`tile`), never autoresizing other subviews: a probe on one (a Settings
-    /// page's `preferences.<page>.list`) stayed at the size it was tagged at, zero, and was never found. It follows the
-    /// scroll view's frame instead.
-    private var following: NSObjectProtocol?
-    override func viewDidMoveToSuperview() {
-      super.viewDidMoveToSuperview()
-      following.map(NotificationCenter.default.removeObserver)
-      following = nil
-      guard let scroll = superview as? NSScrollView else { return }
-      scroll.postsFrameChangedNotifications = true
-      following = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: scroll, queue: nil) { [weak self] _ in
-        MainActor.assumeIsolated {
-          guard let self, let scroll = self.superview as? NSScrollView else { return }
-          self.frame = scroll.bounds
-        }
-      }
-      frame = scroll.bounds
-    }
-
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
       if window != nil { E2EViewFrames.register(self, id: id) } else { E2EViewFrames.unregister(self, id: id) }
     }
 
     /// Its view's whole bounds, always: an NSScrollView tiles its own subviews and never resizes others by their
-    /// autoresizing mask, so a probe on one (the Workspaces sheet's strip) stayed as wide as the view was when tagged.
+    /// autoresizing mask, so a probe on one (the Workspaces sheet's strip, a Settings page's `preferences.<page>.list`)
+    /// stayed as wide as the view was when tagged, or zero, and was never found.
     override func viewDidMoveToSuperview() {
       super.viewDidMoveToSuperview()
       if let sizeObserver { NotificationCenter.default.removeObserver(sizeObserver) }
