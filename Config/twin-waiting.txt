@@ -51,7 +51,6 @@ Sources/DewApp/Testing/Suites/DewTidyDownloadsTests.swift
 Sources/DewApp/Testing/Suites/DewAgentCommandsTests.swift
 Sources/DewApp/Testing/Suites/DewAgentFilesTests.swift
 Sources/DewApp/Testing/Suites/SetupFlowTests.swift
-Sources/DewApp/CommandBar/E2E/ExtensionActionTests.swift
 Sources/DewApp/CommandBar/E2E/InlineMenuSuites.swift
 Sources/DewApp/CommandBar/E2E/KeyboardLayoutSuites.swift
 Sources/DewApp/Testing/Suites/HeavySitesPerfSuite.swift
