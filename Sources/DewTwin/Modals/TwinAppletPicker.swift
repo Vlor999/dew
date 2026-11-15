@@ -367,8 +367,11 @@ final class TwinAppletPicker: NSView {
       if !address {
         tip = TwinToolTip(on: self, app: app, text: { [choice] in choice.isPinned ? "\(choice.name) is already an applet" : choice.url.host() ?? choice.name })
       }
-      let choice = self.choice
-      let favicon = { FaviconLoader.shared.rowImage(engineImage: nil, faviconURL: choice.faviconURL, pageURL: choice.url, isPrivate: false) }
+      // Only its URLs (Sendable) go into the closure.
+      let faviconURL = self.choice.faviconURL, pageURL = self.choice.url
+      let favicon: @MainActor @Sendable () -> NSImage? = {
+        FaviconLoader.shared.rowImage(engineImage: nil, faviconURL: faviconURL, pageURL: pageURL, isPrivate: false)
+      }
       faviconImage = favicon()
       observation = TwinObservation(value: favicon, changed: { [weak self] _ in
         self?.faviconImage = favicon()
