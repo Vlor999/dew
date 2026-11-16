@@ -32,7 +32,7 @@ public struct EmbossedEdges: ViewModifier {
   /// fading in over the top edge's first 8.7 pt, brightest from the top-right corner, 85 % of it 61 % of the way down the
   /// right side, a quarter at the bottom-right corner. Fixed stops stretched with the shape: on a 247 × 36 pt page pill
   /// its right side got a third of a tile's light, and the top faded in over 23 pt.
-  public static func lightStops(for size: CGSize, peak: Double) -> [Gradient.Stop] {
+  nonisolated public static func lightStops(for size: CGSize, peak: Double) -> [Gradient.Stop] {
     let w = size.width, h = size.height, d = w * w + h * h
     // Where a point on the top edge (x from the left) / the right side (y from the top) falls along the diagonal.
     func onTop(_ x: CGFloat) -> CGFloat { x * w / d }
@@ -47,12 +47,12 @@ public struct EmbossedEdges: ViewModifier {
 
   /// The shadow's black (light: 15 % stronger than the tiles' first 10 %; 2026-10-02, reviewing the selected
   /// pages), its blur, its shift down and right, and how far outside the shape it's kept.
-  static func shadowOpacity(dark: Bool) -> Double { dark ? 0.45 : 0.115 }
-  static let shadowBlur: CGFloat = 1.5
-  static let shadowOffset = CGSize(width: 0.75, height: 1.25)
-  static let shadowMaskReach: CGFloat = 8
+  nonisolated static func shadowOpacity(dark: Bool) -> Double { dark ? 0.45 : 0.115 }
+  nonisolated static let shadowBlur: CGFloat = 1.5
+  nonisolated static let shadowOffset = CGSize(width: 0.75, height: 1.25)
+  nonisolated static let shadowMaskReach: CGFloat = 8
   /// The light line's brightest white.
-  static func lightPeak(dark: Bool) -> Double { dark ? 0.2 : 0.55 }
+  nonisolated static func lightPeak(dark: Bool) -> Double { dark ? 0.2 : 0.55 }
 
   public func body(content: Content) -> some View {
     let dark = colorScheme == .dark
@@ -92,7 +92,7 @@ public struct EmbossedEdges: ViewModifier {
   /// The emboss's shadow, drawn into `context` round a rounded rectangle (`rect`, `cornerRadius`): what the modifier's
   /// background draws, for a view that draws itself in one pass (the command bar's key caps, `DrawnBarKeys`). Draw it
   /// before the shape's fill. `opacity`: how much of it shows (1 as the modifier has it; less while it fades out).
-  public static func drawShadow(in context: GraphicsContext, rect: CGRect, cornerRadius: CGFloat, dark: Bool, opacity: Double = 1) {
+  nonisolated public static func drawShadow(in context: GraphicsContext, rect: CGRect, cornerRadius: CGFloat, dark: Bool, opacity: Double = 1) {
     guard opacity > 0 else { return }
     var c = context
     c.opacity *= opacity
@@ -107,7 +107,7 @@ public struct EmbossedEdges: ViewModifier {
 
   /// The emboss's light, drawn into `context` over a rounded rectangle (`rect`, `cornerRadius`): what the modifier's
   /// overlay draws. Draw it after the shape's fill.
-  public static func drawLight(in context: GraphicsContext, rect: CGRect, cornerRadius: CGFloat, dark: Bool, opacity: Double = 1) {
+  nonisolated public static func drawLight(in context: GraphicsContext, rect: CGRect, cornerRadius: CGFloat, dark: Bool, opacity: Double = 1) {
     guard opacity > 0 else { return }
     var c = context
     c.opacity *= opacity
