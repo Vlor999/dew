@@ -45,18 +45,26 @@ public struct EmbossedEdges: ViewModifier {
     ]
   }
 
+  /// The shadow's black (light: 15 % stronger than the tiles' first 10 %; 2026-10-02, reviewing the selected
+  /// pages), its blur, its shift down and right, and how far outside the shape it's kept.
+  static func shadowOpacity(dark: Bool) -> Double { dark ? 0.45 : 0.115 }
+  static let shadowBlur: CGFloat = 1.5
+  static let shadowOffset = CGSize(width: 0.75, height: 1.25)
+  static let shadowMaskReach: CGFloat = 8
+  /// The light line's brightest white.
+  static func lightPeak(dark: Bool) -> Double { dark ? 0.2 : 0.55 }
+
   public func body(content: Content) -> some View {
     let dark = colorScheme == .dark
     let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-    let peak = dark ? 0.2 : 0.55
+    let peak = Self.lightPeak(dark: dark)
     content
       .background {
         if isOn {
-          // Light: 15 % stronger than the tiles' first 10 % (reviewing the selected pages).
-          shape.fill(Color.black.opacity(dark ? 0.45 : 0.115))
-            .blur(radius: 1.5)
-            .offset(x: 0.75, y: 1.25)
-            .maskedOutside(reach: 8) { shape.fill(Color.black) }
+          shape.fill(Color.black.opacity(Self.shadowOpacity(dark: dark)))
+            .blur(radius: Self.shadowBlur)
+            .offset(x: Self.shadowOffset.width, y: Self.shadowOffset.height)
+            .maskedOutside(reach: Self.shadowMaskReach) { shape.fill(Color.black) }
             .allowsHitTesting(false)
         }
       }
@@ -79,6 +87,39 @@ public struct EmbossedEdges: ViewModifier {
           .allowsHitTesting(false)
         }
       }
+  }
+
+  /// The emboss's shadow, drawn into `context` round a rounded rectangle (`rect`, `cornerRadius`): what the modifier's
+  /// background draws, for a view that draws itself in one pass (the command bar's key caps, `DrawnBarKeys`). Draw it
+  /// before the shape's fill. `opacity`: how much of it shows (1 as the modifier has it; less while it fades out).
+  public static func drawShadow(in context: GraphicsContext, rect: CGRect, cornerRadius: CGFloat, dark: Bool, opacity: Double = 1) {
+    guard opacity > 0 else { return }
+    var c = context
+    c.opacity *= opacity
+    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).path(in: rect)
+    // Outside the shape only, as `maskedOutside` keeps it.
+    var outside = Path(rect.insetBy(dx: -shadowMaskReach, dy: -shadowMaskReach))
+    outside.addPath(shape)
+    c.clip(to: outside, style: FillStyle(eoFill: true))
+    c.addFilter(.blur(radius: shadowBlur))
+    c.fill(shape.offsetBy(dx: shadowOffset.width, dy: shadowOffset.height), with: .color(Color.black.opacity(shadowOpacity(dark: dark))))
+  }
+
+  /// The emboss's light, drawn into `context` over a rounded rectangle (`rect`, `cornerRadius`): what the modifier's
+  /// overlay draws. Draw it after the shape's fill.
+  public static func drawLight(in context: GraphicsContext, rect: CGRect, cornerRadius: CGFloat, dark: Bool, opacity: Double = 1) {
+    guard opacity > 0 else { return }
+    var c = context
+    c.opacity *= opacity
+    let peak = lightPeak(dark: dark)
+    c.stroke(EmbossLightPath(radius: cornerRadius, inset: 0.375).path(in: rect),
+             with: .linearGradient(Gradient(stops: lightStops(for: rect.size, peak: peak)),
+                                   startPoint: rect.origin, endPoint: CGPoint(x: rect.maxX, y: rect.maxY)),
+             style: StrokeStyle(lineWidth: 0.75, lineCap: .round))
+    c.stroke(EmbossLightPath(radius: cornerRadius, inset: 0.6, cornerOnly: true).path(in: rect),
+             with: .radialGradient(Gradient(colors: [.white.opacity(peak), .white.opacity(0)]), center: CGPoint(x: rect.maxX, y: rect.minY),
+                                   startRadius: 4, endRadius: 12),
+             style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
   }
 }
 
