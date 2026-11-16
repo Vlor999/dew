@@ -2065,7 +2065,7 @@ extension TwinLazySearch {
     private var links: [(range: NSRange, url: URL, words: String)] = []
     /// The links' elements, one per link in `links`' order: made in `set` when the links change, kept until they do.
     /// Read from the accessibility hit test, which isn't main-actor isolated (only ever called on the main thread).
-    nonisolated(unsafe) private(set) var linkElements: [LinkElement] = []
+    nonisolated(unsafe) fileprivate var linkElements: [LinkElement] = []
     private var key: [AnyHashable]?
     var open: (URL) -> Void = { _ in }
 
@@ -2179,7 +2179,7 @@ extension TwinLazySearch {
 
     /// A link of the credit, framed on its words in the credit's own coordinates and converted through the credit and its
     /// window each time it's asked (as `TwinViewRectElement`), so it follows the row and the window.
-    private final class LinkElement: NSAccessibilityElement {
+    fileprivate final class LinkElement: NSAccessibilityElement {
       let url: URL
       let open: (URL) -> Void
       /// The link's words in the credit's coordinates (top-down).
