@@ -150,9 +150,13 @@ final class TwinViewRectElement: NSAccessibilityElement {
   var rectInParent: CGRect = .zero
 
   override func accessibilityFrame() -> NSRect {
-    MainActor.assumeIsolated {
-      guard let view = accessibilityParent() as? NSView, let window = view.window else { return super.accessibilityFrame() }
-      return window.convertToScreen(view.convert(rectInParent, to: nil))
+    // Only the parent view and the rect go into the main-actor part (a view is Sendable; the element isn't).
+    let rect = rectInParent
+    guard let parent = accessibilityParent() as? NSView else { return super.accessibilityFrame() }
+    let frame: NSRect? = MainActor.assumeIsolated {
+      guard let window = parent.window else { return nil }
+      return window.convertToScreen(parent.convert(rect, to: nil))
     }
+    return frame ?? super.accessibilityFrame()
   }
 }
