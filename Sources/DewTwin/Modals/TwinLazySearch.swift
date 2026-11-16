@@ -1979,7 +1979,8 @@ extension TwinLazySearch {
       if creditOpen, !credit.isHidden, credit.isAccessibilityElement(), let window {
         let p = credit.convert(window.convertPoint(fromScreen: point), from: nil)
         if credit.bounds.contains(p) {
-          if let link = credit.linkElement(at: p) { return link }
+          // The index crosses (an Int), the element is read from the credit's own list (Swift 6: an element isn't Sendable).
+          if let index = credit.linkIndex(at: p), index < credit.linkElements.count { return credit.linkElements[index] }
           return credit
         }
       }
@@ -2063,7 +2064,8 @@ extension TwinLazySearch {
     private let container = NSTextContainer(size: NSSize(width: 1, height: CGFloat.greatestFiniteMagnitude))
     private var links: [(range: NSRange, url: URL, words: String)] = []
     /// The links' elements, one per link in `links`' order: made in `set` when the links change, kept until they do.
-    private var linkElements: [LinkElement] = []
+    /// Read from the accessibility hit test, which isn't main-actor isolated (only ever called on the main thread).
+    nonisolated(unsafe) private(set) var linkElements: [LinkElement] = []
     private var key: [AnyHashable]?
     var open: (URL) -> Void = { _ in }
 
@@ -2164,11 +2166,7 @@ extension TwinLazySearch {
     }
 
     /// The element of the link drawn at `point` (in this view), if any (VoiceOver's pointer, `AnswerRow.accessibilityHitTest`).
-    func linkElement(at point: NSPoint) -> NSAccessibilityElement? {
-      linkIndex(at: point).flatMap { $0 < linkElements.count ? linkElements[$0] : nil }
-    }
-
-    private func linkIndex(at point: NSPoint) -> Int? {
+    func linkIndex(at point: NSPoint) -> Int? {
       links.firstIndex { link in rects(link.range).contains { $0.contains(point) } }
     }
 
