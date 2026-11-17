@@ -105,7 +105,9 @@ enum TwinInputLog {
   nonisolated static func shape(_ cursor: NSCursor?) -> String {
     guard let cursor else { return "nil" }
     guard Thread.isMainThread else { return "?" }
-    return MainActor.assumeIsolated { shapeOnMain(cursor) }
+    // On the main thread already (checked above): the cursor isn't sent anywhere, only read there.
+    nonisolated(unsafe) let onMain = cursor
+    return MainActor.assumeIsolated { shapeOnMain(onMain) }
   }
 
   private static func shapeOnMain(_ cursor: NSCursor) -> String {
@@ -262,7 +264,9 @@ extension NSApplication {
   @objc nonisolated func twinInput_sendEvent(_ event: NSEvent) {
     if Thread.isMainThread, event.type == .keyDown, !event.modifierFlags.intersection([.command, .control]).isEmpty {
       let keys = event.modifierFlags.intersection([.command, .control, .option, .shift]).description(of: event)
-      TwinInputLog.note("keyDown \(keys): \(MainActor.assumeIsolated { TwinInputLog.focus(in: event.window) })")
+      // On the main thread (checked above): the window is only read there.
+      nonisolated(unsafe) let window = event.window
+      TwinInputLog.note("keyDown \(keys): \(MainActor.assumeIsolated { TwinInputLog.focus(in: window) })")
     }
     twinInput_sendEvent(event)
   }
