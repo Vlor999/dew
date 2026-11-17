@@ -331,10 +331,10 @@ extension UISuites {
       for scheme in [ColorSchemeSetting.light, .dark] {
         app.colorScheme = scheme
         await ctx.sleep(1.0)
-        for surface in glassSurfaces() {
+        for surface in self.glassSurfaces() {
           let label = "\(surface.name), \(scheme.title)"
           do {
-            let result = try await measure(rig, surface, label: label, look: scheme.rawValue)
+            let result = try await self.measure(rig, surface, label: label, look: scheme.rawValue)
             rows.append(result)
           } catch let e as E2ESkip {
             ctx.log("\(label): not measured — \(e)")
