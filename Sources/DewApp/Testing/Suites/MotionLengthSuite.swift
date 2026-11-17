@@ -1,5 +1,6 @@
 import AppKit
 import DewCore
+import SwiftUI
 
 /// Every animation 25 % shorter (`Motion`, 17 Nov 2026). Measured on screen, per display frame, against the same
 /// build with `Motion.factor` at 1 (the unscaled lengths): each move is fitted to the spring or curve it runs on, and
@@ -121,9 +122,7 @@ enum MotionLengthChecks {
     let list = try ctx.unwrap(MotionMeasure.find(TabListNSTableView.self, in: w.contentView)?.enclosingScrollView, "the sidebar's list")
     let sidebarX: @MainActor () -> Double? = { Double(list.convert(list.bounds, to: nil).minX) }
     let backdropAlpha: @MainActor () -> Double? = {
-      // The backdrop's host view (its only subview), as drawn mid-fade.
-      (MotionMeasure.find(ModalBackdropNSView.self, in: w.contentView?.superview)?.subviews.first?.layer?.presentation()?.opacity)
-        .map { Double($0) }
+      (MotionMeasure.find(ModalBackdropNSView.self, in: w.contentView?.superview)?.e2eHostOpacity).map { Double($0) }
     }
     return [
       Move(name: "sidebar.hide", token: Animation.fastSnapResponse, sample: sidebarX, act: { rig.press(.toggleLeftPanel) },
