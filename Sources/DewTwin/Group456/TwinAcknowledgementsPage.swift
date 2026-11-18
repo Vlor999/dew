@@ -665,7 +665,7 @@ final class TwinAckCurrency: TwinAckLine {
   private let about = TwinUnpackedText.wrapping(
     "Lazy Search converts currencies on your Mac with these rates. Conversions are for information only, not for transactions.",
     font: .systemFont(ofSize: 12.5), color: .secondaryLabelColor)
-  private let card = TwinAckBox(radius: 14, edge: 0.06)
+  private let box = TwinAckBox(radius: 14, edge: 0.06)
   private let none = TwinUnpackedText.wrapping("Dew hasn't fetched currency rates yet, so it converts with none.",
                                                font: .systemFont(ofSize: 13), color: .secondaryLabelColor)
   /// The card's parts top down: a row, then its open details, with a divider under each source but the last.
@@ -678,9 +678,9 @@ final class TwinAckCurrency: TwinAckLine {
     super.init(frame: .zero)
     addSubview(heading)
     addSubview(about)
-    addSubview(card)
+    addSubview(box)
     if isEmpty {
-      card.addSubview(none)
+      box.addSubview(none)
     } else {
       for (index, source) in rates.sources.enumerated() {
         let id = "rates.\(source.id)"
@@ -723,7 +723,7 @@ final class TwinAckCurrency: TwinAckLine {
           parts.append((details, false))
         }
       }
-      for part in parts { card.addSubview(part.view) }
+      for part in parts { box.addSubview(part.view) }
     }
     E2EViewFramesTwin.tag(self, "acknowledgements.section.currency")
   }
@@ -753,18 +753,18 @@ final class TwinAckCurrency: TwinAckLine {
     let ah = TwinUnpackedText.height(about, width: width)
     TwinUnpackedText.place(about, x: 0, y: y, width: width, height: ah)
     y += ah + 8
-    card.frame = CGRect(x: 0, y: y, width: width, height: cardHeight(width: width))
+    box.frame = CGRect(x: 0, y: y, width: width, height: cardHeight(width: width))
     if isEmpty {
       TwinUnpackedText.place(none, x: 14, y: 14, width: max(0, width - 28), height: TwinUnpackedText.height(none, width: max(0, width - 28)))
       return
     }
     var cy: CGFloat = 0
-    card.dividers = []
+    box.dividers = []
     for part in parts {
       let h = (part.view as? TwinAckLine)?.height(width: width) ?? (part.view as? TwinAckStack)?.height(width: width) ?? 0
       part.view.frame = CGRect(x: 0, y: cy, width: width, height: h)
       cy += h
-      if part.divider { card.dividers.append(cy) }
+      if part.divider { box.dividers.append(cy) }
     }
   }
 }
