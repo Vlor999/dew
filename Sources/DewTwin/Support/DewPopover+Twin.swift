@@ -898,3 +898,9 @@ final class DewPopoverFallbackFill: NSView {
     CATransaction.commit()
   }
 }
+
+/// A view that takes no clicks (DewCore's `DewPassthroughView`, in DewToolTipWindow.swift, which imports SwiftUI): the
+/// shared tests' anchor spots.
+final class DewPassthroughView: NSView {
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
