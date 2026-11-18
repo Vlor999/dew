@@ -6,7 +6,7 @@ import DewCore
 // primary at 10 %) while the pointer is on it, 8 pt in, 260 pt wide. E2E only.
 
 extension HoverGuardTest {
-  static func makeController() -> NSViewController {
+  @MainActor static func makeController() -> NSViewController {
     let controller = NSViewController()
     controller.view = TwinHoverGuardTestView()
     return controller
