@@ -1,6 +1,10 @@
 import AppKit
 import DewCore
 
+/// The command system's backdrop showing now (`CommandSystem.modalBackdrop`): in the twin the modal layer, which draws its
+/// own backdrop (today's `ModalBackdropNSView`, inside `CommandModalLayer`).
+typealias ModalBackdropNSView = TwinModalLayer
+
 /// The command system's modal layer (Modals/CommandModalLayer.swift's `CommandModalLayer`, `CommandModalLayerHost` and
 /// `ModalBackdropLayer`, in AppKit): the backdrop, fading in on slowSmooth and out on fastSnap, then the current modal
 /// centred at its width (`ModalLayout`), its top `topOffset` plus the top bar below the window's top, with the floating
@@ -12,10 +16,6 @@ import DewCore
 /// only for a case no route knows (logged). Not built yet: the blurred backdrop before macOS 26, the shadow before
 /// macOS 26 (`TwinStub`).
 @MainActor
-/// The command system's backdrop showing now (`CommandSystem.modalBackdrop`): in the twin the modal layer, which draws its
-/// own backdrop (today's `ModalBackdropNSView`, inside `CommandModalLayer`).
-typealias ModalBackdropNSView = TwinModalLayer
-
 final class TwinModalLayer: NSView {
   private let app: AppState
   private let system: CommandSystem

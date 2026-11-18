@@ -86,3 +86,9 @@ public final class MaxGlassRimView: NSView {
     line.strokeColor = CGColor(gray: white, alpha: alpha)
   }
 }
+
+public extension MaxGlassRimView {
+  /// `MaxGlassRim.drawn` now (internal to DewCore), for the app's module: our glass's rim and Increase Contrast's edge
+  /// draw on our own glass only (always in the product; in the lab not over Apple's).
+  static var drawsNow: Bool { MaxGlassRim.drawn(mode: MaxGlass.mode, backdrop: MaxGlassBackdrop.shared.backdrop) }
+}

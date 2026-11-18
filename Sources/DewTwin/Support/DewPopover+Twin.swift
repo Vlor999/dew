@@ -680,7 +680,7 @@ final class DewPopoverFrameView: NSView {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     defer { CATransaction.commit() }
-    let look = MaxGlassRim.drawn(mode: MaxGlass.mode, backdrop: MaxGlassBackdrop.shared.backdrop)
+    let look = MaxGlassRimView.drawsNow
       ? MaxGlassContrastLook.make(increase: increaseContrast, dark: dark, reduceTransparency: reduceTransparency) : nil
     veil.fillColor = look?.veil
     veil.isHidden = look?.veil == nil
