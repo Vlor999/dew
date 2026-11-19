@@ -519,7 +519,7 @@ final class TwinBasicButton: NSView {
   /// `.buttonStyle(.plain)`: always at full strength.
   var plain = false { didSet { layer?.opacity = plain ? 1 : Float(restOpacity) } }
 
-  /// `.basic(invertHoverOpacity:)`: false rests at 0.2, 0.5 hovered, 0.6 pressed (`BasicButtonStyle.opacity`); true (the
+  /// `.basic(invertHoverOpacity:)`: false rests at 0.2, 0.5 hovered, 0.6 pressed (today's `BasicButtonStyle.opacity`); true (the
   /// default) 0.7, 0.9, 1. A change eases on the interactive spring, as today's `.animationWrapper` does; set before the
   /// button is in a window, it's at once.
   var invertHoverOpacity = true {
@@ -529,8 +529,10 @@ final class TwinBasicButton: NSView {
     }
   }
 
+  /// Today's `BasicButtonStyle.opacity(hovered:pressed:invertHoverOpacity:)` (DewCore's ButtonStyles.swift, SwiftUI).
   private var restOpacity: CGFloat {
-    CGFloat(BasicButtonStyle.opacity(hovered: hovering, pressed: pressed, invertHoverOpacity: invertHoverOpacity))
+    if invertHoverOpacity { return hovering ? (pressed ? 1 : 0.9) : 0.7 }
+    return hovering ? (pressed ? 0.6 : 0.5) : 0.2
   }
 
   private func refresh() {
