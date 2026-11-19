@@ -211,7 +211,7 @@ final class TwinSetupSettingRow: TwinSetupButton {
       chevron.frame = CGRect(x: disc.midX - s.width / 2, y: disc.midY - s.height / 2, width: s.width, height: s.height)
       trailing -= 22
     }
-    let x = 12 + 24 + 11
+    let x: CGFloat = 12 + 24 + 11
     let room = max(0, trailing - 6 - 11 - x)
     titleLabel.textColor = .labelColor
     detailLabel.textColor = .secondaryLabelColor
@@ -361,7 +361,7 @@ final class TwinBrowsingColumn: TwinSetupPageColumn {
   private let adBlocker: TwinSetupSettingRow
   private let passwords: TwinSetupSettingRow
   private let cards: [(ShortcutMappingMode, TwinSetupShortcutCard)]
-  private let menu = TwinSetupGlassMenuPresenter()
+  private let passwordsMenu = TwinSetupGlassMenuPresenter()
 
   init(app: AppState, system: OnboardingSystem) {
     adBlocker = TwinSetupSettingRow(id: "setup.basics.adBlocker", title: "Ad blocker", state: Self.adBlockerState(system)) { [weak system] in
@@ -380,7 +380,7 @@ final class TwinBrowsingColumn: TwinSetupPageColumn {
     super.init(app: app, system: system, title: "Browse in peace", subtitle: "Good to go as is. Change them in Settings.", primary: primary)
     passwords.action = { [weak self] in
       guard let self else { return }
-      self.menu.toggle(id: "setup.passwordsMenu", choices: Self.passwordChoices(self.system), under: self.passwords)
+      self.passwordsMenu.toggle(id: "setup.passwordsMenu", choices: Self.passwordChoices(self.system), under: self.passwords)
     }
     let label = TwinSetupSectionLabel("Shortcuts")
     let ad = adBlocker, pw = passwords, cardViews = cards.map(\.1)
@@ -458,7 +458,7 @@ final class TwinBrowsingColumn: TwinSetupPageColumn {
   }
 
   override func removeFromSuperview() {
-    menu.close()
+    passwordsMenu.close()
     super.removeFromSuperview()
   }
 }
