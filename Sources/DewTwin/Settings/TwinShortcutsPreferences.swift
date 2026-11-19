@@ -517,12 +517,25 @@ final class TwinBasicButton: NSView {
   }
 
   /// `.buttonStyle(.plain)`: always at full strength.
-  var plain = false { didSet { layer?.opacity = plain ? 1 : 0.7 } }
+  var plain = false { didSet { layer?.opacity = plain ? 1 : Float(restOpacity) } }
+
+  /// `.basic(invertHoverOpacity:)`: false rests at 0.2, 0.5 hovered, 0.6 pressed (`BasicButtonStyle.opacity`); true (the
+  /// default) 0.7, 0.9, 1. A change eases on the interactive spring, as today's `.animationWrapper` does; set before the
+  /// button is in a window, it's at once.
+  var invertHoverOpacity = true {
+    didSet {
+      guard invertHoverOpacity != oldValue, !plain else { return }
+      if window == nil { layer?.opacity = Float(restOpacity) } else { refresh() }
+    }
+  }
+
+  private var restOpacity: CGFloat {
+    CGFloat(BasicButtonStyle.opacity(hovered: hovering, pressed: pressed, invertHoverOpacity: invertHoverOpacity))
+  }
 
   private func refresh() {
     guard !plain else { return }
-    let opacity: CGFloat = hovering ? (pressed ? 1 : 0.9) : 0.7
-    TwinLayerMotion.set(layer!, "opacity", to: opacity, animation: AnimationPolicy.app(.interactiveSpring()))
+    TwinLayerMotion.set(layer!, "opacity", to: restOpacity, animation: AnimationPolicy.app(.interactiveSpring()))
   }
 
   override func updateTrackingAreas() {
