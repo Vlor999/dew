@@ -127,12 +127,6 @@ final class TwinWorkspaceRowTitle: NSView {
     CATransaction.commit()
   }
 
-  override func setFrameOrigin(_ newOrigin: NSPoint) {
-    let moved = newOrigin != frame.origin
-    super.setFrameOrigin(newOrigin)
-    if moved { resnapIcon() }
-  }
-
   /// What the title shows (WorkspaceRowTitleView's inputs), read in its observation and kept: `layout()` reads only this.
   private struct Shown: Equatable {
     var workspace: UUID?
@@ -445,6 +439,7 @@ final class TwinWorkspaceRowTitle: NSView {
     super.setFrameOrigin(newOrigin)
     // Moved without resizing (the applets above changed): the controller hears the new place.
     needsLayout = true
+    resnapIcon()
   }
 
   // MARK: Pointer
