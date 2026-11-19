@@ -25,7 +25,8 @@ enum TwinModalHoverGate {
     guard monitor == nil else { return }
     // Pointer action: none — plumbing: hover stops under a modal
     monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseEntered, .mouseExited, .mouseMoved, .cursorUpdate]) { event in
-      MainActor.assumeIsolated { filter(event) }
+      let passes = MainActor.assumeIsolated { filter(event) != nil }
+      return passes ? event : nil
     }
   }
 
