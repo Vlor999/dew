@@ -491,7 +491,7 @@ enum TwinPreviewAdBurst {
   private static var banners: [CGFloat: CGImage] = [:]
   private static var tarts: [CGFloat: CGImage] = [:]
 
-  private static func image(_ size: CGSize, scale: CGFloat, _ draw: (CGRect) -> Void) -> CGImage? {
+  private static func image(_ size: CGSize, scale: CGFloat, _ draw: @escaping (CGRect) -> Void) -> CGImage? {
     let image = NSImage(size: size, flipped: true) { rect in draw(rect); return true }
     var rect = CGRect(origin: .zero, size: CGSize(width: size.width * scale, height: size.height * scale))
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(rect.width), pixelsHigh: Int(rect.height), bitsPerSample: 8,
