@@ -32,7 +32,7 @@ targets:
             - "DesignSystem/Tokens+SwiftUI.swift"
             - "DesignSystem/ToolbarInk+SwiftUI.swift"
             - "DesignSystem/Typography+SwiftUI.swift"
-            - "Model/TypingLook.swift"
+            - "Model/TypingLook+SwiftUI.swift"
             - "Onboarding/SetupPreviewSpec+SwiftUI.swift"
             - "UI/Content/LinkPreview+SwiftUI.swift"
             - "UI/Content/ToastStack.swift"
