@@ -945,7 +945,7 @@ final class TwinSetupPersonalTile: TwinSetupButton {
 final class TwinPersonalLookColumn: TwinSetupBox, TwinSetupLeavable {
   private let system: OnboardingSystem
   private let header: TwinSetupStepHeader
-  private let shadow = TwinCardShadow(style: .glassPanel)
+  private let panelShadow = TwinCardShadow(style: .glassPanel)
   private let panel = TwinSetupClip()
   private let glass: TwinPanelGlass
   private let picker: TwinThemePickerView
@@ -968,7 +968,7 @@ final class TwinPersonalLookColumn: TwinSetupBox, TwinSetupLeavable {
     secondary = TwinSetupSecondaryButton(title: "See the other looks", id: "setup.look.others") { [weak system] in system?.closeCustomTheme() }
     super.init(frame: .zero)
     addSubview(header)
-    addSubview(shadow)
+    addSubview(panelShadow)
     glass.cornerRadius = TwinThemePickerPanel.cornerRadius
     glass.rimInset = 0
     panel.wantsLayer = true
@@ -1025,8 +1025,8 @@ final class TwinPersonalLookColumn: TwinSetupBox, TwinSetupLeavable {
     panel.bounds = CGRect(origin: .zero, size: natural)
     glass.frame = panel.bounds
     picker.frame = panel.bounds
-    shadow.frame = frame
-    shadow.show([TwinCardShadow.Card(rect: CGRect(origin: .zero, size: frame.size), cornerRadius: TwinThemePickerPanel.cornerRadius,
+    panelShadow.frame = frame
+    panelShadow.show([TwinCardShadow.Card(rect: CGRect(origin: .zero, size: frame.size), cornerRadius: TwinThemePickerPanel.cornerRadius,
                                      coverRadius: TwinThemePickerPanel.cornerRadius)], animation: nil)
   }
 }
