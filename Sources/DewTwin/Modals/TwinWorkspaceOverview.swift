@@ -508,8 +508,7 @@ final class TwinWorkspaceOverview: NSView {
     var titleX = inset
     // The box its button in the sidebar opens (`ClutterBoxGlyph`), standing still (`DewSymbol.clutterBox`).
     if let image = TwinSymbols.image(DewSymbol.clutterBox.rawValue, pointSize: 15, weight: .bold, color: colors.accent, appearance: appearance, scale: scale) {
-      titleIcon.contents = image.image
-      titleIcon.contentsScale = image.scale
+      image.apply(to: titleIcon)
       titleIcon.frame = CGRect(x: inset, y: midY - image.size.height / 2, width: image.size.width, height: image.size.height)
       titleX = inset + image.size.width + 7
     }
@@ -526,8 +525,7 @@ final class TwinWorkspaceOverview: NSView {
     fieldBox.strokeColor = NSColor.labelColor.opacity(0.06).cgColor(in: appearance)
     var fx: CGFloat = 12
     if let image = TwinSymbols.image("magnifyingglass", pointSize: 14, weight: .medium, color: .secondaryLabelColor, appearance: appearance, scale: scale) {
-      glassGlyph.contents = image.image
-      glassGlyph.contentsScale = image.scale
+      image.apply(to: glassGlyph)
       glassGlyph.frame = CGRect(x: 12, y: box.midY - image.size.height / 2, width: image.size.width, height: image.size.height)
       fx = glassGlyph.frame.maxX + 9
     }
@@ -678,11 +676,10 @@ final class TwinWorkspaceOverview: NSView {
   static func place(_ layer: CALayer, symbol: String, pointSize: CGFloat, weight: NSFont.Weight, color: NSColor, x: CGFloat, midY: CGFloat,
                     appearance: NSAppearance, scale: CGFloat) -> CGFloat {
     guard let image = TwinSymbols.image(symbol, pointSize: pointSize, weight: weight, color: color, appearance: appearance, scale: scale) else {
-      layer.contents = nil
+      TwinSymbols.clear(layer); layer.contents = nil
       return 0
     }
-    layer.contents = image.image
-    layer.contentsScale = image.scale
+    image.apply(to: layer)
     layer.frame = CGRect(x: x, y: midY - image.size.height / 2, width: image.size.width, height: image.size.height)
     return image.size.width
   }
@@ -2157,29 +2154,30 @@ extension TwinWorkspaceOverview {
       emoji.isHidden = true
       favicon.isHidden = false
       if let image = looks.favicon {
-        favicon.contents = image.layerContents(forContentsScale: scale)
+        TwinSymbols.clear(favicon); favicon.contents = image.layerContents(forContentsScale: scale)
         favicon.contentsScale = scale
         favicon.contentsGravity = .resize
         favicon.minificationFilter = .trilinear
         favicon.frame = box
         favicon.cornerRadius = 3.2
         favicon.masksToBounds = true
-      } else if looks.isInternal, let logo = DewImage.nsImage(named: DewSymbol.dewLogoFill.rawValue) {
-        let side = box.width - 1
-        let aspect = logo.size.width / max(1, logo.size.height)
-        let fit = aspect >= 1 ? CGSize(width: side, height: side / aspect) : CGSize(width: side * aspect, height: side)
-        favicon.contents = TwinWorkspaceOverview.tinted(logo, size: fit, color: colors.accent, appearance: appearance, scale: scale)
+      } else if looks.faviconLoading {
+        if let symbol = TwinSymbols.image("app.fill", pointSize: box.width, color: .labelColor, appearance: appearance, scale: scale) {
+          symbol.apply(to: favicon)
+          favicon.contentsGravity = .resize
+          favicon.frame = box
+          favicon.opacity = 0.1
+          return
+        }
+        TwinSymbols.clear(favicon); favicon.contents = nil
+      } else if let mark = TwinDewMark.image(points: box.width, icon: looks.markPick ?? TwinDewMark.pick, appearance: appearance,
+                                             scale: scale) {
+        TwinSymbols.clear(favicon); favicon.contents = mark
         favicon.contentsScale = scale
         favicon.contentsGravity = .resize
-        favicon.frame = CGRect(x: box.midX - fit.width / 2, y: box.midY - fit.height / 2, width: fit.width, height: fit.height)
-      } else if let globe = TwinSymbols.image("globe", pointSize: 12, color: .secondaryLabelColor, appearance: appearance, scale: scale) {
-        let side = box.width * 0.8
-        favicon.contents = globe.image
-        favicon.contentsScale = globe.scale
-        favicon.contentsGravity = .resize
-        favicon.frame = CGRect(x: box.midX - side / 2, y: box.midY - side / 2, width: side, height: side)
+        favicon.frame = box
       } else {
-        favicon.contents = nil
+        TwinSymbols.clear(favicon); favicon.contents = nil
       }
     }
 
