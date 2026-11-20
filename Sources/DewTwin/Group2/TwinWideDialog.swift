@@ -281,7 +281,7 @@ extension TwinPromptCard.ActionButton {
     // `idealWidth` counts the caps and their 5 pt once (f85ffdf75: the mirror before a skinny button's title only centres
     // it). Halving them again, as when it counted them twice, made every row button half its caps short: "Got it! ⏎",
     // "Later esc" and "Done esc" drew their caps over their titles (reports, alerts).
-    ceil(idealWidth)
+    return ceil(idealWidth)
   }
 }
 
