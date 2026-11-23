@@ -1224,7 +1224,7 @@ final class CommandTrackSuites: E2ESuiteProvider {
           let favorites = try ctx.unwrap(app.library.workspacesArray.first { $0.title == "Favorites" }, "Favorites workspace")
           let window = try ctx.unwrap(app.library.workspacesArray.first { $0.title == "Chrome window 1" }, "window workspace")
           let pages = favorites.tabs + window.tabs
-          func shown(_ tab: BrowserTab) -> NSImage? {
+          @MainActor func shown(_ tab: BrowserTab) -> NSImage? {
             FaviconLoader.shared.rowImage(engineImage: nil, faviconURL: tab.faviconURL, pageURL: tab.url, isPrivate: false)
           }
           let before = NSApp.appearance
