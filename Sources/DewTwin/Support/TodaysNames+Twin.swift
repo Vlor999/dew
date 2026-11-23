@@ -1,12 +1,12 @@
 import AppKit
 import DewCore
 
-// The speed suites (UISidebarEmbossTests, UISidebarHoverTests, UIToastLayerTests)
-// read switches and counters that live in SwiftUI files the twin leaves out (Rows/TabRowView.swift,
-// Content/Feedback/ToastLayerHost.swift). These are the same names, so the suites compile in the twin. The switches
-// read the same environment, and the twin's rows honour them (`TwinTabRow`); `TabRowCounters` is fed by `TwinTabRow`.
-// The toast layer is the twin's own: `ToastHostingView` in Shell/TwinToasts.swift. The stand-ins never fake
-// a pass.
+// Today's names that live in product code there (SwiftUI files the twin leaves out), which the twin's own product code
+// and the suites both use. Kept out of Sources/DewTwin/Testing, which Release leaves out (Config/Twin.xcconfig), as today
+// keeps them out of Sources/DewApp/Testing (main 0f352c074). Moved here as they were.
+
+// From SpeedSuiteNames+Twin.swift (the speed suites read these switches and counters; `TwinTabRow` feeds and
+// honours them, `TwinRootView` counts its root bodies).
 
 /// `TabRowView`'s kill switches (Rows/TabRowView.swift), read from the same environment.
 enum TabRowView {
@@ -56,3 +56,17 @@ enum TabRowView {
   static var bodies = 0
   static func noteBody() { bodies &+= 1 }
 }
+
+// From UIYourButtonsTests+Twin.swift (`TwinTitlePill` answers it under E2E, as today's pill does).
+
+/// Today's title pill's test hook (TopBarView.swift's `TitleBarPill.showSiteSettings`): the site's settings shown from a
+/// test. The twin's main row pill (TwinTitlePill) answers it under E2E.
+enum TitleBarPill {
+  static let showSiteSettings = Notification.Name("dew.titleBar.showSiteSettings")
+}
+
+// From AgentSuiteHelpers+Twin.swift (the shared keyboard and focus code reads it too, for Find the Raccoon).
+
+/// The Dew Agent view's web view under today's name (DewAgentHTMLView.swift's `LockedWebView`), for the suites that look it up in
+/// `DewAgentHTMLWebView.live` (DewAgentTests).
+typealias LockedWebView = TwinLockedWebView

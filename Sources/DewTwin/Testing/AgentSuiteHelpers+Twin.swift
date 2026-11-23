@@ -1,10 +1,6 @@
 import AppKit
 import DewCore
 
-/// The Dew Agent view's web view under today's name (DewAgentHTMLView.swift's `LockedWebView`), for the suites that look it up in
-/// `DewAgentHTMLWebView.live` (DewAgentTests).
-typealias LockedWebView = TwinLockedWebView
-
 /// The file question's card (Content/Modals/AgentFileModalView.swift) under today's name, for UIDewCDPTests, which reads
 /// its text: the twin's card is a `TwinPromptCard` (TwinG3ContentModals.swift's `.agentFiles`), its words `TwinAgentText`.
 @MainActor
