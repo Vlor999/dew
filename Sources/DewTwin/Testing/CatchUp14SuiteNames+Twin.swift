@@ -14,14 +14,6 @@ enum ContentKeyMonitor {
   typealias MonitorView = TwinPromptCard
 }
 
-/// The side card's own hosting view (SideCardHost.swift's `SideCardHostView`, main 31260111d): the twin's side card
-/// doesn't slide this way yet (its own port, pending), so no window holds one and its suites find none.
-final class SideCardHostView: NSView {
-  enum Phase: Equatable { case hidden, entering, shown, leaving }
-  var phase: Phase = .hidden
-  var shownTranslation: CGFloat { 0 }
-}
-
 /// UIScenarios' Tips scenarios (HintScenarios.swift, main 6eefe231f): the Tips walkthrough is its own port (pending), so
 /// these do nothing in the twin.
 @MainActor
@@ -35,4 +27,10 @@ enum HintScenarios {
 /// count as not done.
 extension UISuites {
   func addHintsTests(_ s: E2ESuite) {}
+}
+
+/// UIRightPanelClipTests.swift (rewritten for the side card's slide, main 31260111d) waits for that port
+/// (Config/twin-waiting.txt): its suite adds nothing here, and its tests count as not done.
+extension UISuites {
+  func addRightPanelClipTests(_ s: E2ESuite) {}
 }
