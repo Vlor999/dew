@@ -84,8 +84,7 @@ extension OnboardingSystem {
 
   private var twinLazySearchLook: SetupPreviewSpec.LazySearch {
     let search = settings.preferredSearchEngine
-    return SetupPreviewSpec.LazySearch(search: search.displayTitle, searchIcon: Self.twinIcon(for: search), research: "",
-                                       researchIcon: .dew, ai: aiOn)
+    return SetupPreviewSpec.LazySearch(search: search.displayTitle, searchIcon: Self.twinIcon(for: search), ai: aiOn)
   }
 
   /// A search engine's icon (`icon(for:)`): bundled for the usual ones, else its site's.
