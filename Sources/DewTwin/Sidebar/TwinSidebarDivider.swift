@@ -14,7 +14,9 @@ final class TwinSidebarDivider: NSView {
   private var dragStart: (width: CGFloat, x: CGFloat)?
   private var hoverWork: DispatchWorkItem?
   private var tracking: NSTrackingArea?
-  private static let hiddenDesktopTest = TestLaunch.isBackground
+  /// `PointerStylePolicy.hiddenDesktopTest`: windows kept on their own desktop (background mode or `--dev-space`; main
+  /// 6a77884bb) set no pointer style.
+  private static let hiddenDesktopTest = TestLaunch.keepsOwnDesktop
 
   init(app: AppState) {
     self.app = app
