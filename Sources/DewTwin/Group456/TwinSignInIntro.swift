@@ -360,10 +360,6 @@ final class TwinSignInWelcomeButton: NSView {
   private let probe = TwinPreviewFlipped()
   private var scope: TwinSignInIntroScope?
   private var reveal = TwinSignInCardReveal.shown
-  /// The neutral frost over the glass at rest, and whether the intro played in this card (the frost then fades in once).
-  private let neutral = TwinSetupNeutralFrost()
-  private var introPlayed = false
-  private var frostIn = false
   private weak var model: TwinSignInIntroModel?
   private var hovering = false
   private var pressed = false
@@ -544,6 +540,10 @@ final class TwinSignInWelcomeButton: NSView {
 @MainActor
 final class TwinSignInIntroGlass: NSView {
   private let app: AppState
+  /// The neutral frost over the glass at rest, and whether the intro played in this card (the frost then fades in once).
+  private let neutral = TwinSetupNeutralFrost()
+  private var introPlayed = false
+  private var frostIn = false
   /// `SignInGlass`: the glass at rest, and in the intro's plain fade.
   private let rest: TwinPanelGlass
   /// Dark's frost (`shape.fill(.clear).liquidGlass(in: shape)`), from macOS 26.
