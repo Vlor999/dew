@@ -2,4 +2,3 @@
 # surfaces the twin hasn't built yet. Each comes back when its surface is built; until then those tests count as not done.
 
 Sources/DewApp/Testing/Suites/UIHintsTests.swift  # the Tips walkthrough and tips (main 6eefe231f and after): the twin's Tips are their own port (pending)
-Sources/DewApp/Testing/Suites/UIRightPanelClipTests.swift  # rewritten for the side card's slide (main 31260111d): waits for that port (pending)
