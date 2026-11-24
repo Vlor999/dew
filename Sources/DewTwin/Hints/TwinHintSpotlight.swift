@@ -170,7 +170,7 @@ struct HandCircle {
 final class HintSpotlightView: NSView {
   weak var presenter: HintPresenter?
   weak var app: AppState?
-  private let shadow = TwinStillLayer()
+  private let cardShadow = TwinStillLayer()
   private let plate = CAShapeLayer()
   /// The circle and the arrow, drawn afresh for each card (`connectorSerial`), as one group with its soft shadow.
   private var connector: CALayer?
@@ -187,7 +187,7 @@ final class HintSpotlightView: NSView {
     super.init(frame: frame)
     wantsLayer = true
     layer?.masksToBounds = false
-    for sub in [shadow, plate] as [CALayer] {
+    for sub in [cardShadow, plate] as [CALayer] {
       sub.opacity = 0
       layer?.addSublayer(sub)
     }
@@ -222,12 +222,12 @@ final class HintSpotlightView: NSView {
     if placement != shownPlacement || content.isTour != shownContent?.isTour {
       let reach = HintCardShadowMetrics.reach
       let shape = HintCardShape(side: placement.side, tip: placement.tip)
-      shadow.contents = HintArt.cardShadow(size: placement.card.size, shape: shape, dark: dark, soft: content.isTour && dark, scale: scale)
-      shadow.contentsScale = scale
+      cardShadow.contents = HintArt.cardShadow(size: placement.card.size, shape: shape, dark: dark, soft: content.isTour && dark, scale: scale)
+      cardShadow.contentsScale = scale
       CATransaction.begin()
       CATransaction.setDisableActions(true)
-      shadow.transform = CATransform3DIdentity
-      shadow.frame = placement.card.insetBy(dx: -reach, dy: -reach)
+      cardShadow.transform = CATransform3DIdentity
+      cardShadow.frame = placement.card.insetBy(dx: -reach, dy: -reach)
       CATransaction.commit()
     }
     stageShadow(stage, placement: placement, animated: animated)
@@ -283,27 +283,27 @@ final class HintSpotlightView: NSView {
     let curve = animated ? HintStageMotion.animation(to: stage) : nil
     let fade: Animation? = animated ? (stage == .shown ? AnimationPolicy.app(.easeOut(duration: HintStageMotion.appearTime)) : curve) : nil
     // motion: the tip cards' timing is tuned by hand (card, then circle, then arrow), and paced by the tour's own waits
-    TwinLayerMotion.set(shadow, "opacity", to: opacity, animation: fade, gated: false)
+    TwinLayerMotion.set(cardShadow, "opacity", to: opacity, animation: fade, gated: false)
     // About the card's tip, in the shadow's picture (the card sits `reach` inside it).
     let reach = HintCardShadowMetrics.reach
     let about = stage == .leaving ? CGPoint(x: 0.5, y: 0.5) : placement.home
-    let size = shadow.bounds.size
+    let size = cardShadow.bounds.size
     let point = CGPoint(x: reach + about.x * placement.card.width, y: reach + about.y * placement.card.height)
-    let flipped = shadow.contentsAreFlipped()
-    let dx = point.x - shadow.anchorPoint.x * size.width
-    let dy = (flipped ? point.y : size.height - point.y) - shadow.anchorPoint.y * size.height
+    let flipped = cardShadow.contentsAreFlipped()
+    let dx = point.x - cardShadow.anchorPoint.x * size.width
+    let dy = (flipped ? point.y : size.height - point.y) - cardShadow.anchorPoint.y * size.height
     var t = CATransform3DMakeTranslation(dx, dy, 0)
     t = CATransform3DScale(t, scale, scale, 1)
     t = CATransform3DTranslate(t, -dx, -dy, 0)
     // motion: the same
-    TwinLayerMotion.replace(shadow, "transform", to: NSValue(caTransform3D: scale == 1 ? CATransform3DIdentity : t), animation: curve, gated: false)
+    TwinLayerMotion.replace(cardShadow, "transform", to: NSValue(caTransform3D: scale == 1 ? CATransform3DIdentity : t), animation: curve, gated: false)
   }
 
   private func clear() {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    shadow.removeAllAnimations()
-    shadow.opacity = 0
+    cardShadow.removeAllAnimations()
+    cardShadow.opacity = 0
     plate.removeAllAnimations()
     plate.opacity = 0
     CATransaction.commit()

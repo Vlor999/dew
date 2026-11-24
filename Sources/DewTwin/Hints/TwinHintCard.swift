@@ -56,6 +56,7 @@ extension TourStep {
 }
 
 /// A card's title face: the setup's (the brand font bold), as `HintType.titleNSFont` measures it.
+@MainActor
 enum HintType {
   static func titleFont(_ size: CGFloat) -> NSFont {
     let system = NSFont.systemFont(ofSize: size, weight: .bold)
