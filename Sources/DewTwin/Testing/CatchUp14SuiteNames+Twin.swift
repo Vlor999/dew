@@ -14,21 +14,6 @@ enum ContentKeyMonitor {
   typealias MonitorView = TwinPromptCard
 }
 
-/// UIScenarios' Tips scenarios (HintScenarios.swift, main 6eefe231f): the Tips walkthrough is its own port (pending), so
-/// these do nothing in the twin.
-@MainActor
-enum HintScenarios {
-  static func perform(_ name: String, app: AppState, window: NSWindow) async {}
-  static func reset(_ name: String, app: AppState, window: NSWindow?) async {}
-  static func writeSnapshot(name: String, window: NSWindow, dir: URL) {}
-}
-
-/// UIHintsTests.swift waits for the twin's Tips (Config/twin-waiting.txt): its suite adds nothing here, and its tests
-/// count as not done.
-extension UISuites {
-  func addHintsTests(_ s: E2ESuite) {}
-}
-
 /// UIRightPanelClipTests.swift (rewritten for the side card's slide, main 31260111d) waits for that port
 /// (Config/twin-waiting.txt): its suite adds nothing here, and its tests count as not done.
 extension UISuites {
