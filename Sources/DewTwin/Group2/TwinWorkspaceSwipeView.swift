@@ -617,7 +617,8 @@ final class TwinWorkspaceColumnPreview: NSView {
       applets = app.library.applets(for: ws).map(\.id)
       editsApplets = app.actions.editsApplets(in: ws)
       // Classic sidebar: the fixed line, or the list's own line and `titleToList` (what that reads).
-      lockedSection = app.preferences.lockedSectionEnabled
+      // Never the line over the Agents hub's list (`WorkspaceColumnPreview`'s `classicSidebar`).
+      lockedSection = app.preferences.lockedSectionEnabled || ws.isAgents
       if lockedSection { titleToList = TwinSidebar.titleToList(of: ws) }
     }
   }
@@ -692,6 +693,8 @@ final class TwinWorkspaceColumnPreview: NSView {
     case .createPage(let section): return RowContent(app: app, kind: .createPage(section))
     case .folder(let folder): return RowContent(app: app, kind: .folder(folder, card: row.card))
     case .divider(let divider, let folder): return RowContent(app: app, kind: .divider(divider, folder, card: row.card))
+    case .newChat: return RowContent(app: app, kind: .newChat)
+    case let .hubHeader(section, count): return RowContent(app: app, kind: .hubHeader(section, count: count))
     }
   }
 
@@ -706,6 +709,8 @@ final class TwinWorkspaceColumnPreview: NSView {
     case .tab, .folder: return Metrics.tabRowPitch + card
     case .createPage, .emptyDropArea, .folderDropArea: return Metrics.tabRowPitch
     case .divider: return FolderMetrics.dividerRowHeight + card
+    case .newChat: return Metrics.tabRowPitch
+    case .hubHeader: return TabListRowMetrics.dividerHeight(atTop: false)
     }
   }
 
