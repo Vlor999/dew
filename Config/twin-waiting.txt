@@ -3,3 +3,4 @@
 
 Sources/DewApp/Testing/Suites/UIHintsTests.swift  # the Tips walkthrough and tips (main 6eefe231f and after): the twin's Tips are their own port (pending)
 Sources/DewApp/Testing/Suites/UIRightPanelClipTests.swift  # rewritten for the side card's slide (main 31260111d): waits for that port (pending)
+Sources/DewApp/Testing/Suites/DewAgentsAskScreensTests.swift  # the agent asks' redesign (main bc51b0f88): waits for the Agents hub's port (pending)
