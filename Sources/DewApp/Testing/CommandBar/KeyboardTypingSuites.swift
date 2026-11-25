@@ -454,7 +454,7 @@ extension CommandTrackSuites {
       }
       _ = await dew("focus")
       let went = await dew("go", second)
-      ctx.expectEqual(went.exitCode, 0, "dew go", went.stderr)
+      ctx.expect(went.exitCode == 0, "dew go", went.stderr)
       try await ctx.waitUntil("the second page displayed", timeout: 10) { ctx.isDisplayed(d, w, second) }
       try await ctx.waitUntil("no toast before the key", timeout: 6) { await toastTitles() == [] }
       try await ctx.env.ensureForeground(w)
