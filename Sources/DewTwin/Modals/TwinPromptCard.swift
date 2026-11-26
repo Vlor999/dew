@@ -1029,7 +1029,7 @@ final class TwinConfirmationItems: NSView {
     if let moreLabel {
       moreLabel.font = .systemFont(ofSize: 13)
       moreLabel.textColor = .tertiaryLabelColor
-      moreLabel.setAccessibilityIdentifier("modal.confirmation.more")
+      TwinAccessibility.setIdentifier("modal.confirmation.more", on: moreLabel)
       addSubview(moreLabel)
     }
   }

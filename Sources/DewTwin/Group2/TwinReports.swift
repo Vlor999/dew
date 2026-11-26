@@ -89,8 +89,8 @@ final class TwinReportSheet: NSView {
     cancel = TwinPromptCard.ActionButton(app: app, spec: TwinPromptCard.Button(title: "Cancel", role: .cancelAction, testID: "report.cancel") { [weak env] in
       env?.modals.dismiss()
     })
-    tooMuchLabel.setAccessibilityIdentifier("report.tooMuch")
-    errorLabel.setAccessibilityIdentifier("report.error")
+    TwinAccessibility.setIdentifier("report.tooMuch", on: tooMuchLabel)
+    TwinAccessibility.setIdentifier("report.error", on: errorLabel)
     for view in [editor, sent, tooMuchLabel, errorLabel, signInNote, send!, signIn!, cancel!] as [NSView] { body.addSubview(view) }
     sent.sheet = self
     load()
@@ -864,7 +864,7 @@ final class TwinReportSheet: NSView {
       box.cell?.wraps = lines > 1
       box.cell?.lineBreakMode = lines > 1 ? .byWordWrapping : .byTruncatingTail
       (box.cell as? NSButtonCell)?.usesSingleLineMode = lines == 1
-      box.setAccessibilityIdentifier(id)
+      TwinAccessibility.setIdentifier(id, on: box)
       E2EViewFramesTwin.tag(box, id)
       addSubview(box)
     }
@@ -1247,7 +1247,7 @@ final class TwinReports: NSView {
     } else {
       let label = TwinWrappingLabel(loading ? "Looking…" : "Nothing sent yet. Report a problem or suggest an idea, and it shows here.",
                                     font: .systemFont(ofSize: 13), color: .secondaryLabelColor)
-      label.setAccessibilityIdentifier("reports.empty")
+      TwinAccessibility.setIdentifier("reports.empty", on: label)
       content.message = label
     }
     let env = self.env
@@ -1548,7 +1548,7 @@ final class TwinReportThread: NSView {
       field.cell?.isScrollable = false
       field.maximumNumberOfLines = 4
       field.delegate = self
-      field.setAccessibilityIdentifier("report.thread.reply")
+      TwinAccessibility.setIdentifier("report.thread.reply", on: field)
     }
 
     @available(*, unavailable)
@@ -1602,7 +1602,7 @@ final class TwinReportThread: NSView {
       if let report {
         let build = AppVersion.build()
         let status = TwinWrappingLabel("\(report.code) · \(report.statusTitle(currentBuild: build))", font: .systemFont(ofSize: 13, weight: .semibold))
-        status.setAccessibilityIdentifier("report.thread.status")
+        TwinAccessibility.setIdentifier("report.thread.status", on: status)
         let statusDetail = TwinWrappingLabel(report.statusDetail(currentBuild: build), font: .systemFont(ofSize: 12), color: .secondaryLabelColor)
         let head = Pair(top: status, bottom: statusDetail, spacing: 2)
         parts.append(head)
@@ -1633,7 +1633,7 @@ final class TwinReportThread: NSView {
       }
       if let error {
         let label = TwinWrappingLabel(error, font: .systemFont(ofSize: 12), color: .mildDanger)
-        label.setAccessibilityIdentifier("report.thread.error")
+        TwinAccessibility.setIdentifier("report.thread.error", on: label)
         parts.append(label)
       }
       let back = TwinPromptCard.ActionButton(app: app, spec: .init(title: "‹ Your reports", role: .secondaryAction, testID: "report.thread.back",
