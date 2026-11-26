@@ -1,0 +1,24 @@
+import AppKit
+import DewCore
+
+// Names of today's SwiftUI views that shared code the twin compiles calls (main from 22338ebc1): the twin
+// leaves those views' files out, so it gives the names here, doing what the twin needs of them.
+
+/// Today's `FindBarView` (Content/Feedback/FindBarView.swift) in AppKit: the commands open and close a page's find bar
+/// through `setShown` (main 907bc8b49), under the bar's slide. A page card slides its bar only when the change comes
+/// with it (opening or closing, not another page's bar shown); a mini-window and a Peek slide on every change.
+enum FindBarView {
+  /// The bar's slide in and out, the same over a page in a pane, a mini-window's page and a Peek.
+  static let slide: Animation = .easeInOut(duration: 0.2)
+
+  /// Opens or closes `find`'s bar, sliding (as the app's animations allow).
+  @MainActor static func setShown(_ shown: Bool, for find: any FindInPageState) {
+    withAppAnimation(slide) { find.isFinding = shown }
+  }
+}
+
+/// Today's `SyncBrowserModalView` (Import/Views/SyncBrowserViews.swift): the import sheet's fixed height (main 3d58ca6ba),
+/// which the command-bar track's import test reads.
+enum SyncBrowserModalView {
+  static let preferredHeight: CGFloat = 568
+}
