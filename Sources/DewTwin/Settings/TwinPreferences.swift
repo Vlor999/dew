@@ -162,8 +162,6 @@ final class TwinPreferences: NSView {
   private func isAvailable(_ category: PreferencesCategory) -> Bool {
     switch category {
     case .tweaks: return selected == .tweaks || env.context.tweakLibrary?.tweaks.isEmpty == false
-    // AI: a build without it has no AI tab.
-    case .dewAgent: return AppExtras.settings != nil
     default: return true
     }
   }
@@ -190,10 +188,7 @@ final class TwinPreferences: NSView {
     case .siteSearch: view = TwinSiteSearchPreferences(app: app, env: env) { [weak self] in self?.select(.general) }
     case .advanced: view = TwinGeneralPreferences.advanced(env: env, app: app)
     case .pagesAndLinks: view = TwinGeneralPreferences.pagesAndLinks(env: env, app: app) { [weak self] in self?.go($0) }
-    case .dewAgent:
-      // A build without AI has no AI tab: Advanced, where its agents' settings are.
-      view = AppExtras.settings?.aiPage(env: env, app: app) { [weak self] in self?.go($0) }
-        ?? TwinGeneralPreferences.advanced(env: env, app: app)
+        ?? TwinGeneralPreferences.advanced(env: env, app: app) { [weak self] in self?.go($0) }
     case .account: view = TwinAccountPreferences.page(env: env, app: app)
     case .shortcuts: view = TwinShortcutsPage(env: env, app: app)
     case .profiles: view = TwinProfilesPage(app: app, env: env)
@@ -928,6 +923,11 @@ enum TwinGeneralPreferences {
           TwinSettings.Row(title: "Animations", subtitle: "Turn them off to make Dew feel snappier.",
                            control: .toggle(id: nil, disabled: false, disabledValue: false, get: { ctx.boolPreference(.enableAnimations) },
                                             set: { ctx.setBoolPreference(.enableAnimations, $0) })),
+          // Every window's, this Mac's only (`SidebarPlacement`; GeneralPreferencesView's "Sidebar position").
+          TwinSettings.Row(title: "Sidebar position", subtitle: "Which side of the window the sidebar sits on.",
+                           control: .picker(id: nil, titles: SidebarPlacement.allCases.map(\.title),
+                                            selected: { SidebarPlacement.allCases.firstIndex(of: ctx.sidebarPlacement) ?? 0 },
+                                            pick: { ctx.sidebarPlacement = SidebarPlacement.allCases[$0] })),
           TwinSettings.Row(title: "Always show the top bar", subtitle: "When off, move the pointer to the top of the window to bring it back.",
                            control: .toggle(id: nil, disabled: false, disabledValue: false, get: { !ctx.boolPreference(.enableAutoHideTopbar) },
                                             set: { ctx.setBoolPreference(.enableAutoHideTopbar, !$0) })),
@@ -953,8 +953,9 @@ enum TwinGeneralPreferences {
   }
 
   /// Settings › Advanced (`AdvancedPreferencesView`): Performance (unloading pages, fading their icons, 120 FPS's menu, hardware
-  /// video on YouTube) and Experimental (the workspace row, protected video in WebKit).
-  static func advanced(env: CommandEnvironment, app: AppState) -> NSView {
+  /// video on YouTube), Experimental (the workspace row, protected video in WebKit), and in a build
+  /// without AI, History (Hindsight, `HindsightSettings`).
+  static func advanced(env: CommandEnvironment, app: AppState, navigate: @escaping (PreferencesCategory) -> Void) -> NSView {
     let ctx = env.context
     let pref = { (key: AppPreference) -> TwinSettings.Control in
       .toggle(id: nil, disabled: false, disabledValue: false, get: { ctx.boolPreference(key) }, set: { ctx.setBoolPreference(key, $0) })
