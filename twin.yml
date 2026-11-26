@@ -263,6 +263,7 @@ targets:
             - "Shell/LayerSymbol.swift"
             - "Shell/LiquidGlass.swift"
             - "Shell/ModalLayerHost.swift"
+            - "Shell/PageCards+SwiftUI.swift"
             - "Shell/PaneCards.swift"
             - "Shell/RootView.swift"
             - "Shell/ShellChrome.swift"
