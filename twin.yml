@@ -314,6 +314,7 @@ targets:
             - "Testing/Suites/UIRootAnimationScopeTests+SwiftUI.swift"
             - "Testing/Suites/UIRowWakeTests+SwiftUI.swift"
             - "Testing/Suites/UISidebarFolderTests+SwiftUI.swift"
+            - "Testing/Suites/UIToastUndoTests+SwiftUI.swift"
             - "Testing/Suites/UITweaksTests+SwiftUI.swift"
             - "Testing/Suites/UIUnseenRowFadeTests+SwiftUI.swift"
             - "Testing/Suites/UIYourButtonsTests+SwiftUI.swift"
