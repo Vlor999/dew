@@ -37,6 +37,8 @@ protocol HarnessHooks: AnyObject {
   var selfTestAccountFolder: String { get }
   /// The window as drawn, for what draws a window under its own glass in a snapshot run (`WindowSnapshot`).
   func windowImage(_ window: NSWindow) -> CGImage?
+  /// The in-app glass capture for snapshots (`InAppGlassCapture`).
+  func installInAppGlassCapture()
   /// Where the UI scenarios write their snapshots (`UIScenarios.snapshotDir`).
   var snapshotDirectory: URL { get }
 }
@@ -88,17 +90,5 @@ enum Harness {
   /// a UI scenario or scripted import), or the engine harness. A plain Debug launch has none (dev-app.sh's own desktop
   /// is `--dev-space`).
   private static var asksForHarness: Bool { TestLaunch.isAutomated() || TestLaunch.has("engine-harness") }
-}
-#endif
-
-#if DEW_E2E
-import AppKit
-
-/// What the app alone calls in the test harness (Sources/DewApp/Testing), beside today's `HarnessHooks`: the
-/// harness's entry class adopts it in the app's harness (Testing/HarnessEntry.swift).
-@MainActor
-protocol HarnessHooks: HarnessHooks {
-  /// The in-app glass capture for snapshots (`InAppGlassCapture`).
-  func installInAppGlassCapture()
 }
 #endif

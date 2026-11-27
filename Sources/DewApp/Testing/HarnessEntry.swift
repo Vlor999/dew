@@ -59,7 +59,7 @@ final class HarnessEntry: NSObject, HarnessHooks {
 #endif
 import AppKit
 
-/// The app's harness entry points (Harness/HarnessHooks.swift), on the harness's entry class.
-extension HarnessEntry: HarnessHooks {
+/// The in-app glass capture (Harness/HarnessHooks.swift), on the harness's entry class.
+extension HarnessEntry {
   func installInAppGlassCapture() { InAppGlassCapture.install() }
 }

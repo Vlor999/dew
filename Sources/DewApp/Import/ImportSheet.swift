@@ -18,10 +18,10 @@ import QuartzCore
 final class SyncBrowserModalView: NSView {
   /// The 18 pt of the app's other sheets (Settings, the dialogs).
   static let cornerRadius: CGFloat = 18
-  /// One height for every step (today's `preferredHeight`; the stand-in `SyncBrowserModalView` the tests read).
-  static let preferredHeight = SyncBrowserModalView.preferredHeight
+  /// One height for every step, which the import test reads.
+  static let preferredHeight: CGFloat = 568
   /// In a short window the card stops this far above the window's bottom.
-  static let bottomClearance = SyncBrowserModalView.bottomClearance
+  static let bottomClearance: CGFloat = 24
 
   private let app: AppState
   let importer: ImportSystem
