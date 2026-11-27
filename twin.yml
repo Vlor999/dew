@@ -116,7 +116,7 @@ targets:
             - "DewAgent/Chat/DewAgentMessageViews.swift"
             - "DewAgent/Chat/DewAgentReadPagesView.swift"
             - "DewAgent/Chat/DewAgentRewindViews.swift"
-            - "DewAgent/Chat/OutsideThreadView.swift"
+            - "DewAgent/Chat/OutsideThreadView+SwiftUI.swift"
             - "DewAgent/Help/DewAgentHelpCards.swift"
             - "DewAgent/Help/GuidePlayer+SwiftUI.swift"
             - "DewAgent/Report/DewAgentReportComponents.swift"
