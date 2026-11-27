@@ -1,8 +1,8 @@
 // The AppKit twin's port of DewCore's MaxGlass/MaxGlassMaterial.swift (as landed in 996721066):
-// that file imports SwiftUI, so the twin leaves it out (scripts/twin-sources.py). Word for word but its SwiftUI side
+// that file imported SwiftUI and is gone with the SwiftUI app (2026-11-27). Word for word but its SwiftUI side
 // (`MaxGlassMaterialBackground`, `maxGlassRegularMaterial(in:)`). With the denser fill under Increase Contrast (900bb0188,
 // 77af95ddb).
-// A change there is ported here by hand.
+// This is now the only copy.
 import AppKit
 import QuartzCore
 
