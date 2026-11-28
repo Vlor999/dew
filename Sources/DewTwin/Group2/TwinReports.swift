@@ -178,7 +178,7 @@ final class TwinReportSheet: NSView {
     let path = request.crashReportPath
     let fromNote = request.fromCrashNote
     let appName = Bundle.main.executableURL?.lastPathComponent ?? "Dew"
-    let bundleID = Bundle.main.bundleIdentifier ?? "com.dewbrowser.macos"
+    let bundleID = Bundle.main.bundleIdentifier ?? LaunchOptions.productionBundleIdentifier
     let directories = Self.crashDirectories
     Task { [weak self] in
       let found = await Task.detached(priority: .userInitiated) {
