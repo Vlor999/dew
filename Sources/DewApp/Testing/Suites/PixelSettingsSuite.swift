@@ -144,9 +144,6 @@ final class PixelSettingsSuites: E2ESuiteProvider {
               await px.click("preferences.button.linkRules.manage")
               if await px.waitFor("preferences.sheet.waypoints") {
                 await px.shot("sheet-waypoints/\(name)/\(look.name)")
-                if E2EAXDump.enabled, let menu = E2EViewFrames.frame("preferences.linkRules.new.workspace", in: px.w) {
-                  for line in E2EAXDump.alphaChain(at: NSPoint(x: menu.midX, y: menu.midY), in: px.w) { ctx.log("alpha waypoints \(name): \(line)") }
-                }
               }
             }
           }
@@ -540,11 +537,6 @@ final class PixelSettingsSuites: E2ESuiteProvider {
 final class PixelSettings {
   struct Look { let name: String; let scheme: ColorSchemeSetting }
   struct Tab { let slug: String; let category: PreferencesCategory; let list: String?; let steps: Int }
-
-  /// A sheet of Settings shot whole over its page: its slug, its id, its page's list (the scroll), how it's made.
-  typealias Sheet = (slug: String, id: String, list: String?, make: () -> SettingsSheet?)
-  /// Settings › AI's sheets, from the AI settings' tests' provider (`PixelSettingsAIParts`); none in a build without AI.
-  static var aiSheets: (@MainActor (PixelSettings, DewBackend) async -> [Sheet])?
 
   static let looks = [Look(name: "light", scheme: .light), Look(name: "dark", scheme: .dark)]
   static let scrollStep: CGFloat = 360
