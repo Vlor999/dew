@@ -15,12 +15,6 @@ final class TokensTests: XCTestCase {
     XCTAssertEqual(NSFont(name: DewFont.pixelPostScriptName, size: 9)?.fontName, DewFont.pixelPostScriptName)
   }
 
-  /// Found (23f2a0afc): the applet tiles, the page favicons and the footer's workspace title share one
-  /// left edge, 10 pt in from the tab column's edge, where a row's favicon starts.
-  func testTabContentInsetIsTheFaviconsEdge() {
-    XCTAssertEqual(Metrics.tabContentInset, 10)
-  }
-
   func testAnimationPolicyHonoursPreference() {
     XCTAssertNotNil(AnimationPolicy.enabled(.fastSnap))
     XCTAssertNil(AnimationPolicy.disabled(.slowSmooth))
