@@ -991,7 +991,9 @@ final class HintSystem {
     }
     if hint == .workspace {
       let row = targetApp.map(rowIsOn) ?? true
-      return (copy.title, HintCatalogue.workspaceTipBody(row: row, recent: targetApp?.recentWorkspace != nil), [])
+      // The way back below only while the bar shows it: the line of workspaces (`Preferences.spaceStrip`) takes its place.
+      let recent = targetApp.map { $0.recentWorkspace != nil && !$0.preferences.spaceStrip } ?? false
+      return (copy.title, HintCatalogue.workspaceTipBody(row: row, recent: recent), [])
     }
     // Mark pages done with ✓ hidden from page rows: the row's menu, not a ✓ that isn't there.
     var copy = copy
@@ -2577,8 +2579,11 @@ final class HintSystem {
 
   /// The bottom bar's recent-workspace button goes back to the tour's starting workspace in `app` (the row on, hopped
   /// away from it): the Workspaces step's way back names it ("Back to <workspace>", left of Junk drawer).
+  /// Not with the bar's line of workspaces (`Preferences.spaceStrip`), which takes that button's place: the step names
+  /// the starting workspace's own tile then.
   private func tourBackButton(_ app: AppState?) -> Bool {
-    guard let app, rowIsOn(app), let stage = currentStageWorkspace(for: app), app.currentWorkspace !== stage else { return false }
+    guard let app, rowIsOn(app), !app.preferences.spaceStrip, let stage = currentStageWorkspace(for: app),
+          app.currentWorkspace !== stage else { return false }
     return app.recentWorkspace === stage
   }
 

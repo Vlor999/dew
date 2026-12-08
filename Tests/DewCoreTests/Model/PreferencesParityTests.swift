@@ -126,7 +126,7 @@ final class PreferencesParityTests: XCTestCase {
       .enableAutomaticPageSuspension: K.enableAutomaticPageSuspension,
       .automaticPageWidthFit: K.automaticPageWidthFit,
       .enableAutoHideTopbar: K.enableAutoHideTopBar, .enableAnimations: K.enableAnimations, .reduceHints: K.reduceHints,
-      .pagePreviews: K.pagePreviews, .missionControlOverlay: K.missionControlOverlay,
+      .pagePreviews: K.pagePreviews, .spaceStrip: K.spaceStrip, .missionControlOverlay: K.missionControlOverlay,
       .orderedPinnedTabList: K.orderedPinnedTabList, .showUrlInTitleBar: K.showURLInTitleBar,
       .enableNudges: K.enableNudges, .onlyColorLoadedTabIcons: K.onlyColorLoadedTabIcons,
       .preferHardwareVideoOnYouTube: K.preferHardwareVideoOnYouTube,

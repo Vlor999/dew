@@ -113,6 +113,7 @@ extension UIAnchors {
     "app-icon": SettingPlace("App icon", .appearance),
     "animations": SettingPlace("Animations", .appearance),
     "always-show-top-bar": SettingPlace("Always show the top bar", .appearance),
+    "workspace-icons": SettingPlace("Workspace icons in the sidebar", .appearance),
     "sidebar-position": SettingPlace("Sidebar position", .appearance),
     "text-size": SettingPlace("Text size", .appearance),
     "url-in-title-bar": SettingPlace("Website name in the top bar", .appearance),

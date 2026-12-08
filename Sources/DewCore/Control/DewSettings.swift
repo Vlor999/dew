@@ -133,6 +133,7 @@ public enum DewSettings {
     themeColors,
     .bool("animations", section: "Appearance", title: "Allow animations", .enableAnimations),
     .bool("always-show-top-bar", section: "Appearance", title: "Always show top bar", .enableAutoHideTopbar, inverted: true),
+    .bool("workspace-icons", section: "Appearance", title: "Workspace icons in the sidebar", .spaceStrip),
     // App-wide and this Mac's only: not synced (`syncs`), each window keeping its own width and shown or hidden.
     DewSetting("sidebar-position", section: "Appearance", title: "Sidebar position",
                kind: .choice(SidebarPlacement.allCases.map(\.rawValue)),

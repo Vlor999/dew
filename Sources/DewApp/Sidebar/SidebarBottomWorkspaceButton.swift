@@ -2,7 +2,8 @@ import AppKit
 import DewCore
 
 /// One of Dew's own workspaces in the sidebar's bottom bar with the workspace row on, between All workspaces and the "+"
-/// (Junk drawer, Agent hub; not in the row), after the way back to the last workspace (`SidebarRecentWorkspaceButton`).
+/// (Junk drawer, Agent hub; not in the row), after the way back to the last workspace (`SidebarRecentWorkspaceButton`);
+/// or, with the bar's line of workspaces (`SidebarSpaceStrip`), one of the regular ones in it.
 /// (Sidebar/SidebarView.swift's `SidebarBottomWorkspaceButton`, in AppKit.) The
 /// row's tile at the row's size (`WorkspaceRowTile` drawn as `WorkspaceRowIcon`, 28 pt), centred in a cell the corner
 /// buttons' size (`SidebarCornerButton.cell`) so the bar keeps one line. A click goes to it, a page dropped on it moves
@@ -21,11 +22,26 @@ final class SidebarBottomWorkspaceButton: NSView {
   /// The frame last written to the drop frames (window, top-left), so a write happens only when it moved.
   private var registered: CGRect?
   private var registerQueued = false
+  /// In the bar's line of workspaces (`SidebarSpaceStrip`), which clips and scrolls it.
+  private let inLine: Bool
+  /// The line's clip, set by the line (`SidebarSpaceStrip.show`).
+  weak var lineClip: NSView?
 
-  init(app: AppState, workspace: Workspace) {
+  /// What shows of it: in the line, the part inside the line's clip (`visibleRect` there is the clip's whole rect, not
+  /// the button's own, as the views between don't clip); else its bounds.
+  private var shownRect: CGRect {
+    guard inLine, let lineClip else { return bounds }
+    let shown = bounds.intersection(convert(lineClip.bounds, from: lineClip))
+    return shown.isNull ? .zero : shown
+  }
+
+  /// - Parameter rowAnchors: false in the bottom bar's line of workspaces (`SidebarSpaceStrip`): those workspaces have a
+  ///   tile in the row too, which keeps its anchor, accessibility id and the tour's.
+  init(app: AppState, workspace: Workspace, rowAnchors: Bool = true) {
     self.app = app
     self.workspace = workspace
-    tile = WorkspaceRowTile(app: app, controller: app.workspaceRow, workspace: workspace)
+    inLine = !rowAnchors
+    tile = WorkspaceRowTile(app: app, controller: app.workspaceRow, workspace: workspace, rowAnchors: rowAnchors)
     super.init(frame: .zero)
     wantsLayer = true
     tile.inBottomBar = true
@@ -64,6 +80,20 @@ final class SidebarBottomWorkspaceButton: NSView {
   /// No exit comes when the sidebar slides away from under a still pointer.
   func resetHover() { tile.bottomBarHovered = false }
 
+  /// Its line scrolled (`SidebarSpaceStrip`), which moves it without a frame of its own changing: the hover follows
+  /// what's under a still pointer now (no exit comes), and its drop frame what shows of it.
+  func lineMoved() {
+    if let window {
+      let p = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+      let over = !isHiddenOrHasHiddenAncestor && shownRect.contains(p)
+      if tile.bottomBarHovered != over { tile.bottomBarHovered = over }
+    }
+    queueRegister()
+  }
+
+  /// Its look depends on a setting the tile doesn't watch (`Preferences.spaceStrip`, the current one's emboss).
+  func refreshLook() { tile.needsLayout = true }
+
   /// Its name and what its tile's mark says (`SidebarBottomWorkspaceButton.accessibilityLabel`): Agents' ✋ (an agent
   /// waits on the person) or its working state, else unread; and whether it's the current workspace.
   /// Its tooltip and label: the workspace's name.
@@ -96,6 +126,10 @@ final class SidebarBottomWorkspaceButton: NSView {
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
     if let tracking { removeTrackingArea(tracking) }
+    tracking = nil
+    // In the line of workspaces the line follows the pointer for all of them (`SidebarSpaceStrip`): a button's own area
+    // doesn't move with the line's scroll, and its exits got lost.
+    guard !inLine else { return }
     // Pointer action: none — the hover look
     let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
     addTrackingArea(area)
@@ -169,8 +203,14 @@ final class SidebarBottomWorkspaceButton: NSView {
   }
 
   private func register() {
-    guard let window, let content = window.contentView, !isHidden, superview != nil else { return unregister() }
-    let w = convert(bounds, to: nil)
+    // In the line of workspaces, what shows of it (none of a part scrolled out of view, nothing while the line hides);
+    // Dew's own, their whole frame as before.
+    let shown = shownRect
+    guard let window, let content = window.contentView, !(inLine ? isHiddenOrHasHiddenAncestor : isHidden), superview != nil,
+          !shown.isEmpty else {
+      return unregister()
+    }
+    let w = convert(shown, to: nil)
     let frame = CGRect(x: w.minX, y: content.bounds.height - w.maxY, width: w.width, height: w.height)
     guard frame != registered else { return }
     registered = frame

@@ -352,15 +352,21 @@ final class WorkspaceRowTile: WorkspaceRowTileBase {
   /// Open in another window: the tile pressed into the glass, over the chip and under the icon.
   private let glass = PressedInGlass()
 
-  /// - Parameter rowAnchors: false for the bottom bar's recent-workspace button (`SidebarRecentWorkspaceButton`), whose
-  ///   workspace also has a tile in the row: it takes neither that tile's anchor and accessibility id nor the tour's.
+  /// The current workspace's chip emboss, in the bottom bar with its line of workspaces (`Preferences.spaceStrip`).
+  private let emboss = Emboss()
+
+  /// - Parameter rowAnchors: false for the bottom bar's recent-workspace button (`SidebarRecentWorkspaceButton`) and its
+  ///   line of workspaces (`SidebarSpaceStrip`), whose workspaces also have a tile in the row: they take neither that
+  ///   tile's anchor and accessibility id nor the tour's.
   init(app: AppState, controller: WorkspaceRowController, workspace: Workspace, rowAnchors: Bool = true) {
     self.workspace = workspace
     super.init(app: app, controller: controller)
     hoverIntent.onChange = { [weak self] _ in self?.needsLayout = true }
     content.actions = ["opacity": NSNull(), "bounds": NSNull(), "position": NSNull()]
     layer?.addSublayer(content)
+    content.addSublayer(emboss.shadow)
     content.addSublayer(chip)
+    content.addSublayer(emboss.light)
     content.addSublayer(glass)
     for l in [icon, corner, dot] {
       l.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull(), "hidden": NSNull(), "opacity": NSNull(),
@@ -617,6 +623,10 @@ final class WorkspaceRowTile: WorkspaceRowTileBase {
     let motion = shownOn == nil || shownOn == on ? nil : AnimationPolicy.app(.easeOut(duration: 0.12))
     shownOn = on
     LayerMotion.set(chip, "opacity", to: on ? 1 : 0, animation: motion)
+    // In the bottom bar with its line of workspaces, the current workspace's chip stands out as the selected page's pill
+    // does (`Emboss`). Without the line, as before it.
+    emboss.update(rect: cell, cornerRadius: WorkspaceRowSlots.cellRadius, dark: ColorMath.isDark(appearance),
+                  isOn: inBottomBar && isSelected && app.preferences.spaceStrip)
     glass.isHidden = !shownElsewhere
     if shownElsewhere {
       glass.update(rect: cell, cornerRadius: WorkspaceRowSlots.cellRadius, dark: ColorMath.isDark(appearance))

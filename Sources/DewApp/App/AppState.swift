@@ -1275,7 +1275,7 @@ final class AppState {
     case .missionControlOverlay:
       // Turned off while it shows: it goes. Turned on: the next time Mission Control opens.
       MissionControlOverlays.shared.settingChanged()
-    case .showLinksOnHover, .enableAutomaticPageSuspension, .pagePreviews,
+    case .showLinksOnHover, .enableAutomaticPageSuspension, .pagePreviews, .spaceStrip,
          .showUrlInTitleBar, .onlyColorLoadedTabIcons, .peekFavoriteLinks,
          .peekPinnedPageLinks, .suggestions, .automaticPageWidthFit, .localProjectsKeepServers, .continueAgentsAfterRestarts,
          .agentsFullAccess, .askBeforeKeepingLoaded:
@@ -1393,6 +1393,9 @@ final class SidebarUIState {
   /// The sidebar's frame (window top-left coordinates), registered by the sidebar view; past the window's left edge
   /// while the sidebar is hidden, nil while it isn't shown at all (HTML fullscreen).
   @ObservationIgnored var frameInWindow: CGRect?
+  /// The bottom bar's line of workspaces while it shows (`SidebarSpaceStrip`): a two-finger gesture that begins over it
+  /// scrolls it, never switches workspace (`WorkspaceRowController.scrolled`).
+  @ObservationIgnored weak var spaceStrip: NSView?
   var renamingTabID: UUID?
   /// The page carried off by its title in the top bar (`DragController.beginAddressDrag`), until the drag ends: its title
   /// has left the bar (`TitlePill`).
@@ -1461,8 +1464,9 @@ struct SidebarDropFrames {
   var workspaces: [UUID: CGRect] = [:]
   /// Tiles in the scrolling column (the others are pinned below it).
   var scrollingWorkspaceIDs: Set<UUID> = []
-  /// The special workspaces' buttons in the sidebar's bottom bar with the workspace row on (Junk drawer, Agent hub,
-  /// `SidebarBottomWorkspaceButton`): their own, as the row resets `workspaces` whenever its tiles move or it closes.
+  /// The workspaces' buttons in the sidebar's bottom bar with the workspace row on (`SidebarBottomWorkspaceButton`):
+  /// Junk drawer, Agent hub and, with its line of workspaces (`SidebarSpaceStrip`), what shows of each regular one.
+  /// Their own, as the row resets `workspaces` whenever its tiles move or it closes.
   var bottomBarWorkspaces: [UUID: CGRect] = [:]
   /// The bottom bar's recent-workspace button (`AppState.recentWorkspace`), while it has one: its workspace and frame. Pages dropped on it
   /// go there (`pageDropWorkspace(at:)`); a workspace dragged over it isn't reordered there (its tile is in the row).
@@ -1514,7 +1518,8 @@ struct SidebarDropFrames {
     if !newWorkspaceButtonPinned, let plus = newWorkspaceButton { newWorkspaceButton = plus.offsetBy(dx: 0, dy: dy) }
   }
 
-  /// Tiles under `point`, only where they are visible.
+  /// Tiles under `point`, only where they are visible. A workspace dragged over the bottom bar's line of workspaces isn't
+  /// reordered there (its tile is in the row, which shadows the line's frames).
   func workspace(at point: CGPoint) -> (id: UUID, frame: CGRect)? {
     for id in workspaces.keys {
       if let f = visibleWorkspaceFrame(id), f.contains(point), let full = workspaces[id] { return (id, full) }
@@ -1523,8 +1528,11 @@ struct SidebarDropFrames {
     return nil
   }
 
-  /// Where a page dropped at `point` goes: a tile (`workspace(at:)`), or the recent-workspace button.
+  /// Where a page dropped at `point` goes: the bottom bar's workspaces first (a regular one in its line of workspaces
+  /// also has a tile in an open row, which lies elsewhere and mustn't take the bar's drop), a tile (`workspace(at:)`), or
+  /// the recent-workspace button.
   func pageDropWorkspace(at point: CGPoint) -> (id: UUID, frame: CGRect)? {
+    for (id, frame) in bottomBarWorkspaces where frame.contains(point) { return (id, frame) }
     if let hit = workspace(at: point) { return hit }
     if let recent = recentWorkspace, recent.frame.contains(point) { return (recent.id, recent.frame) }
     return nil

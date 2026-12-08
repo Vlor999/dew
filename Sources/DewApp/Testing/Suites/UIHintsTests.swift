@@ -2943,7 +2943,8 @@ extension UISuites {
       ctx.expectEqual(hints.tourCard?.title, Workspace.quickTitle, "in-Junk drawer card is titled Junk drawer")
       ctx.expectEqual(hints.tourCard?.anchor, .quickButton, "in-Junk drawer card points down at Junk drawer")
       let awayText = hints.tourCard.map { HintText.spoken($0.bodyParts) } ?? ""
-      if app.workspaceRow?.isOn == true && app.recentWorkspace === home {
+      // The way back below is the recent button, which the line of workspaces replaces (`Preferences.spaceStrip`).
+      if app.workspaceRow?.isOn == true && app.recentWorkspace === home && !app.preferences.spaceStrip {
         ctx.expect(!awayText.contains("up top"), "the way back is the button left of Junk drawer, not the row up top", awayText)
       }
       ctx.expect(awayText.contains(Workspace.quickTitle) && awayText.contains("links from other apps"),
@@ -3029,6 +3030,9 @@ extension UISuites {
       let (app, hints) = try tips(ctx, used: 0)
       let env = try ctx.unwrap(E2ECommandDriver.system?.env, "command system")
       try workspaceRowOn(ctx, app)
+      // The recent workspace button: without the line of workspaces, which takes its place.
+      app.preferences.spaceStrip = false
+      ctx.onCleanup { app.preferences.spaceStrip = true }
       let otherTree = try await ctx.workspace(d, "Tips way back other", tree: [("theirs", [])])
       let other = try ctx.unwrap(UUID(uuidString: otherTree.ws).flatMap { app.library.workspace(withID: $0) }, "another workspace")
       _ = try await ctx.workspace(d, "Tips way back home", tree: [("mine", [])])

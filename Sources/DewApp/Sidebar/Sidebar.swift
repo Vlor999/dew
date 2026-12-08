@@ -208,6 +208,11 @@ final class Sidebar: NSView {
   /// Dew's own workspaces between the two corners (`SidebarBottomWorkspaceButton`), in one centred group after the recent
   /// workspace's button.
   private var bottomWorkspaces: [SidebarBottomWorkspaceButton] = []
+  /// The regular workspaces, in the swipe's order, in the bottom bar in the recent workspace's place: always in
+  /// view, the current one lit, so a swipe shows where it lands without the workspace row opening.
+  private var spaceStrip: [SidebarBottomWorkspaceButton] = []
+  /// The line that holds them and scrolls them (`SidebarSpaceStrip`), made with the corners.
+  private var spaceStripView: SidebarSpaceStrip?
   /// The way back to the last workspace (`SidebarRecentWorkspaceButton`): always there with the corners, disabled while
   /// there's none.
   private var recentButton: SidebarRecentWorkspaceButton?
@@ -552,6 +557,11 @@ final class Sidebar: NSView {
       bottomObservation = nil
       for button in bottomWorkspaces { button.stop(); button.removeFromSuperview() }
       bottomWorkspaces = []
+      spaceStripView?.stop()
+      spaceStripView?.removeFromSuperview()
+      spaceStripView = nil
+      app.sidebar.spaceStrip = nil
+      spaceStrip = []
       rowView?.uninstall()
       rowView?.removeFromSuperview()
       swipeView?.uninstall()
@@ -670,6 +680,7 @@ final class Sidebar: NSView {
       cornerAllWorkspaces?.resetHover()
       recentButton?.resetHover()
       for button in bottomWorkspaces { button.resetHover() }
+      spaceStripView?.resetHover()
       bottomButtons?.resetHover()
     }
     if shown { shownPlacement = current }
@@ -984,33 +995,55 @@ final class Sidebar: NSView {
     var working = false
   }
 
-  /// Dew's own workspaces in the group, left to right (the recent workspace's button is `recentButton`, always there).
+  /// Dew's own workspaces in the group, left to right (the recent workspace's button is `recentButton`, there unless the
+  /// line of workspaces takes its place).
   private func bottomGroup() -> [Workspace] { WorkspaceRowSlots.special(app) }
 
   private func readBottomWorkspaces() -> [BottomWorkspace] {
-    bottomGroup().map { ws in
+    (bottomGroup() + stripWorkspaces()).map { ws in
       BottomWorkspace(id: ws.id, title: ws.displayTitle, badge: ws.showBadge, current: ws === app.currentWorkspace,
                       needsYou: ws.agentsNeedYou, working: ws.isAgents && !ws.isGrayedOut)
     }
   }
 
+  /// The space strip's workspaces: the regular ones in the row's order, none with the setting off (`Preferences.spaceStrip`).
+  private func stripWorkspaces() -> [Workspace] { app.preferences.spaceStrip ? WorkspaceRowSlots.regular(app) : [] }
+
   /// One button per workspace of the group, kept by id, in their order.
   private func syncBottomWorkspaces() {
-    var old = Dictionary(bottomWorkspaces.map { ($0.workspace.id, $0) }, uniquingKeysWith: { first, _ in first })
-    var next: [SidebarBottomWorkspaceButton] = []
-    for workspace in bottomGroup() {
-      let button = old.removeValue(forKey: workspace.id) ?? {
-        let made = SidebarBottomWorkspaceButton(app: app, workspace: workspace)
-        addSubview(made, positioned: .below, relativeTo: panelHeader)
-        return made
-      }()
-      button.refreshAccessibility()
-      next.append(button)
-    }
-    for gone in old.values { gone.stop(); gone.removeFromSuperview() }
-    bottomWorkspaces = next
+    bottomWorkspaces = Self.keepButtons(bottomWorkspaces, for: bottomGroup(), make: { [unowned self] workspace in
+      let made = SidebarBottomWorkspaceButton(app: app, workspace: workspace)
+      addSubview(made, positioned: .below, relativeTo: panelHeader)
+      return made
+    })
+    // The setting may have changed: the current special workspace's emboss reads it (`WorkspaceRowTile`).
+    for button in bottomWorkspaces { button.refreshLook() }
+    let stripView = spaceStripView ?? {
+      let made = SidebarSpaceStrip(app: app)
+      addSubview(made, positioned: .below, relativeTo: panelHeader)
+      spaceStripView = made
+      app.sidebar.spaceStrip = made
+      app.workspaceRow?.swipe.strip = made
+      return made
+    }()
+    // The line's tiles leave the row's anchors to the row's own tiles; the line adds them to itself (`show`).
+    spaceStrip = Self.keepButtons(spaceStrip, for: stripWorkspaces(), make: { [unowned self] workspace in
+      SidebarBottomWorkspaceButton(app: app, workspace: workspace, rowAnchors: false)
+    })
+    stripView.show(spaceStrip)
     needsLayout = true
   }
+
+  /// One button per workspace, in their order: the ones there kept by id, the rest made; the gone ones stopped and removed.
+  private static func keepButtons(_ old: [SidebarBottomWorkspaceButton], for workspaces: [Workspace],
+                                  make: (Workspace) -> SidebarBottomWorkspaceButton) -> [SidebarBottomWorkspaceButton] {
+    var kept = Dictionary(old.map { ($0.workspace.id, $0) }, uniquingKeysWith: { first, _ in first })
+    let next = workspaces.map { workspace in kept.removeValue(forKey: workspace.id) ?? make(workspace) }
+    for button in next { button.refreshAccessibility() }
+    for gone in kept.values { gone.stop(); gone.removeFromSuperview() }
+    return next
+  }
+
 
   private var showsCorners: Bool { cornerAllWorkspaces != nil && hasWorkspace }
 
@@ -1027,9 +1060,10 @@ final class Sidebar: NSView {
 
   /// The bottom row (`ButtonLayout.Place.sidebarBottom`): All workspaces at the column's left and New (the "+") at its
   /// right, on the bottom margin, each unless the person hid it; between them, as one group 4 pt apart centred in the room
-  /// the two corners leave (whether they show or not, so nothing moves as one hides), the recent workspace, Dew's own
-  /// workspaces and the person's buttons in the layout's order. When they don't all fit, the person's buttons fold into a
-  /// "…" at the group's end, the last-placed first; the workspaces never fold. With the workspace column there are no corners or
+  /// the two corners leave (whether they show or not, so nothing moves as one hides), the recent workspace (or, with the
+  /// setting on, the line of workspaces, `SidebarSpaceStrip`), Dew's own workspaces and the person's buttons in the
+  /// layout's order. When they don't all fit, the person's buttons fold into a "…" at the group's end, the last-placed
+  /// first; the workspaces never fold, and the line narrows to whole workspaces, or gives way when not one fits. With the workspace column there are no corners or
   /// workspaces here: only the person's own, when there are some.
   private func layoutBottomRow(left: CGFloat, width: CGFloat, y: CGFloat) {
     let side = SidebarCornerButton.cell
@@ -1049,6 +1083,10 @@ final class Sidebar: NSView {
     for item in items {
       switch item {
       case .builtIn(.allWorkspaces), .builtIn(.create): continue
+      case .builtIn(.recentWorkspace) where showsSpaceStrip:
+        // Every workspace (`spaceStrip`), in one line that scrolls when they don't fit, in the way back's place, with
+        // Dew's own. A view in a space's item, so the folding and the recent workspace's giving way below leave it be.
+        if let stripView = spaceStripView { group.append((.space(-1), stripView)) }
       case .builtIn(.recentWorkspace):
         // The way back to the last workspace (`AppState.recentWorkspace`): always in its place, disabled while there's none.
         guard corners, let button = recentButton else { continue }
@@ -1064,7 +1102,12 @@ final class Sidebar: NSView {
         if let cell = bottomButtons.cell(item) { group.append((item, cell)) }
       }
     }
+    // The line shows with the setting on, even where the person took the recent workspace out of the bar: first then.
+    if showsSpaceStrip, let stripView = spaceStripView, !group.contains(where: { $0.view === stripView }) {
+      group.insert((.space(-1), stripView), at: 0)
+    }
     for button in bottomWorkspaces where !shownWorkspaces.contains(ObjectIdentifier(button)) { button.isHidden = true }
+    if let stripView = spaceStripView, !group.contains(where: { $0.view === stripView }) { stripView.isHidden = true }
     if let recentButton, !shownWorkspaces.contains(ObjectIdentifier(recentButton)) { recentButton.isHidden = true }
     guard showsBottomRow else {
       bottomButtons.hideAll()
@@ -1101,18 +1144,33 @@ final class Sidebar: NSView {
       group = trimmed(group)
     }
     bottomButtons.setFolded(folded)
-    let count = CGFloat(group.count + (folded.isEmpty ? 0 : 1))
-    // Dew's own never fold: at the narrowest sidebar they and the "…" step closer (their 28 pt tiles still apart) so the
-    // group stays between the corners.
-    let step = count > 1 ? min(side + 4, (room - side) / (count - 1)) : side + 4
-    let span = side + max(0, count - 1) * step
+    // The space line: a whole number of workspaces wide (none cut at an edge), as many as the others leave in their own
+    // cells 4 pt apart; at the narrowest sidebar, as many as they leave at their closest (28 pt tiles 1 pt apart, as Dew's
+    // own step there); none at all, and it gives way.
+    var stripWidth: CGFloat = 0
+    if let stripView = spaceStripView, let at = group.firstIndex(where: { $0.view === stripView }) {
+      let others = CGFloat(group.count - 1 + (folded.isEmpty ? 0 : 1))
+      let roomy = SpaceStripScroll.cells(fitting: room - others * (side + 4), pitch: SidebarSpaceStrip.pitch)
+      let cells = roomy > 0 ? roomy : SpaceStripScroll.cells(fitting: room - others * (tile + 1), pitch: SidebarSpaceStrip.pitch)
+      stripWidth = min(stripView.contentWidth, CGFloat(cells) * SidebarSpaceStrip.pitch)
+      if cells == 0 {
+        stripView.isHidden = true
+        group.remove(at: at)
+        group = trimmed(group)
+      }
+    }
+    // Each entry its width (a cell, the line its own), 4 pt apart; at the narrowest sidebar they step closer (Dew's own
+    // never fold) so the group stays between the corners.
+    let widths = group.map { $0.view === spaceStripView ? stripWidth : side } + (folded.isEmpty ? [] : [side])
+    let gap = widths.count > 1 ? min(4, (room - widths.reduce(0, +)) / CGFloat(widths.count - 1)) : 0
+    let span = widths.reduce(0, +) + CGFloat(max(0, widths.count - 1)) * gap
     var x = left + side + (room - span) / 2
-    for entry in group {
+    for (entry, w) in zip(group, widths) {
       if let view = entry.view {
         view.isHidden = false
-        LayerMotion.set(view, frame: CGRect(x: x, y: y, width: side, height: side), animation: layoutMotion)
+        LayerMotion.set(view, frame: CGRect(x: x, y: y, width: w, height: side), animation: layoutMotion)
       }
-      x += step
+      x += w + gap
     }
     bottomButtons.more.isHidden = folded.isEmpty
     if !folded.isEmpty {
@@ -1123,6 +1181,9 @@ final class Sidebar: NSView {
   private func slotBottom(_ c: CGRect) -> CGFloat {
     showsBottomRow ? c.maxY - 8 - SidebarCornerButton.cell - 6 : c.maxY - 8
   }
+
+  /// The space strip shows in the bottom bar, in the recent workspace's place: with the corners and the setting on.
+  private var showsSpaceStrip: Bool { showsCorners && !spaceStrip.isEmpty }
 
   /// The bottom row takes its line: with the workspace row (its corners), or with the column when the person put buttons
   /// of their own there.

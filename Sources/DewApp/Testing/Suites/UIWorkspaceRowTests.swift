@@ -763,6 +763,89 @@ extension UISuites {
       try await ctx.waitUntil("released", timeout: 3) { !row.swipe.isActive }
     }
 
+    // Settings › Appearance › Window "Workspace icons in the sidebar" (`Preferences.spaceStrip`), through real two-finger
+    // events on the threshold switch (the one that opens the row; the fluid swipe never did).
+    s.test("workspace row: with workspace icons in the bottom bar, a swipe leaves the row shut and a swipe over the icons switches nothing; off, a swipe opens the row",
+           requires: shell.union([.foreground])) { ctx in
+      let (d, w) = try await ctx.shell()
+      let app = try ctx.unwrap((NSApp.delegate as? AppDelegate)?.appState, "app state")
+      try workspaceRowOn(ctx, app)
+      let row = try ctx.unwrap(app.workspaceRow, "row controller")
+      WorkspaceRowController.thresholdSwipesForTests = true
+      ctx.onCleanup {
+        WorkspaceRowController.thresholdSwipesForTests = false
+        app.preferences.spaceStrip = true
+      }
+      app.preferences.spaceStrip = true
+      var trees: [E2ETree] = []
+      for k in 0..<3 { trees.append(try await ctx.workspace(d, "Strip \(k)", tree: [("strip page \(k)", [])])) }
+      await d.e2eSelectWorkspace(id: trees[0].ws)
+      try await ctx.waitUntil("first workspace shown", timeout: 5) { app.currentWorkspace?.id.uuidString == trees[0].ws }
+      await ctx.sleep(0.5)
+
+      // One tile per regular workspace, left to right in the swipe's order, in the bottom bar between its corners.
+      // The line's own list (other windows' workspaces included).
+      let regular = WorkspaceRowSlots.regular(app)
+      let all = try ctx.unwrap(E2EViewFrames.frame("sidebar.allWorkspaces", in: w), "All workspaces")
+      let create = try ctx.unwrap(E2EViewFrames.frame("sidebar.create", in: w), "the \"+\"")
+      let line = try ctx.unwrap(E2EViewFrames.frame("sidebar.spaceStrip", in: w), "the line of workspaces")
+      // The line may hold fewer than there are (it scrolls): the ones in view, in order; the current one among them.
+      ctx.expect(line.minX >= all.maxX - 0.5 && line.maxX <= create.minX + 0.5, "the line between All workspaces and the +")
+      // A tile scrolled out of the line keeps its unclipped frame (nil past the window's edge): order is checked between
+      // neighbours only, the rest on the ones in view.
+      var previousMaxX: CGFloat?
+      var inView = 0
+      for ws in regular {
+        guard let tile = E2EViewFrames.frame("sidebar.bottomWorkspace.tile.\(ws.id.uuidString)", in: w) else { previousMaxX = nil; continue }
+        if let previousMaxX { ctx.expect(tile.minX >= previousMaxX - 0.5, "\(ws.displayTitle) after the one before it") }
+        previousMaxX = tile.maxX
+        guard tile.minX >= line.minX - 0.5, tile.maxX <= line.maxX + 0.5 else { continue }
+        ctx.expect(abs(tile.midY - all.midY) < 0.5, "\(ws.displayTitle) on the bottom bar's line")
+        inView += 1
+      }
+      ctx.expect(inView == min(regular.count, Int((line.width / SidebarSpaceStrip.pitch).rounded())),
+                 "as many in view as the line is wide", "\(inView) of \(regular.count)")
+      let current = try ctx.unwrap(app.currentWorkspace, "current workspace")
+      let currentTile = try ctx.unwrap(E2EViewFrames.frame("sidebar.bottomWorkspace.tile.\(current.id.uuidString)", in: w), "the current tile")
+      ctx.expect(currentTile.minX >= line.minX - 0.5 && currentTile.maxX <= line.maxX + 0.5, "the current workspace in view")
+      // The row's own tiles keep their anchors: the bottom bar's, on screen, would answer this while the row is shut.
+      ctx.expect(E2EViewFrames.frame("workspaceRow.tile.\(trees[0].ws)", in: w) == nil, "the shut row's tile is the only workspaceRow.tile")
+
+      let sidebar = try ctx.unwrap(E2EViewFrames.frame("sidebar", in: w), "the sidebar")
+      let onList = NSPoint(x: sidebar.midX, y: sidebar.minY + sidebar.height * 0.25)
+      let (began, changed, ended) = (NSEvent.Phase(rawValue: 1), NSEvent.Phase(rawValue: 2), NSEvent.Phase(rawValue: 4))
+      @MainActor func swipe(at point: NSPoint, dx: CGFloat) async {
+        E2EInput.scroll(dx: dx, dy: 0, at: point, in: w, phase: began)
+        for _ in 0..<14 {
+          await ctx.sleep(0.012)
+          E2EInput.scroll(dx: dx, dy: 0, at: point, in: w, phase: changed)
+        }
+        E2EInput.scroll(dx: 0, dy: 0, at: point, in: w, phase: ended)
+        await ctx.sleep(0.5)
+      }
+
+      // Over the icons: the line's, never a switch.
+      let start = app.currentWorkspace
+      await swipe(at: NSPoint(x: line.midX, y: line.midY), dx: -6)
+      ctx.expect(app.currentWorkspace === start, "a swipe over the icons switches nothing")
+
+      // Over the pages: a switch, and the row stays shut.
+      await swipe(at: onList, dx: -6)
+      if app.currentWorkspace === start { await swipe(at: onList, dx: 6) }
+      ctx.expect(app.currentWorkspace !== start, "a swipe over the pages switches workspace")
+      ctx.expect(!row.state.has(.switchFeedback) && !row.isVisible, "the row stays shut: the icons show where it landed")
+      _ = ctx.capture(w, "space-strip-after-swipe")
+
+      // The setting off: no line, and a swipe asks for the row again, as before.
+      app.preferences.spaceStrip = false
+      try await ctx.waitUntil("the line goes", timeout: 3) { E2EViewFrames.frame("sidebar.spaceStrip", in: w) == nil }
+      let before = app.currentWorkspace
+      await swipe(at: onList, dx: 6)
+      if app.currentWorkspace === before { await swipe(at: onList, dx: -6) }
+      ctx.expect(app.currentWorkspace !== before, "a swipe over the pages switches workspace")
+      ctx.expect(row.state.has(.switchFeedback) || row.isVisible, "with the setting off, a swipe opens the row")
+    }
+
     // The chain's cover over the page card: New Page's own backdrop when it lands on a New Page, from a New Page or from a
     // page (in the palette's background it turned the backdrop a flat beige), and in the card's own rounded corners (it
     // was square).
@@ -1366,6 +1449,9 @@ extension UISuites {
       let (d, w) = try await ctx.shell()
       let app = try ctx.unwrap((NSApp.delegate as? AppDelegate)?.appState, "app state")
       try workspaceRowOn(ctx, app)
+      // The recent workspace button: without the line of workspaces, which takes its place.
+      app.preferences.spaceStrip = false
+      ctx.onCleanup { app.preferences.spaceStrip = true }
       let row = try ctx.unwrap(app.workspaceRow, "row controller")
       workspaceRowGrid(ctx, row)
       let start = try ctx.unwrap(app.currentWorkspace, "a current workspace")
@@ -1465,6 +1551,9 @@ extension UISuites {
       let app = try ctx.unwrap((NSApp.delegate as? AppDelegate)?.appState, "app state")
       let windows = try ctx.unwrap(app.services.windows, "windows")
       try workspaceRowOn(ctx, app)
+      // The recent workspace button: without the line of workspaces, which takes its place.
+      app.preferences.spaceStrip = false
+      ctx.onCleanup { app.preferences.spaceStrip = true }
       let row = try ctx.unwrap(app.workspaceRow, "row controller")
       let quick = app.actions.ensureQuick()
       let agents = app.actions.ensureAgents()

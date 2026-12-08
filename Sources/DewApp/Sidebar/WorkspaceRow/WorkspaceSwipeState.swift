@@ -5,7 +5,15 @@ import DewCore
 /// never set off an update of the views round the column's NSTableView.
 @MainActor
 final class WorkspaceSwipeState {
-  var offset: CGFloat = 0 { didSet { view?.move(to: offset) } }
+  var offset: CGFloat = 0 {
+    didSet {
+      view?.move(to: offset)
+      // The bottom bar's line of workspaces follows the fingers (one workspace per pitch, toward the next as it goes left).
+      strip?.follow(-offset / pitch, previous: previous, next: next)
+    }
+  }
+  /// The bottom bar's line of workspaces, while it shows (`SidebarSpaceStrip`).
+  weak var strip: SidebarSpaceStrip?
   var pitch: CGFloat { (view?.bounds.width ?? 292) + 8 }
   private(set) var previous: Workspace?
   private(set) var next: Workspace?
