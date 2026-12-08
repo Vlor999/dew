@@ -1709,6 +1709,9 @@ extension UISuites {
       let delegate = try ctx.unwrap(NSApp.delegate as? AppDelegate, "app delegate")
       let app = try ctx.unwrap(delegate.appState, "app state")
       try workspaceRowOn(ctx, app)
+      // The recent workspace button: without the line of workspaces, which takes its place.
+      app.preferences.spaceStrip = false
+      ctx.onCleanup { app.preferences.spaceStrip = true }
       let saved = app.preferences.buttonLayout
       let savedWidth = app.layout.leftPanelWidth
       ctx.onCleanup {

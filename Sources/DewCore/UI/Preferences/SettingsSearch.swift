@@ -82,6 +82,8 @@ public enum SettingsSearch {
                        keywords: "font bigger smaller larger zoom readable accessibility"),
     "always-show-top-bar": Extra(group: appearanceWindowGroup, subtitle: "When off, hover the top of the window to show it.", keywords: "toolbar hide"),
     "url-in-title-bar": Extra(group: appearanceWindowGroup, subtitle: "Hover it to see the full address.", keywords: "url address domain"),
+    "workspace-icons": Extra(group: appearanceWindowGroup, subtitle: "Shows where you are when you swipe between workspaces.",
+                             keywords: "spaces swipe switch bottom bar"),
     "mission-control-labels": Extra(group: appearanceWindowGroup, subtitle: missionControlLine),
     "downloads-folder": Extra(keywords: "download folder save location"),
     // Pages & Links

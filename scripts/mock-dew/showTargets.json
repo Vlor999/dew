@@ -104,6 +104,12 @@
       "place" : "Settings › Appearance › Window"
     },
     {
+      "description" : "Workspace icons in the sidebar, in Settings › Appearance.",
+      "id" : "settings.workspace-icons",
+      "name" : "Workspace icons in the sidebar",
+      "place" : "Settings › Appearance › Window"
+    },
+    {
       "description" : "Sidebar position, in Settings › Appearance.",
       "id" : "settings.sidebar-position",
       "name" : "Sidebar position",

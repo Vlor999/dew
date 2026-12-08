@@ -406,6 +406,8 @@ public enum AppPreference: String, Sendable, CaseIterable {
   case orderedPinnedTabList
   /// Settings › General "Page previews": a page's card when the pointer rests on its row (`PageHoverCard`).
   case pagePreviews
+  /// Settings › Appearance › Window "Workspace icons in the sidebar" (`Preferences.spaceStrip`). Per Mac.
+  case spaceStrip
   /// "Dew is here" in Mission Control (`MissionControlOverlays`): off by default. Per Mac.
   case missionControlOverlay
   /// "Only Color Loaded Page Icons", shown in Advanced.

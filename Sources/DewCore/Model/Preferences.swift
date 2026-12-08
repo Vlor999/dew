@@ -47,6 +47,10 @@ public final class Preferences {
   /// "Page previews" (default on): resting the pointer on a page's row in the sidebar shows its card (`PageHoverCard`);
   /// off, the row shows a cut-off title's tooltip instead, as before.
   public var pagePreviews: Bool { didSet { defaults.set(pagePreviews, forKey: Keys.pagePreviews) } }
+  /// Settings › Appearance › Window "Workspace icons in the sidebar" (`SidebarSpaceStrip`): on, every regular workspace's
+  /// icon is in the sidebar's bottom bar, in the recent workspace's place, the current one raised, and a swipe leaves the
+  /// workspace row shut. On by default; this Mac's own.
+  public var spaceStrip: Bool { didSet { defaults.set(spaceStrip, forKey: Keys.spaceStrip) } }
   /// "Dew is here" in Mission Control (default off): with "Group windows by application" off, Dew's windows show its icon
   /// and "Dew is here" while Mission Control is open (`MissionControlOverlays`). This Mac's only, as Mission Control is.
   public var missionControlOverlay: Bool { didSet { defaults.set(missionControlOverlay, forKey: Keys.missionControlOverlay) } }
@@ -384,6 +388,7 @@ public final class Preferences {
     enableAutoHideTopBar = defaults.object(forKey: Keys.enableAutoHideTopBar) as? Bool ?? false
     reduceHints = defaults.object(forKey: Keys.reduceHints) as? Bool ?? false
     pagePreviews = defaults.object(forKey: Keys.pagePreviews) as? Bool ?? true
+    spaceStrip = defaults.object(forKey: Keys.spaceStrip) as? Bool ?? true
     missionControlOverlay = defaults.object(forKey: Keys.missionControlOverlay) as? Bool ?? false
     showLinksOnHover = defaults.object(forKey: Keys.showLinksOnHover) as? Bool ?? false
     automaticPageWidthFit = defaults.object(forKey: Keys.automaticPageWidthFit) as? Bool ?? true
@@ -447,6 +452,7 @@ public final class Preferences {
     case .enableAnimations: return enableAnimations
     case .reduceHints: return reduceHints
     case .pagePreviews: return pagePreviews
+    case .spaceStrip: return spaceStrip
     case .missionControlOverlay: return missionControlOverlay
     case .orderedPinnedTabList: return orderedPinnedTabList
     case .showUrlInTitleBar: return showURLInTitleBar
@@ -483,6 +489,7 @@ public final class Preferences {
     case .enableAnimations: enableAnimations = value
     case .reduceHints: reduceHints = value
     case .pagePreviews: pagePreviews = value
+    case .spaceStrip: spaceStrip = value
     case .missionControlOverlay: missionControlOverlay = value
     case .orderedPinnedTabList: orderedPinnedTabList = value
     case .showUrlInTitleBar: showURLInTitleBar = value
@@ -547,6 +554,7 @@ public final class Preferences {
     public static let enableAutoHideTopBar = "enableAutoHideTopbar"
     public static let reduceHints = "reduceHints"
     public static let pagePreviews = "pagePreviews"
+    public static let spaceStrip = "spaceStrip"
     public static let missionControlOverlay = "missionControlOverlay"
     public static let showLinksOnHover = "showLinksOnHover"
     public static let automaticPageWidthFit = "automaticPageWidthFit"

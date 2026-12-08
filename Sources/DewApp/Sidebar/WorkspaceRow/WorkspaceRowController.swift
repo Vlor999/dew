@@ -782,6 +782,10 @@ final class WorkspaceRowController {
         scrollRoute = .other
       } else if occludes(p) {
         scrollRoute = .row
+      } else if let strip = app.sidebar.spaceStrip, strip.window === window, !strip.isHiddenOrHasHiddenAncestor,
+                strip.bounds.contains(strip.convert(event.locationInWindow, from: nil)) {
+        // Over the bottom bar's line of workspaces: the line scrolls (`SidebarSpaceStrip.scrollWheel`).
+        scrollRoute = .other
       } else if app.sidebar.frameInWindow?.contains(p) == true, app.layout.showLeftPanel, !app.sidebar.isDragging,
                 !app.isAnyModalShowing, !app.layout.showingLeftPanelPopover, openMenus == 0, state.suppressions.isEmpty {
         scrollRoute = .sidebar
@@ -1187,7 +1191,9 @@ final class WorkspaceRowController {
     // The pages slide in from the side the fingers came from (the list's own view, `TabListContainerView`).
     app.dragController.tabList?.slideIn(from: step)
     app.actions.goToWorkspace(list[target])
-    requestSwitchFeedback()
+    // The bottom bar's line of workspaces, when it shows, shows where it landed: the row stays shut.
+    let stripShows = app.sidebar.spaceStrip.map { $0.window != nil && !$0.isHiddenOrHasHiddenAncestor } ?? false
+    if !stripShows { requestSwitchFeedback() }
   }
 
   private static func phase(_ p: NSEvent.Phase) -> WorkspaceSwipeRecognizer.GesturePhase {
